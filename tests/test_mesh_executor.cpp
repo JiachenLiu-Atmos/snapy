@@ -2,7 +2,9 @@
 #include <gtest/gtest.h>
 
 // C/C++
+#include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -64,7 +66,154 @@ MeshVariables initial(Mesh mesh) {
   return vars;
 }
 
+// A mailbox call on its own thread. The call's failure probe runs under the
+// mailbox lock only once the call has registered and is about to wait, so
+// `registered` lets the test act after the waiter is in place. A wake that
+// never comes fails the test after kWakeBound; the test then releases the
+// call through another path so that the test exits instead of waiting for the
+// 5-minute cap.
+constexpr auto kWakeBound = std::chrono::seconds(5);
+using Clock = std::chrono::steady_clock;
+
+int64_t milliseconds(Clock::duration d) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+}
+
+class BlockedCall {
+ public:
+  template <class Operation>
+  explicit BlockedCall(Operation operation)
+      : thread_([this, operation] {
+          bool first = true;
+          g_local_job_failed = [&] {
+            if (first) {
+              registered_.set_value();
+              first = false;
+            }
+            return failed_.load();
+          };
+          try {
+            operation();
+          } catch (c10::Error const&) {
+            threw_ = true;
+          }
+          g_local_job_failed = {};
+          returned_.set_value();
+        }) {}
+
+  // a test that stopped early releases a call still waiting
+  ~BlockedCall() {
+    if (!thread_.joinable()) return;
+    fail();
+    thread_.join();
+  }
+
+  bool registered() {
+    return registered_future_.wait_for(kWakeBound) == std::future_status::ready;
+  }
+
+  // whether the call returned by the deadline
+  bool returns_by(Clock::time_point deadline) {
+    return returned_future_.wait_until(deadline) == std::future_status::ready;
+  }
+
+  // release a call left waiting through the failure wake
+  void fail() {
+    failed_ = true;
+    wake_local_exchanges();
+  }
+
+  bool join() {
+    thread_.join();
+    return threw_;
+  }
+
+ private:
+  std::atomic<bool> failed_{false}, threw_{false};
+  std::promise<void> registered_, returned_;
+  std::future<void> registered_future_ = registered_.get_future();
+  std::future<void> returned_future_ = returned_.get_future();
+  std::thread thread_;  // last: it uses the members above
+};
+
 }  // namespace
+
+// Failure must release both a sender waiting for space and a receiver waiting
+// for a different tag, promptly rather than at the 5-minute cap.
+TEST(LocalMailbox, failure_wakes_blocked_sender_and_receiver) {
+  auto mesh = make_mesh(torch::kCPU, torch::kFloat32);
+  auto a = mesh->blocks[0]->get_layout(), b = mesh->blocks[1]->get_layout();
+  auto tensor = torch::ones({1});
+  a->post_to_local_block(1, tensor, 0);
+  BlockedCall sender([&] { a->post_to_local_block(1, tensor, 0); });
+  BlockedCall receiver([&] { b->take_from_local_block(0, 1); });
+  ASSERT_TRUE(sender.registered());
+  ASSERT_TRUE(receiver.registered());
+
+  auto start = Clock::now();
+  sender.fail();
+  receiver.fail();
+  bool sender_woke = sender.returns_by(start + kWakeBound);
+  bool receiver_woke = receiver.returns_by(start + kWakeBound);
+  auto elapsed = Clock::now() - start;
+  EXPECT_TRUE(sender_woke) << "failure did not wake the blocked sender";
+  EXPECT_TRUE(receiver_woke) << "failure did not wake the blocked receiver";
+  // release a call the failure wake missed through its normal wake
+  if (!sender_woke) b->take_from_local_block(0, 0);
+  if (!receiver_woke) a->post_to_local_block(1, tensor, 1);
+  bool sender_threw = sender.join(), receiver_threw = receiver.join();
+  if (sender_woke) EXPECT_TRUE(sender_threw);
+  if (receiver_woke) EXPECT_TRUE(receiver_threw);
+  EXPECT_LT(milliseconds(elapsed), milliseconds(kWakeBound));
+
+  clear_local_exchange(a->options->mesh_id());
+  for (int tag : {0, 1}) {
+    a->post_to_local_block(1, tensor, tag);
+    EXPECT_TRUE(b->take_from_local_block(0, tag).is_same(tensor));
+  }
+}
+
+// A post must wake the receiver blocked on its key.
+TEST(LocalMailbox, post_wakes_blocked_receiver) {
+  auto mesh = make_mesh(torch::kCPU, torch::kFloat32);
+  auto a = mesh->blocks[0]->get_layout(), b = mesh->blocks[1]->get_layout();
+  auto tensor = torch::ones({1});
+  torch::Tensor taken;
+  BlockedCall receiver([&] { taken = b->take_from_local_block(0, 1); });
+  ASSERT_TRUE(receiver.registered());
+
+  auto start = Clock::now();
+  a->post_to_local_block(1, tensor, 1);
+  bool woke = receiver.returns_by(start + kWakeBound);
+  auto elapsed = Clock::now() - start;
+  EXPECT_TRUE(woke) << "the post did not wake the blocked receiver";
+  if (!woke) receiver.fail();
+  EXPECT_FALSE(receiver.join());
+  EXPECT_LT(milliseconds(elapsed), milliseconds(kWakeBound));
+  if (woke) EXPECT_TRUE(taken.is_same(tensor));
+  clear_local_exchange(a->options->mesh_id());
+}
+
+// A take must wake the sender blocked on the slot it frees.
+TEST(LocalMailbox, take_wakes_blocked_sender) {
+  auto mesh = make_mesh(torch::kCPU, torch::kFloat32);
+  auto a = mesh->blocks[0]->get_layout(), b = mesh->blocks[1]->get_layout();
+  auto first = torch::ones({1}), second = torch::zeros({1});
+  a->post_to_local_block(1, first, 0);
+  BlockedCall sender([&] { a->post_to_local_block(1, second, 0); });
+  ASSERT_TRUE(sender.registered());
+
+  auto start = Clock::now();
+  EXPECT_TRUE(b->take_from_local_block(0, 0).is_same(first));
+  bool woke = sender.returns_by(start + kWakeBound);
+  auto elapsed = Clock::now() - start;
+  EXPECT_TRUE(woke) << "the take did not wake the blocked sender";
+  if (!woke) sender.fail();
+  EXPECT_FALSE(sender.join());
+  EXPECT_LT(milliseconds(elapsed), milliseconds(kWakeBound));
+  if (woke) EXPECT_TRUE(b->take_from_local_block(0, 0).is_same(second));
+  clear_local_exchange(a->options->mesh_id());
+}
 
 TEST_P(DeviceTest, mesh_owns_one_executor_and_steps_through_it) {
   auto mesh = make_mesh(device, dtype);
