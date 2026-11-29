@@ -89,9 +89,12 @@ void bind_coord(py::module &m) {
            [](snap::CartesianImpl &self, std::string name) {
              return self.named_buffers()[name];
            })
-      .def("module", [](snap::CartesianImpl &self, std::string name) {
-        return self.named_modules()[name];
-      });
+      .def(
+          "module",
+          [](snap::CartesianImpl &self, std::string name) {
+            return self.named_modules()[name];
+          },
+          py::keep_alive<0, 1>());
 
   auto pyGnomonicEquiangle =
       py::class_<snap::GnomonicEquiangleImpl, snap::CoordinateImpl,
@@ -106,9 +109,12 @@ void bind_coord(py::module &m) {
            [](snap::GnomonicEquiangleImpl &self, std::string name) {
              return self.named_buffers()[name];
            })
-      .def("module", [](snap::GnomonicEquiangleImpl &self, std::string name) {
-        return self.named_modules()[name];
-      });
+      .def(
+          "module",
+          [](snap::GnomonicEquiangleImpl &self, std::string name) {
+            return self.named_modules()[name];
+          },
+          py::keep_alive<0, 1>());
 
   auto m_coord = m.def_submodule("coord", "Coordinate submodule");
   m_coord.def("coord_vec_lower_", &snap::coord_vec_lower_)

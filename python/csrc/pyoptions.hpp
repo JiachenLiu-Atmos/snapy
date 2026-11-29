@@ -73,6 +73,7 @@ std::string module_repr(Module const& module) {
       snap_python::option_getter<st_name, T>(#op_name, &st_name::op_name)) \
       .def(#op_name, (st_name & (st_name::*)(const T&)) & st_name::op_name)
 
+// module(): the returned handle keeps self alive (parent pointers are raw)
 #define ADD_SNAP_MODULE(m_name, op_name)                              \
   torch::python::bind_module<snap::m_name##Impl>(m, #m_name)          \
       .def(py::init<>(), R"(Construct a new default module.)")        \
@@ -81,10 +82,12 @@ std::string module_repr(Module const& module) {
            py::prepend())                                             \
       .def("__str__", &snap_python::module_repr<snap::m_name##Impl>,  \
            py::prepend())                                             \
-      .def("module",                                                  \
-           [](snap::m_name##Impl& self, std::string name) {           \
-             return self.named_modules()[name];                       \
-           })                                                         \
+      .def(                                                           \
+          "module",                                                   \
+          [](snap::m_name##Impl& self, std::string name) {            \
+            return self.named_modules()[name];                        \
+          },                                                          \
+          py::keep_alive<0, 1>())                                     \
       .def("buffer",                                                  \
            [](snap::m_name##Impl& self, std::string name) {           \
              return self.named_buffers()[name];                       \
@@ -104,10 +107,12 @@ std::string module_repr(Module const& module) {
            py::prepend())                                             \
       .def("__str__", &snap_python::module_repr<snap::m_name##Impl>,  \
            py::prepend())                                             \
-      .def("module",                                                  \
-           [](snap::m_name##Impl& self, std::string name) {           \
-             return self.named_modules()[name];                       \
-           })                                                         \
+      .def(                                                           \
+          "module",                                                   \
+          [](snap::m_name##Impl& self, std::string name) {            \
+            return self.named_modules()[name];                        \
+          },                                                          \
+          py::keep_alive<0, 1>())                                     \
       .def("buffer",                                                  \
            [](snap::m_name##Impl& self, std::string name) {           \
              return self.named_buffers()[name];                       \

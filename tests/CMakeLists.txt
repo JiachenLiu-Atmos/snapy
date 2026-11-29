@@ -440,6 +440,8 @@ snapy_add_python_test(test_sk4_mesh_chemistry TIMEOUT 600 LABELS "python;mesh;eo
 # A Mesh runs chemistry in the bare block's order relative to the axial closure
 snapy_add_python_test(test_mesh_chemistry_order TIMEOUT 600 LABELS "python;mesh;eos;kinetics")
 snapy_add_python_test(test_eos_temp2inteng TIMEOUT 60 LABELS "python;eos")
+# a submodule handle (block.module("hydro.eos")) keeps its block alive
+snapy_add_python_test(test_module_outlives_block TIMEOUT 120 LABELS "python;eos")
 # EF-13: the ideal-moist species sums give bitwise-equal x2 columns
 snapy_add_python_test(test_eos_species_sum_layout TIMEOUT 120 LABELS "python;eos")
 # fp32 roadmap Step 1a: anomaly storage of hydro_u
