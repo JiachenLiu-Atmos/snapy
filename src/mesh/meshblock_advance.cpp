@@ -82,8 +82,9 @@ void MeshBlockImpl::forward(Variables &vars, double dt, int stage) {
   // (e.g. condensation on hydro_u) are then synced before use, removing a
   // one-signed seam bias on the cubed sphere.
   if (stage == 0) step_dt = dt;
-  _executor->run_stage(vars, dt, stage);  // exchange_ghost_zones, then
-                                          // advance_local, or their graph
+  // the block's schedule: the stage-entry exchange, then the stage's ops,
+  // eagerly or as graphs
+  _executor->run_stage(_executor_index, vars, dt, stage);
   // the global phase of a bare block, as Mesh::forward runs it over its blocks
   if (phydro->paam->closes()) {
     apply_axial_closure(vars, dt, stage,
@@ -95,6 +96,44 @@ void MeshBlockImpl::forward(Variables &vars, double dt, int stage) {
 }
 
 void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
+  _executor->run_local(_executor_index, vars, dt, stage);
+}
+
+void MeshBlockImpl::keep_stage_tendency(char const *name, torch::Tensor &slot,
+                                        torch::Tensor const &value) {
+  // allocated once (eager: a first stage or a capture's warm-up), then
+  // written in place; a new one bumps the store generation
+  if (!buffer_matches(slot, value)) {
+    slot = torch::empty_like(value);
+    _state.register_storage(name, slot);
+  }
+  slot.copy_(value);
+}
+
+// A dry source is inside the RK tendency. Addition carries the ratio at
+// source entry; removal carries the complete source-free stage result so it
+// cannot amplify a ratio that transport or the implicit solve just changed.
+void MeshBlockImpl::carry_dry_source(Variables &vars, int stage,
+                                     torch::Tensor const &dry,
+                                     torch::Tensor const &scalar_base) {
+  if (!dry.defined() || !vars.count("scalar_r")) return;
+  auto hydro_u = vars.at("hydro_u");
+  auto scalar_s = vars.at("scalar_s");
+  auto rho_base = pintg->forward(stage, _state.u0()[IDN], hydro_u[IDN],
+                                 _stage_du[IDN] - dry);
+  // anomaly storage: the stage weights of the two states sum to one, so
+  // the total is the combined anomaly plus the reference
+  if (phydro->has_reference())
+    rho_base = rho_base + phydro->u_ref_like(hydro_u)[0];
+  auto s_base = pintg->forward(stage, _state.s0(), scalar_s, scalar_base);
+  auto remove_r = torch::where(rho_base.unsqueeze(0) == 0., vars.at("scalar_r"),
+                               s_base / rho_base.unsqueeze(0));
+  auto carry_r =
+      torch::where(dry.unsqueeze(0) < 0., remove_r, vars.at("scalar_r"));
+  _stage_ds.add_(carry_r * dry.unsqueeze(0));
+}
+
+void MeshBlockImpl::stage_advance(Variables &vars, StepDt dt, int stage) {
   TORCH_CHECK(stage >= 0 && stage < pintg->stages.size(),
               "Invalid stage: ", stage);
   DeferVaporCheck defer(phydro->peos.get());
@@ -105,6 +144,7 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
   auto &freg = phydro->flux_register();
 
   _state.adopt(vars);  // a rebound hydro_u/scalar_s is copied in
+  if (_wall_batch) _wall_batch->begin_stage();
   auto hydro_u = vars.at("hydro_u");
   auto scalar_s =
       vars.count("scalar_s") ? vars.at("scalar_s") : torch::Tensor();
@@ -115,6 +155,7 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
     // before the split sources' step-start half, whose post_split must
     // survive into the step
     freg.begin_step();
+    if (_wall_batch) _wall_batch->clear();  // a rejected attempt's bookings
     auto splits = phydro->sources.splits();
     for (auto &s : splits) s->begin_split(hydro_u, dt, freg);
     if (!splits.empty()) {
@@ -122,6 +163,11 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
       exchange_ghost_zones(vars);
     }
     _state.backup();
+    // the EfStatus meters too: a rejected attempt's census is dropped
+    for (int s = EfStatus::kPosHits; s < EfStatus::kNumSlots; ++s)
+      if (pefs->slot(EfStatus::Slot(s)).defined())
+        keep_stage_tendency(("efs0." + std::to_string(s)).c_str(), _meters0[s],
+                            pefs->slot(EfStatus::Slot(s)));
     // K4 (K.rst 3.4, 3.5): after the u0 backup, the active set of this
     // attempt's start
     prepare_thermo(hydro_u);
@@ -130,7 +176,7 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
       moist->clear_heat_capacity_failure();
     if (phydro->picorr) {
       phydro->picorr->reset_dry_clamp_step();
-      phydro->picorr->reset_solve_failure();
+      phydro->picorr->reset_status();
     }
     phydro->peos->reset_limiter_marks(hydro_u);
     // K2 (K.rst 3.2): the device counter is zeroed in place, no host read;
@@ -143,36 +189,20 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
   freg.begin_stage(stage, pintg->stages[stage]);
 
   // -------- (2) set containers for future results --------
-  torch::Tensor fut_hydro_du, fut_scalar_ds;
-
-  // A dry source is inside the RK tendency. Addition carries the ratio at
-  // source entry; removal carries the complete source-free stage result so it
-  // cannot amplify a ratio that transport or the implicit solve just changed.
-  auto carry_dry_source = [&](torch::Tensor const &dry,
-                              torch::Tensor const &scalar_base) {
-    if (!dry.defined() || !vars.count("scalar_r")) return;
-    auto rho_base = pintg->forward(stage, _state.u0()[IDN], hydro_u[IDN],
-                                   fut_hydro_du[IDN] - dry);
-    // anomaly storage: the stage weights of the two states sum to one, so
-    // the total is the combined anomaly plus the reference
-    if (phydro->has_reference())
-      rho_base = rho_base + phydro->u_ref_like(hydro_u)[0];
-    auto s_base = pintg->forward(stage, _state.s0(), scalar_s, scalar_base);
-    auto remove_r =
-        torch::where(rho_base.unsqueeze(0) == 0., vars.at("scalar_r"),
-                     s_base / rho_base.unsqueeze(0));
-    auto carry_r =
-        torch::where(dry.unsqueeze(0) < 0., remove_r, vars.at("scalar_r"));
-    fut_scalar_ds.add_(carry_r * dry.unsqueeze(0));
-  };
+  // the stage tendencies are fixed block storage (A3b): the forcing and
+  // combine ops read them across a segment boundary
+  auto &fut_hydro_du = _stage_du;
+  auto &fut_scalar_ds = _stage_ds;
 
   // -------- (3) launch all jobs --------
   // (3.A) hydro forward
-  fut_hydro_du = phydro->forward(dt, hydro_u, vars);
+  keep_stage_tendency("stage.du", _stage_du,
+                      phydro->forward(dt, hydro_u, vars));
 
   // (3.B) scalar forward
   if (pscalar->nvar() > 0) {
-    fut_scalar_ds = pscalar->forward(dt, scalar_s, vars);
+    keep_stage_tendency("stage.ds", _stage_ds,
+                        pscalar->forward(dt, scalar_s, vars));
     auto mass_corr = phydro->implicit_mass_correction();
     if (mass_corr.defined() && mass_corr.numel() > 0 &&
         vars.count("scalar_r")) {
@@ -180,8 +210,8 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
       auto M = mass_corr[IVY];  // slot IVX+(dir+1)%3 with dir == 0 (x1 only)
       auto r = vars.at("scalar_r");
       int nc1 = r.size(-1);
-      auto r_below = torch::zeros_like(r);
-      r_below.slice(-1, 1, nc1) = r.slice(-1, 0, nc1 - 1);
+      // V3 S4: the shifted copies in one pad each, no zero fill
+      auto r_below = torch::constant_pad_nd(r.slice(-1, 0, nc1 - 1), {1, 0});
       auto P = torch::where(M > 0., r_below, r) * M;
       // cap each donor at held + inflow below, as in vic_constituent_column
       auto held =
@@ -189,8 +219,7 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
               .to(P.options());
       at::native::donor_cap(P.device().type(), P, held, pcoord->il(),
                             pcoord->iu());
-      auto P_above = torch::zeros_like(P);
-      P_above.slice(-1, 0, nc1 - 1) = P.slice(-1, 1, nc1);
+      auto P_above = torch::constant_pad_nd(P.slice(-1, 1, nc1), {0, 1});
       fut_scalar_ds.add_((P - P_above) / pcoord->cell_volume());
     }
   }
@@ -219,8 +248,16 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
   }
   if (pscalar->nvar() > 0) {
     // Native dry sources follow transport and the implicit tracer transfer.
-    carry_dry_source(phydro->forcing_dry_increment(), fut_scalar_ds);
+    carry_dry_source(vars, stage, phydro->forcing_dry_increment(),
+                     fut_scalar_ds);
   }
+}
+
+void MeshBlockImpl::stage_forcing(Variables &vars, StepDt dt, int stage) {
+  DeferVaporCheck defer(phydro->peos.get());
+  auto hydro_u = vars.at("hydro_u");
+  auto &fut_hydro_du = _stage_du;
+  auto &fut_scalar_ds = _stage_ds;
 
   // (3.C) user stage forcings
   auto apply_extra_forcing = [&](Variables const &extra_forcing,
@@ -271,7 +308,8 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
   if (!user_stage_forcings.empty()) {
     auto inputs = stage_forcing_variables(*this, vars);
     for (size_t i = 0; i < user_stage_forcings.size(); ++i) {
-      auto result = user_stage_forcings[i]->forward({inputs, dt, stage});
+      auto result =
+          user_stage_forcings[i]->forward({inputs, dt.value(), stage});
       apply_extra_forcing(stage_forcing_result(result, i),
                           "User stage forcing " + std::to_string(i));
     }
@@ -284,9 +322,22 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
   }
 
   if (user_dry_before.defined()) {
-    carry_dry_source(fut_hydro_du[IDN] - user_dry_before, user_scalar_before);
+    carry_dry_source(vars, stage, fut_hydro_du[IDN] - user_dry_before,
+                     user_scalar_before);
   }
+}
 
+void MeshBlockImpl::stage_combine(Variables &vars, StepDt dt, int stage) {
+  DeferVaporCheck defer(phydro->peos.get());
+  auto &freg = phydro->flux_register();
+  auto hydro_u = vars.at("hydro_u");
+  auto scalar_s =
+      vars.count("scalar_s") ? vars.at("scalar_s") : torch::Tensor();
+  auto &fut_hydro_du = _stage_du;
+  auto &fut_scalar_ds = _stage_ds;
+
+  // the stage's prescribed-wall rates, hydro and scalar, in one batch
+  if (_wall_batch) _wall_batch->flush();
   // the stage total is final: S_d <- w1 S_d + w2 dt T_d
   freg.end_stage(dt);
 
@@ -307,8 +358,12 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
     if (_eb) scalar_s.copy_(torch::where(covered, _state.s0(), scalar_s));
     set_scalar_primitive(vars, scalar_s, hydro_u, *phydro);
   }
+}
 
-  // -------- (5) update ghost zones --------
+void MeshBlockImpl::stage_saturation(Variables &vars, StepDt dt, int stage) {
+  DeferVaporCheck defer(phydro->peos.get());
+  auto &freg = phydro->flux_register();
+  auto hydro_u = vars.at("hydro_u");
 
   // -------- (6) saturation adjustment --------
   if (stage == pintg->stages.size() - 1 && phydro->options->eos()->thermo() &&
@@ -361,19 +416,28 @@ void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
     freg.monitor().count("thermo.temp_solve", fails[1]);
     freg.monitor().count("thermo.pres_solve", fails[2]);
   }
+}
 
-  // S-K4 (K.rst 3.5): the chemistry step, the last op of the last stage of a
-  // bare block (a Mesh runs it over its blocks before its final exchange)
-  if (stage == pintg->stages.size() - 1 && _chemistry && !defer_chemistry)
-    _chemistry->forward(*this, vars, dt);
+void MeshBlockImpl::stage_chemistry(Variables &vars, StepDt dt, int stage) {
+  DeferVaporCheck defer(phydro->peos.get());
+  // S-K4 (K.rst 3.5): the chemistry step, the last op of the last stage, on a
+  // bare block and on a Mesh's block alike (before the axial closure)
+  if (stage == pintg->stages.size() - 1 && _chemistry)
+    _chemistry->forward(*this, vars, dt.value());
+}
 
+void MeshBlockImpl::stage_boundaries(Variables &vars, StepDt dt, int stage) {
+  DeferVaporCheck defer(phydro->peos.get());
   // Physical ghosts must include the final-stage species adjustment.
+  auto hydro_u = vars.at("hydro_u");
+  auto scalar_s =
+      vars.count("scalar_s") ? vars.at("scalar_s") : torch::Tensor();
   apply_boundaries(vars, hydro_u, scalar_s);
 }
 
 torch::Tensor MeshBlockImpl::axial_closure_sums() const {
   auto const &s = phydro->axial_closure_sums();  // device, FP64 (MPS: FP32)
-  auto wide = pcoord->x1v.is_mps() ? torch::kFloat32 : torch::kFloat64;
+  auto wide = PrecisionPolicy::wide(pcoord->x1v.device());
   return s.defined() ? s.clone()
                      : torch::zeros({2}, pcoord->x1v.options().dtype(wide));
 }

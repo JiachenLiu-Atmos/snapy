@@ -35,18 +35,23 @@ class CutCellReconstruction {
 };
 class ReconstructImpl;
 class RegisterMonitor;
+class RiemannSolverImpl;
 struct IdealMoistPerturbations;
 using Variables = std::map<std::string, torch::Tensor>;
 
 //! what differs between the face sweeps; everything else is shared
 struct FaceDir {
   int dim;        // DIM1 = 3, DIM2 = 2, DIM3 = 1
-  int seam_tag;   // x1_seam_rows tags 0x7730 (x2), 0x7734 (x3)
+  int seam_tag;   // x1_seam_rows tag: kTagFaceX2 / kTagFaceX3 (exchange.hpp)
   bool disabled;  // disable-flux-x<n>
 };
 
 //! FaceFloor (C.rst 3.7): the faces the reconstruction's floors changed
 void post_face_floors(ReconstructImpl const& recon, RegisterMonitor& monitor);
+//! C5: the solver's events of its last solve (riemann.pstar_clamp,
+//! riemann.llf)
+void post_riemann_events(RiemannSolverImpl const& solver,
+                         RegisterMonitor& monitor);
 
 //! the face states [wl, wr] of w along dir. perturb: the split path's
 //! background and increments (null on the total path); the FP32 split path

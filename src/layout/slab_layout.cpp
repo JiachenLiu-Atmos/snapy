@@ -24,17 +24,16 @@ void SlabLayoutImpl::_initialize() {
 }
 
 void SlabLayoutImpl::pretty_print(std::ostream& os) const {
-  options->report(os);
   os << " Rank | (rx,ry)\n";
   os << "----------------\n";
-  for (int r = 0; r < options->px() * options->py(); ++r) {
+  for (int r = 0; r < options->nblocks(); ++r) {
     os << fmt::format(" {:>3} | ({:>2},{:>2})\n", r, _coords2[r].x,
                       _coords2[r].y);
   }
 }
 
 std::tuple<int, int, int> SlabLayoutImpl::loc_of(int rank) const {
-  if (rank < 0 || rank >= options->px() * options->py()) return {-1, -1, 0};
+  if (rank < 0 || rank >= options->nblocks()) return {-1, -1, 0};
   return {_coords2[rank].x, _coords2[rank].y, 0};
 }
 
@@ -43,26 +42,11 @@ int SlabLayoutImpl::neighbor_rank(std::tuple<int, int, int> iloc,
   auto [rx, ry, _1] = iloc;
   auto [dy, dx, _2] = offset;
 
-  int nx = rx + dx;
-  int ny = ry + dy;
+  int nx = wrap_or_reject(rx + dx, options->px(), options->periodic_x());
+  if (nx < 0) return -1;
 
-  if (options->periodic_x()) {
-    if (nx < 0)
-      nx += options->px();
-    else if (nx >= options->px())
-      nx -= options->px();
-  } else {
-    if (nx < 0 || nx >= options->px()) return -1;
-  }
-
-  if (options->periodic_y()) {
-    if (ny < 0)
-      ny += options->py();
-    else if (ny >= options->py())
-      ny -= options->py();
-  } else {
-    if (ny < 0 || ny >= options->py()) return -1;
-  }
+  int ny = wrap_or_reject(ry + dy, options->py(), options->periodic_y());
+  if (ny < 0) return -1;
 
   return _rankof[linear_index2(options->px(), options->py(), ny, nx)];
 }

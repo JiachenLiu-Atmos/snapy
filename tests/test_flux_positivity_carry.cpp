@@ -17,6 +17,7 @@
 #include <kintera/constants.h>
 
 #include <kintera/thermo/eval_uhs.hpp>
+#include <snap/hydro/flux_positivity.hpp>
 
 // snap
 #include <snap/snap.h>
@@ -197,6 +198,179 @@ TEST(flux_positivity, withheld_advected_mass_keeps_its_energy_and_momentum) {
     auto on = forward_once(true, edit, 2., 3.);
     expect_carried(off, on);
   }
+}
+
+// The limiter writes the x1 total (its scale multiplies the prescribed zero,
+// its carry adds -0 there) and marks the direction like any writer; the
+// post-implicit apply re-prescribes it and clears the mark. The wall faces of
+// the limited column must be prescribed after one forward: every row but the
+// momentum rows exactly 0 on both x1 wall planes, the mark clear, while the
+// limiter did withhold on the interior faces.
+TEST(flux_positivity, the_limiter_keeps_the_wall_faces_prescribed) {
+  auto edit = [](YAML::Node&) {};
+  auto on = forward_once(true, edit, 2., 3.);
+  auto& freg = on.block->phydro->flux_register();
+  auto t = freg.total(1);
+  ASSERT_TRUE(t.defined());
+  auto coord = on.block->pcoord;
+  int il = coord->il(), iu1 = coord->iu() + 1;
+  for (int p : {il, iu1})
+    for (int r = 0; r < t.size(0); ++r) {
+      if (r == IVX || r == IVY || r == IVZ) continue;  // the free rows
+      EXPECT_EQ(t[r].select(-1, p).abs().max().item<double>(), 0.)
+          << "row " << r << " on x1 wall plane " << p;
+    }
+  EXPECT_FALSE(freg.written_since_prescribed(1))
+      << "the post-implicit apply must have cleared the mark";
+  auto off = forward_once(false, edit, 2., 3.);
+  auto fon = t.narrow(0, ICY, 2).select(-1, il + 1).abs().sum().item<double>();
+  auto foff = off.block->phydro->flux_register()
+                  .total(1)
+                  .narrow(0, ICY, 2)
+                  .select(-1, il + 1)
+                  .abs()
+                  .sum()
+                  .item<double>();
+  EXPECT_LT(fon, foff) << "the limiter withheld nothing: the gate is empty";
+}
+
+// The settling carry must leave reflecting walls with zero energy and mass
+// flux.
+TEST(flux_positivity, settling_carry_respects_reflecting_walls) {
+  auto card = YAML::LoadFile(kCard);
+  card["dynamics"]["equation-of-state"]["limiter"] = true;
+  card["dynamics"]["flux-covariance"] = false;
+  card["sedimentation"] =
+      YAML::Load("{radius: {}, density: {}, const-vsed: {cloud: -2.}}");
+  std::string name = "test_flux_positivity_carry_solid.yaml";
+  {
+    std::ofstream(name) << card;
+  }
+  auto block =
+      std::make_shared<MeshBlockImpl>(MeshBlockOptionsImpl::from_yaml(name));
+  std::remove(name.c_str());
+  auto coord = block->pcoord;
+  int il = coord->il();
+  auto w = torch::zeros({block->phydro->peos->nvar(), coord->options->nc3(),
+                         coord->options->nc2(), coord->options->nc1()},
+                        torch::kFloat64);
+  w[IDN].fill_(1.);
+  w[IPR].fill_(1.e5);
+  w[IVY].fill_(3.);
+  w[ICY].fill_(0.01);      // vapor
+  w[ICY + 1].fill_(0.02);  // cloud
+  double fall[6] = {1., 0.1, 0.01, 0.01, 0.1, 1.};
+  for (int c = 0; c < 6; ++c)
+    w.narrow(0, ICY, 2).select(-1, il + c).mul_(fall[c]);
+  Variables vars;
+  vars["hydro_w"] = w;
+  block->initialize(vars);
+  block->phydro->forward(1., vars.at("hydro_u"), vars);
+
+  auto& freg = block->phydro->flux_register();
+  auto t = freg.total(1);
+  ASSERT_TRUE(t.defined());
+  for (int p : {il, coord->iu() + 1})
+    for (int r = 0; r < t.size(0); ++r) {
+      if (r == IVX || r == IVY || r == IVZ) continue;  // the free rows
+      EXPECT_EQ(t[r].select(-1, p).abs().max().item<double>(), 0.)
+          << "row " << r << " on the reflecting face " << p;
+    }
+  EXPECT_FALSE(freg.written_since_prescribed(1));
+}
+
+// #315, the unit case: a settling flux through a prescribed face
+// (the reviewer's reproduction). After the face is prescribed, the carry
+// with an fsed1 that crosses it must mark the direction (RED at 3a2283bc:
+// the mark stays clear and the carry's energy flux stays on the face), and
+// the apply then clears the face and books the removal.
+TEST(flux_positivity,
+     a_settling_carry_on_a_prescribed_face_calls_for_the_apply) {
+  auto arm = forward_once(true, [](YAML::Node&) {}, 0., 3.);
+  auto block = arm.block;
+  auto& reg = block->phydro->flux_register();
+  reg.set_wall_batch(nullptr);  // book at the call, as a register alone does
+  auto coord = block->pcoord;
+  auto t = reg.total(1);
+  ASSERT_TRUE(t.defined());
+  int il = coord->il(), face = il + 3, ny = 2;
+  reg.begin_step();
+  reg.begin_stage(0, block->pintg->stages[0]);
+  auto mask = torch::zeros(t.sizes(), t.options().dtype(torch::kBool));
+  mask.select(-1, face).fill_(true);
+  reg.set_prescribed(1, mask, torch::zeros_like(t));
+  reg.apply_prescribed(1);
+  ASSERT_FALSE(reg.written_since_prescribed(1));
+  ASSERT_EQ(t.select(-1, face).abs().max().item<double>(), 0.);
+  auto cells =
+      std::vector<int64_t>{ny, t.size(1), t.size(2), coord->options->nc1()};
+  auto theta = torch::full(cells, 0.5, t.options());
+  // the two parts of the settling carry (F - fsed1, then fsed1) carry the
+  // energy of their own donors, the cells below and above the face: with a
+  // uniform species energy they cancel, so give it a gradient along x1
+  auto hspec = torch::ones(cells, t.options()) *
+               (1. + 0.1 * torch::arange(coord->options->nc1(), t.options()));
+  auto vel = torch::zeros({3, t.size(1), t.size(2), coord->options->nc1()},
+                          t.options());
+  auto fsed = torch::zeros({ny, t.size(1), t.size(2), t.size(3)}, t.options());
+  fsed[1].select(-1, face).fill_(-1.);  // cloud settling through the face
+  flux_positivity_carry_(theta, hspec, vel, reg, coord, fsed);
+  ASSERT_NE(t[IPR].select(-1, face).abs().max().item<double>(), 0.)
+      << "the carry left no energy flux on the face: nothing to pin";
+  EXPECT_TRUE(reg.written_since_prescribed(1))
+      << "the settling carry must call for the post-implicit apply";
+  // the production gate (HydroImpl::forward, post_implicit): the apply runs
+  // only when the direction is marked, so RED keeps the flux and books 0
+  auto area = coord->face_area1().narrow(2, 0, t.size(3)).to(t.options());
+  auto expected = -(area.select(-1, face) * t[IPR].select(-1, face)).sum();
+  if (reg.written_since_prescribed(1)) reg.apply_prescribed(1);
+  EXPECT_EQ(t[IPR].select(-1, face).abs().max().item<double>(), 0.)
+      << "the face was not re-prescribed";
+  reg.end_stage(1.);  // rk3 stage 0: w2 = 1, dt = 1, so the amount is the rate
+  auto booked = reg.monitor().amounts("boundary.prescribed")[IPR];
+  EXPECT_LT(booked.item<double>(), 0.) << "the removal was not booked";
+  EXPECT_DOUBLE_EQ(booked.item<double>(), expected.item<double>())
+      << "the booking is not -sum A_f T_IPR over the face";
+}
+
+// The register owns the mark: every add and scale marks the direction, and
+// the post-implicit apply re-prescribes a marked direction. The carry
+// without a settling part writes the x1 total (-0 on the prescribed face)
+// and so marks it, as any writer does (RED at 4c023985: the carry passed
+// keeps_prescribed and left the mark clear). The apply then finds the face
+// at 0 and books 0.
+TEST(flux_positivity, a_carry_without_settling_marks_the_direction) {
+  auto arm = forward_once(true, [](YAML::Node&) {}, 0., 3.);
+  auto block = arm.block;
+  auto& reg = block->phydro->flux_register();
+  reg.set_wall_batch(nullptr);  // book at the call, as a register alone does
+  auto coord = block->pcoord;
+  auto t = reg.total(1);
+  ASSERT_TRUE(t.defined());
+  int il = coord->il(), face = il + 3, ny = 2;
+  reg.begin_step();
+  reg.begin_stage(0, block->pintg->stages[0]);
+  auto mask = torch::zeros(t.sizes(), t.options().dtype(torch::kBool));
+  mask.select(-1, face).fill_(true);
+  reg.set_prescribed(1, mask, torch::zeros_like(t));
+  reg.apply_prescribed(1);
+  ASSERT_FALSE(reg.written_since_prescribed(1));
+  auto cells =
+      std::vector<int64_t>{ny, t.size(1), t.size(2), coord->options->nc1()};
+  auto theta = torch::full(cells, 0.5, t.options());
+  auto hspec = torch::ones(cells, t.options());
+  auto vel = torch::zeros({3, t.size(1), t.size(2), coord->options->nc1()},
+                          t.options());
+  flux_positivity_carry_(theta, hspec, vel, reg, coord);
+  EXPECT_EQ(t[IPR].select(-1, face).abs().max().item<double>(), 0.)
+      << "the carry wrote the prescribed face";
+  EXPECT_TRUE(reg.written_since_prescribed(1))
+      << "a write to the direction must mark it";
+  reg.apply_prescribed(1);
+  EXPECT_FALSE(reg.written_since_prescribed(1));
+  reg.end_stage(1.);
+  auto booked = reg.monitor().amounts("boundary.prescribed")[IPR];
+  EXPECT_EQ(booked.item<double>(), 0.) << "nothing was on the face to remove";
 }
 
 // The same column with a uniform species ratio: the dry air is drained as hard

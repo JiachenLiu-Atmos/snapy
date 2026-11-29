@@ -602,7 +602,6 @@ TEST(forcing, implicit_correction_reports_total_energy_delta) {
 
     auto gravity = ConstGravityOptionsImpl::create();
     gravity->grav1(-1.);
-    gravity->gravity_work("face");  // the form these tests pin
     options->hydro()->grav() = gravity;
 
     if (implicit) {
@@ -639,8 +638,8 @@ TEST(forcing, implicit_correction_reports_total_energy_delta) {
             0.);
 }
 
-// The corrected potential-energy work gravity-work: face books for a density
-// change drho of the interior x1 cells [is, ie) of a cartesian deck,
+// The corrected potential-energy work face-based gravity work books for a
+// density change drho of the interior x1 cells [is, ie) of a cartesian deck,
 // grav1 <(x1 - x1v)^2> d(drho)/dx1 (gravity_work_radial.hpp). E + P, not
 // E + PE_d, is what face work conserves, so the energy checks below add it.
 static torch::Tensor booked_pe_work(Coordinate const& coord,
@@ -663,7 +662,6 @@ std::tuple<double, torch::Tensor, bool> implicit_gravity_energy(
 
   auto gravity = ConstGravityOptionsImpl::create();
   gravity->grav1(-1.);
-  gravity->gravity_work("face");  // the form these tests pin
   options->hydro()->grav() = gravity;
   auto icorr = ImplicitOptionsImpl::create();
   icorr->scheme(1);
@@ -951,7 +949,6 @@ TEST(forcing, vertical_gravity_work_uses_continuity_mass_flux) {
 
   auto gravity = ConstGravityOptionsImpl::create();
   gravity->grav1(-1.);
-  gravity->gravity_work("face");  // the form these tests pin
   options->hydro()->grav() = gravity;
 
   auto block = std::make_shared<MeshBlockImpl>(options);
@@ -1003,7 +1000,6 @@ TEST(forcing, vertical_gravity_work_includes_sedimentation_mass_flux) {
 
   auto gravity = ConstGravityOptionsImpl::create();
   gravity->grav1(-1.);
-  gravity->gravity_work("face");  // the form these tests pin
   options->hydro()->grav() = gravity;
 
   auto block = std::make_shared<MeshBlockImpl>(options);
@@ -1063,7 +1059,6 @@ TEST(forcing, vertical_gravity_work_excludes_horizontal_mass_divergence) {
 
   auto gravity = ConstGravityOptionsImpl::create();
   gravity->grav1(-1.);
-  gravity->gravity_work("face");  // the form these tests pin
   options->hydro()->grav() = gravity;
 
   auto block = std::make_shared<MeshBlockImpl>(options);
@@ -1132,7 +1127,6 @@ static void implicit_gravity_work_holds_under_rk3_stage_weighting(
 
     auto gravity = ConstGravityOptionsImpl::create();
     gravity->grav1(-1.);
-    gravity->gravity_work("face");  // the form these tests pin
     options->hydro()->grav() = gravity;
     auto icorr = ImplicitOptionsImpl::create();
     icorr->scheme(1);
@@ -1214,7 +1208,6 @@ TEST(forcing, rk3_stage_is_published_by_block_step) {
   options->intg()->type("rk3");
   auto gravity = ConstGravityOptionsImpl::create();
   gravity->grav1(-1.);
-  gravity->gravity_work("face");  // the form these tests pin
   options->hydro()->grav() = gravity;
   auto icorr = ImplicitOptionsImpl::create();
   icorr->scheme(1);
@@ -1442,7 +1435,6 @@ TEST(forcing, sedimentation_is_sealed_only_at_physical_walls) {
   options->hydro()->icorr() = nullptr;
   auto gravity = ConstGravityOptionsImpl::create();
   gravity->grav1(-1.);
-  gravity->gravity_work("face");  // the form these tests pin
   options->hydro()->grav() = gravity;
   options->bfuncs()[BoundaryFace::kInnerX1] = nullptr;
   auto block = std::make_shared<MeshBlockImpl>(options);
@@ -1457,5 +1449,40 @@ TEST(forcing, sedimentation_is_sealed_only_at_physical_walls) {
     auto vsed = block->phydro->psed->vsed[0];
     EXPECT_DOUBLE_EQ(vsed.select(-1, il).item<double>(), -2.);
     EXPECT_DOUBLE_EQ(vsed.select(-1, iu + 1).item<double>(), 0.);
+  }
+}
+
+TEST(forcing, layer_depth_preserves_true_division_bits) {
+  for (auto device :
+       {torch::Device(torch::kCPU), torch::Device(torch::kCUDA)}) {
+    if (device.is_cuda() && !snapy_cuda_test_enabled()) continue;
+    for (auto dtype : {torch::kFloat64, torch::kFloat32}) {
+      auto block = make_block();
+      block->to(device, dtype);
+      // A non-power-of-two width makes reciprocal rounding observable.
+      block->pcoord->dx1f.fill_(312.5);
+      auto w = make_primitive(block).to(device, dtype);
+      auto op = BotHeatOptionsImpl::from_yaml(
+          YAML::Load("bot-heat: {flux: 7., depth: 2}"));
+      LayerHeat heat(op, block->phydro.get());
+      auto denominator = block->pcoord->dx1f[block->pcoord->il()] * 2;
+      for (int i = 1; i <= 64; ++i) {
+        double dt = 0.00173 * i;
+        auto expected = torch::zeros_like(w);
+        expected[IPR].narrow(-1, block->pcoord->il(), 2) +=
+            (dt * 7.) / denominator;
+        for (bool tensor_dt : {false, true}) {
+          auto actual = torch::zeros_like(w);
+          auto step = tensor_dt
+                          ? StepDt::device(torch::full(
+                                {}, dt, w.options().dtype(torch::kFloat64)))
+                          : StepDt(dt);
+          heat->add(actual, {w, {}, step});
+          ASSERT_TRUE(torch::equal(actual, expected))
+              << device << " " << dtype << " dt=" << dt
+              << " tensor=" << tensor_dt;
+        }
+      }
+    }
   }
 }
