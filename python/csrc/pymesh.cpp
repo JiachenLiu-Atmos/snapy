@@ -24,12 +24,7 @@ void bind_mesh(py::module& m) {
       py::class_<snap::MeshOptionsImpl, snap::MeshOptions>(m, "MeshOptions");
 
   pyMeshBlockOptions.def(py::init<>())
-      .def("__repr__",
-           [](const snap::MeshBlockOptions& a) {
-             std::stringstream ss;
-             a->report(ss);
-             return fmt::format("MeshBlockOptions(\n{})", ss.str());
-           })
+      .def("__repr__", &snap_python::options_repr)
       .def_static("from_yaml", &snap::MeshBlockOptionsImpl::from_yaml,
                   py::arg("filename"), py::arg("verbose") = false)
       .def("device_str", &snap::MeshBlockOptionsImpl::device_str)
@@ -116,6 +111,8 @@ void bind_mesh(py::module& m) {
   pyMeshOptions.def(py::init<>())
       .def("__repr__",
            [](const snap::MeshOptions& a) {
+             if (!a->block() || !a->block()->layout())
+               return std::string("MeshOptions(block=None)");
              return fmt::format("MeshOptions(blocks_per_process={})",
                                 a->blocks_per_process());
            })
@@ -151,8 +148,8 @@ void bind_mesh(py::module& m) {
             }
             coord->nx2(nx2);
             coord->nx3(nx3);
-            coord->global_nx2(nx2 * layout->px());
-            coord->global_nx3(nx3 * layout->py());
+            coord->global_nx2(nx2 * layout->nb(2));
+            coord->global_nx3(nx3 * layout->nb(3));
           },
           py::arg("nx2"), py::arg("nx3"))
       .ADD_OPTION(snap::MeshBlockOptions, snap::MeshOptionsImpl, block)
@@ -298,6 +295,19 @@ without its closure (the flux-form Coriolis torque only).)doc")
             d["graph_fp64"] = c.graph_fp64;
             d["graph_fp32"] = c.graph_fp32;
             d["eager_reasons"] = c.eager_reasons;
+            py::list rows;
+            for (auto const& s : c.segments) {
+              py::dict r;
+              r["index"] = s.index;
+              r["kind"] = s.kind;
+              r["capturable"] = s.capturable;
+              r["reads_host_dt"] = s.reads_host_dt;
+              r["host"] = s.host;
+              r["ops"] = s.ops;
+              r["reasons"] = s.reasons;
+              rows.append(r);
+            }
+            d["segments"] = rows;
             return d;
           },
           py::arg("vars"))
@@ -350,8 +360,8 @@ without its closure (the flux-form Coriolis torque only).)doc")
             self.set_chemistry(*r);
           },
           py::arg("reactions"),
-          R"doc(V3 S-K4: one chemistry adapter per block, run in the last
-stage's global phase before the final exchange.)doc")
+          R"doc(V3 S-K4: one chemistry adapter per block, run as each block's
+last-stage op, before the axial closure, as on a bare block.)doc")
       .def("exchange", &snap::MeshImpl::exchange, py::arg("vars"),
            py::arg("opts"), py::call_guard<py::gil_scoped_release>())
       .def("exchange_ghost_zones", &snap::MeshImpl::exchange_ghost_zones,
@@ -365,6 +375,7 @@ stage's global phase before the final exchange.)doc")
            py::arg("vars"), py::arg("time"), py::arg("dt"))
       .def("check_redo", &snap::MeshImpl::check_redo, py::arg("vars"))
       .def("set_cycle", &snap::MeshImpl::set_cycle, py::arg("cycle"))
+      .def("execution_report", &snap::MeshImpl::execution_report)
       .def("finalize", &snap::MeshImpl::finalize, py::arg("vars"),
            py::arg("time"));
 }

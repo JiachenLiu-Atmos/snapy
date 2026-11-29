@@ -23,21 +23,22 @@
 #include <snap/output/writer_core.hpp>
 #include <snap/utils/log.hpp>
 
+#include "exchange_cut.hpp"
 #include "meshblock.hpp"
 #include "meshblock_internal.hpp"
 #include "stage_executor.hpp"
 
 namespace snap {
 
-void MeshBlockImpl::exchange(Variables &vars, SyncOptions const &opts) const {
+void MeshBlockImpl::exchange(Variables& vars, SyncOptions const& opts) const {
   // A subdivided cubed-sphere panel packs its cross-panel strip EXTENDED into
   // its own tangential halo (cs_interp_margin), and that halo is only written
   // by deserialize(). So the intra-panel round must COMPLETE before the
   // cross-panel round packs, which one round cannot do. Corners are synthesized
   // from the edge strips, so they come after both.
-  auto const &lo = *options->layout();
+  auto const& lo = *options->layout();
   if (opts.interpolate() && !opts.intra_panel_only() &&
-      !opts.cross_panel_only() && lo.type() == "cubed-sphere" &&
+      !opts.cross_panel_only() && lo.is_cubed_sphere() &&
       (lo.px() > 1 || lo.py() > 1)) {
     SyncOptions intra = opts, cross = opts;
     _exchange_once(vars, intra.intra_panel_only(true).interpolate(false));
@@ -49,31 +50,58 @@ void MeshBlockImpl::exchange(Variables &vars, SyncOptions const &opts) const {
   _exchange_once(vars, opts);
 }
 
-void MeshBlockImpl::_exchange_once(Variables &vars,
-                                   SyncOptions const &opts) const {
+void MeshBlockImpl::_exchange_once(Variables& vars,
+                                   SyncOptions const& opts) const {
   std::vector<CommWorkPtr> works;
   begin_exchange(vars, opts);
   launch_exchange(opts, works);
   finalize_exchange(vars, opts, works);
 }
 
-void MeshBlockImpl::begin_exchange(Variables &vars,
-                                   SyncOptions const &opts) const {
+torch::Tensor MeshBlockImpl::board_buffer(std::tuple<int, int, int> key,
+                                          torch::Tensor const& like) const {
+  auto& buf = board_buffers[key];
+  ensure_like(buf, like);
+  return buf;
+}
+
+void MeshBlockImpl::begin_exchange(Variables& vars,
+                                   SyncOptions const& opts) const {
+  // the pack: device copies into the cached send buffers (captured in a
+  // segment, B3; the warm-up allocates them)
   _playout->serialize(this, vars, opts);
 }
 
-void MeshBlockImpl::launch_exchange(SyncOptions const &opts,
-                                    std::vector<CommWorkPtr> &works) const {
-  _playout->launch_exchange(this, opts, works);
+void MeshBlockImpl::launch_exchange(SyncOptions const& opts,
+                                    std::vector<CommWorkPtr>& works) const {
+  // B3: a cut in a segment capture (exchange_cut decides; else the launch as
+  // is). The host step is the rendezvous with this process's blocks (and
+  // their seam copies) or the communicator, waited on, so the unpack
+  // (finalize_exchange: deserialize into the ghosts) is device work in the
+  // segment's next graph. It runs again at every replay, when the pack ran
+  // inside a graph and set no host state: it restores the send and receive
+  // buffers this pack chose (serialize points them at its cache entry)
+  if (!in_segment_capture()) {
+    _playout->launch_exchange(this, opts, works);
+    return;
+  }
+  exchange_cut([this, opts, sends = send_bufs, recvs = recv_bufs]() {
+    send_bufs = sends;
+    recv_bufs = recvs;
+    std::vector<CommWorkPtr> w;
+    _playout->launch_exchange(this, opts, w);
+    for (auto& x : w)
+      if (x) x->wait();
+  });
 }
 
-void MeshBlockImpl::finalize_exchange(Variables &vars, SyncOptions const &opts,
-                                      std::vector<CommWorkPtr> &works) const {
+void MeshBlockImpl::finalize_exchange(Variables& vars, SyncOptions const& opts,
+                                      std::vector<CommWorkPtr>& works) const {
   _playout->finalize(this, vars, opts, works);
 }
 
-void MeshBlockImpl::exchange_state(Variables &vars, char const *hydro, int type,
-                                   char const *scalar) {
+void MeshBlockImpl::exchange_state(Variables& vars, char const* hydro, int type,
+                                   char const* scalar) {
   SyncOptions opts;
   opts.interpolate(true).type(type);
   Variables sync_vars;
@@ -87,7 +115,7 @@ void MeshBlockImpl::exchange_state(Variables &vars, char const *hydro, int type,
   }
 }
 
-void MeshBlockImpl::exchange_ghost_zones(Variables &vars) {
+void MeshBlockImpl::exchange_ghost_zones(Variables& vars) {
   auto hydro_u = vars.at("hydro_u");
   auto scalar_s =
       vars.count("scalar_s") ? vars.at("scalar_s") : torch::Tensor();
@@ -104,8 +132,8 @@ void MeshBlockImpl::exchange_ghost_zones(Variables &vars) {
   // cells whose stencils reach it, depend on the decomposition.
   {
     int ng = pcoord->options->nghost();
-    auto const &fns = options->bfuncs();
-    auto const &names = options->bcnames();
+    auto const& fns = options->bfuncs();
+    auto const& names = options->bcnames();
     BoundaryFuncOptions op;
     op.nghost(ng);
     op.eos = phydro->peos.get();
@@ -116,7 +144,7 @@ void MeshBlockImpl::exchange_ghost_zones(Variables &vars) {
       // Cubed-sphere horizontal custom callbacks are built-in no-ops:
       // exchange owns these faces and their radial wall intersections.
       // Check callback identity, not its name, to retain genuine custom BCs.
-      if (options->layout()->type() == "cubed-sphere" && face >= 2 &&
+      if (options->layout()->is_cubed_sphere() && face >= 2 &&
           is_custom_noop(fns[face]))
         return false;
       return !(static_cast<size_t>(face) < names.size() &&
@@ -183,7 +211,7 @@ bool MeshBlockImpl::has_radiating_boundary() const {
   return false;
 }
 
-void MeshBlockImpl::apply_boundaries(Variables &vars, torch::Tensor hydro,
+void MeshBlockImpl::apply_boundaries(Variables& vars, torch::Tensor hydro,
                                      torch::Tensor tracers, bool primitive) {
   BoundaryFuncOptions op;
   op.nghost(pcoord->options->nghost());
@@ -226,7 +254,7 @@ void MeshBlockImpl::apply_boundaries(Variables &vars, torch::Tensor hydro,
   };
 
   for (int f = 0; f < options->bfuncs().size(); ++f) {
-    auto const &fn = options->bfuncs()[f];
+    auto const& fn = options->bfuncs()[f];
     int dim = 3 - f / 2;
     if (!fn || hydro.size(dim) == 1) continue;
     if (radiating && is_outflow(fn)) {

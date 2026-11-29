@@ -166,7 +166,9 @@ class MeshBlock:
     def execution_capability(self, vars: Variables) -> dict:
         """This block's row of the capability matrix: eager_fp64/eager_fp32
         (its precision), graph_fp64/graph_fp32 (it can run as CUDA graphs) and
-        eager_reasons (why its stages run eager)."""
+        eager_reasons (why its stages run eager), and segments: one row per
+        segment of its stage schedule (index, kind, capturable, reads_host_dt,
+        ops, reasons)."""
         ...
     def bump_config_generation(self) -> None:
         """Recapture every CUDA graph at the next stage."""
@@ -224,8 +226,8 @@ class Mesh:
     def buffer(self, name: str) -> torch.Tensor: ...
     def forward(self, vars: MeshVariables, dt: float, stage: int) -> None: ...
     def set_chemistry(self, reactions) -> None:
-        """V3 S-K4: one chemistry adapter per block, run in the last stage's
-        global phase before the final exchange."""
+        """V3 S-K4: one chemistry adapter per block, run as each block's
+        last-stage op, before the axial closure, as on a bare block."""
         ...
     def initialize(
         self, vars: MeshVariables, restart_files: Sequence[str] = ...
@@ -246,4 +248,8 @@ class Mesh:
         """
         ...
     def set_cycle(self, cycle: int) -> None: ...
+    def execution_report(self) -> dict[str, int]:
+        """The counters of the stage executor all blocks share: captures,
+        replays, eager block-stages, graphs."""
+        ...
     def finalize(self, vars: MeshVariables, time: float) -> int: ...

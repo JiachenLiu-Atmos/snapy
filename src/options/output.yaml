@@ -1,12 +1,11 @@
 # Options of one entry of the deck's `outputs:` list (OutputOptionsImpl,
 # src/output/output_type.hpp). tools/gen_options.py generates the members,
-# report(), the deck reader, the Python bindings and the stub block of
+# the deck reader, the Python bindings and the stub block of
 # python/snapy/output.pyi from this table. Columns: see
 # tools/gen_options.py.
 module: output
 struct: OutputOptionsImpl
 yaml_node: outputs[]
-report_title: "-- output options --"
 pyi: {file: python/snapy/output.pyi, cls: OutputOptions}
 doc: >
   One output stream. The deck lists them under `outputs:`; each entry is
@@ -18,7 +17,6 @@ options:
   - {name: output_sumx2, key: output_sumx2, type: bool, default: false, doc: "Sum over x2."}
   - {name: output_sumx3, key: output_sumx3, type: bool, default: false, doc: "Sum over x3."}
   - {name: include_ghost_zones, key: include_ghost_zones, type: bool, default: false, doc: "Write the ghost zones too."}
-  - {name: cartesian_vector, key: cartesian_vector, type: bool, default: false, doc: "Write vectors in Cartesian components."}
   - name: double_precision
     key: double_precision
     type: bool
@@ -37,10 +35,8 @@ options:
     read: required
     error: "OutputOptions::from_yaml: output file type must be specified"
     doc: "Writer: netcdf, pnetcdf, restart or budget (the budget time series)."
-  - {name: data_format, key: data_format, type: string, read: if_present, doc: "Data format string."}
   - {name: variables, key: variables, type: "list[string]", read: if_present, doc: "Variables to write."}
   - {name: combine, key: combine, type: bool, default: true, doc: "Combine the per-block files after writing."}
-  - {name: verbose, key: verbose, type: bool, default: false, doc: "Verbose writer."}
 check_sets:
   domain:
     args: "CoordinateOptionsImpl const& co"

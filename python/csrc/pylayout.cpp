@@ -25,22 +25,10 @@ void bind_layout(py::module& m) {
                                                                "LayoutOptions");
 
   pyLayoutOptions.def(py::init<>())
-      .def("__repr__",
-           [](const snap::LayoutOptions& a) {
-             std::stringstream ss;
-             a->report(ss);
-             return fmt::format("LayoutOptions(\n{})", ss.str());
-           })
-      .ADD_OPTION(std::string, snap::LayoutOptionsImpl, type)
-      .ADD_OPTION(int, snap::LayoutOptionsImpl, px)
-      .ADD_OPTION(int, snap::LayoutOptionsImpl, py)
-      .ADD_OPTION(int, snap::LayoutOptionsImpl, pz)
+      .def("__repr__", &snap_python::options_repr)
       .ADD_OPTION(bool, snap::LayoutOptionsImpl, periodic_x)
       .ADD_OPTION(bool, snap::LayoutOptionsImpl, periodic_y)
       .ADD_OPTION(bool, snap::LayoutOptionsImpl, periodic_z)
-      .ADD_OPTION(bool, snap::LayoutOptionsImpl, verbose)
-      .ADD_OPTION(std::string, snap::LayoutOptionsImpl, backend)
-      .ADD_OPTION(std::string, snap::LayoutOptionsImpl, device)
       .ADD_OPTION(std::string, snap::LayoutOptionsImpl, master_addr)
       .ADD_OPTION(int, snap::LayoutOptionsImpl, master_port)
       .ADD_OPTION(int, snap::LayoutOptionsImpl, root_rank)
@@ -49,8 +37,10 @@ void bind_layout(py::module& m) {
       .ADD_OPTION(int, snap::LayoutOptionsImpl, world_size)
       .ADD_OPTION(int, snap::LayoutOptionsImpl, rank)
       .ADD_OPTION(int, snap::LayoutOptionsImpl, local_rank)
-      .ADD_OPTION(int, snap::LayoutOptionsImpl, blocks_per_process)
-      .ADD_OPTION(int, snap::LayoutOptionsImpl, device_id);
+      .ADD_OPTION(int, snap::LayoutOptionsImpl, device_id)
+  // the rows of src/options/layout.yaml
+#include <snap_options/layout_pybind.inc>
+      ;  // NOLINT(whitespace/semicolon)
 
   auto pySyncOptions = py::class_<snap::SyncOptions>(m, "SyncOptions");
   py::setattr(pySyncOptions, "DIM1", py::int_((int)snap::SyncOptions::DIM1));
@@ -74,12 +64,10 @@ void bind_layout(py::module& m) {
   py::class_<snap::LayoutImpl, snap::Layout>(m, "Layout")
       .def(py::init<snap::LayoutOptions>(), py::arg("options"))
       .def_readonly("options", &snap::LayoutImpl::options)
-      .def("__repr__",
-           [](const snap::LayoutImpl& self) {
-             std::stringstream ss;
-             self.options->report(ss);
-             return fmt::format("Layout(\n{})", ss.str());
-           })
+      .def("__repr__", &snap_python::module_repr<snap::LayoutImpl>,
+           py::prepend())
+      .def("__str__", &snap_python::module_repr<snap::LayoutImpl>,
+           py::prepend())
       .def("get_procs", &snap::LayoutImpl::get_procs)
       .def("rank_of", &snap::LayoutImpl::rank_of)
       .def("loc_of", &snap::LayoutImpl::loc_of)

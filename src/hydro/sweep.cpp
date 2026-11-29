@@ -9,6 +9,7 @@
 #include <snap/eb/sphere_transport.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/mesh/meshblock.hpp>
+#include <snap/recon/conversion.hpp>
 
 #include "hydro.hpp"
 
@@ -140,11 +141,27 @@ torch::Tensor CutCellReconstruction::wall_state() const {
   return _mapped ? _mapped->wall() : evaluate(_geometry.wall_centroid);
 }
 
+// the static face gauge: the mean pressure0 of the two cells beside each face
+// along `axis` (the first face repeats the first cell)
+static torch::Tensor static_face_gauge(torch::Tensor const& p0, int axis) {
+  int n = p0.size(axis);
+  auto below =
+      torch::cat({p0.narrow(axis, 0, 1), p0.narrow(axis, 0, n - 1)}, axis);
+  return 0.5 * (p0 + below);
+}
+
 void post_face_floors(ReconstructImpl const& recon, RegisterMonitor& monitor) {
-  if (!recon.floored.defined()) return;
-  monitor.count("face_floor.rho", recon.floored[0]);
-  monitor.count("face_floor.p", recon.floored[1]);
-  monitor.count("face_floor.species", recon.floored[2]);
+  // one mask per floor that ran: the monitor reduces the stage's masks
+  // together at its flush
+  static char const* const names[] = {"face_floor.rho", "face_floor.p",
+                                      "face_floor.species"};
+  for (auto const& [row, mask] : recon.floored) monitor.count(names[row], mask);
+}
+
+void post_riemann_events(RiemannSolverImpl const& solver,
+                         RegisterMonitor& monitor) {
+  static char const* const names[] = {"riemann.pstar_clamp", "riemann.llf"};
+  for (auto const& [row, mask] : solver.events) monitor.count(names[row], mask);
 }
 
 torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
@@ -155,8 +172,11 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   int dim = dir.dim;
   auto& monitor = hydro.flux_register().monitor();
   auto recon = dim == DIM1 ? hydro.precon1 : hydro.precon23;
+  // conversion order 4: x2/x3 faces read density-weighted u and q (#289)
+  auto const* conv = dim == DIM1 ? nullptr : hydro.conversion4();
+  auto const& in = conv ? conv->horizontal_input(w) : w;
   if (!hydro.fp32()) {
-    auto lr = recon->forward(w, dim);
+    auto lr = recon->forward(in, dim);
     post_face_floors(*recon, monitor);
     return lr;
   }
@@ -168,7 +188,7 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   // |pressure0 - gauge| at half the range, as small as any constant can.
   auto [lo, hi] = torch::aminmax(perturb->pressure0, dim - 1, true);
   auto gauge = 0.5 * (lo + hi);
-  auto input = w.to(torch::kFloat32);
+  auto input = in.to(torch::kFloat32);
   input[IPR].copy_((perturb->pressure0 - gauge) + perturb->pressure_delta);
   auto lr = recon->forward(input, dim, false);
   post_face_floors(*recon, monitor);
@@ -185,12 +205,7 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   bool active_horizontal = (dim == DIM2 && !hydro.options->disable_flux_x2()) ||
                            (dim == DIM3 && !hydro.options->disable_flux_x3());
   if (active_horizontal && !hydro.flux_covariance()) {
-    int axis = dim - 1;
-    auto p0 = perturb->pressure0;
-    int n = p0.size(axis);
-    auto below =
-        torch::cat({p0.narrow(axis, 0, 1), p0.narrow(axis, 0, n - 1)}, axis);
-    background = 0.5 * (p0 + below);
+    background = static_face_gauge(perturb->pressure0, dim - 1);
     auto pressure = lr.select(1, IPR).to(torch::kFloat64);
     pressure += gauge;
     monitor.count(
@@ -227,11 +242,7 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
                    torch::Tensor central) {
   // the solve's events (C5): hllc's clamped contact pressure, roe's LLF
   auto post_events = [&] {
-    if (!hydro.priemann->events.defined()) return;
-    hydro.flux_register().monitor().count("riemann.pstar_clamp",
-                                          hydro.priemann->events[0]);
-    hydro.flux_register().monitor().count("riemann.llf",
-                                          hydro.priemann->events[1]);
+    post_riemann_events(*hydro.priemann, hydro.flux_register().monitor());
   };
   if (auto g = hydro.pmb->eb_geometry(); g && g->panel >= 0) {
     sphere_riemann(hydro, lr, dim, flux, face_pressure, central);
@@ -249,12 +260,7 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
     // be hydrostatic. Its full gradient is retained in the momentum source.
     // A static gauge keeps physical pressure increments in the Riemann
     // flux instead of moving them into a difference of large backgrounds.
-    int axis = dim - 1;
-    auto p0 = perturb->pressure0;
-    int n = p0.size(axis);
-    auto below =
-        torch::cat({p0.narrow(axis, 0, 1), p0.narrow(axis, 0, n - 1)}, axis);
-    background = 0.5 * (p0 + below);
+    background = static_face_gauge(perturb->pressure0, dim - 1);
     lr = lr.clone();
     lr[ILT][IPR] -= background;
     lr[IRT][IPR] -= background;

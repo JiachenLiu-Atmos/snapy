@@ -34,28 +34,6 @@ struct ScalarOptionsImpl {
       std::string const& filename, bool verbose = false);
 
   ScalarOptionsImpl() = default;
-  void report(std::ostream& os) const {
-    os << "-- scalar options --\n";
-    os << "* verbose = " << (verbose() ? "true" : "false") << "\n"
-       << "* nvar = " << nvar() << "\n"
-       << "* names = " << fmt::format("{}", names()) << "\n"
-       << "* upper-bound = " << upper_bound() << "\n";
-    if (recon()) {
-      recon()->report(os);
-    }
-    if (riemann()) {
-      riemann()->report(os);
-    }
-    if (thermo()) {
-      os << "-- thermo options --\n";
-      thermo()->report(os);
-    }
-    if (kinetics()) {
-      os << "-- kinetics options --\n";
-      kinetics()->report(os);
-    }
-  }
-
   ADD_ARG(bool, verbose) = false;
   ADD_ARG(int, nvar) = 0;
   ADD_ARG(std::vector<std::string>, names);
@@ -113,12 +91,8 @@ class ScalarImpl : public torch::nn::Cloneable<ScalarImpl> {
   int nvar() const { return options ? options->nvar() : 0; }
   virtual double max_time_step(torch::Tensor w) const { return 1.e9; }
 
-  torch::Tensor get_buffer(std::string var) const {
-    return named_buffers()[var];
-  }
-
   //! Advance the conserved variables by one time step.
-  torch::Tensor forward(double dt, torch::Tensor scalar_u,
+  torch::Tensor forward(StepDt dt, torch::Tensor scalar_u,
                         Variables const& other);
 };
 
