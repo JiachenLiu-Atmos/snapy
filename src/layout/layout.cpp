@@ -10,9 +10,13 @@
 #include <optional>
 #include <random>
 #include <sstream>
+#include <utility>
 
 // base
 #include <configure.h>
+
+// torch
+#include <c10/util/ScopeExit.h>
 
 #ifdef USE_CUDA
 #include <ATen/cuda/CUDAEvent.h>
@@ -21,6 +25,8 @@
 
 // snap
 #include <snap/input/check_keys.hpp>
+#include <snap/input/report.hpp>
+#include <snap/mesh/exchange_cut.hpp>
 #include <snap/mesh/meshblock.hpp>
 #include <snap/utils/log.hpp>
 
@@ -28,6 +34,8 @@
 #include "layout.hpp"
 
 namespace snap {
+
+#include <snap_options/layout_read.inc>
 
 std::string default_backend() {
 #ifdef USE_UCX
@@ -39,6 +47,89 @@ std::string default_backend() {
   return "gloo";
 #endif
 }
+
+// Routes name slots only. Each exchange reads the tensors currently packed
+// into those slots, including after a change of variables or tensor sizes.
+struct LocalExchangePlan {
+  struct Route {
+    LayoutImpl* sender;
+    int send_slot;
+    int recv_slot;
+  };
+  std::vector<std::vector<Route>> incoming;
+
+  LocalExchangePlan(std::vector<LayoutImpl*> const& layouts,
+                    SyncOptions const& opts)
+      : incoming(layouts.size()) {
+    for (auto* sender : layouts) {
+      TORCH_CHECK(sender, "missing block at the local exchange rendezvous");
+      int rank = sender->options->rank();
+      auto loc = sender->loc_of(rank);
+      sender->for_each_direction(opts, [&](int dy, int dx, int dz) {
+        auto offset = sender->_remap_exchange_offset(loc, dy, dx, dz);
+        int nb = sender->neighbor_rank(loc, offset);
+        if (nb < 0 || nb == rank || !sender->is_local_block(nb) ||
+            !sender->_in_phase(loc, nb, opts))
+          return;
+        auto peer = sender->_peer_exchange_offset(nb, rank, opts, offset);
+        incoming.at(sender->options->local_block_index(nb))
+            .push_back({sender, get_buffer_id(offset), get_buffer_id(peer)});
+      });
+    }
+  }
+
+  template <typename Visit>
+  void visit(int receiver, LayoutImpl* layout, Visit visit_pair) const {
+    for (auto const& route : incoming.at(receiver)) {
+      auto const& sends = route.sender->owner()->send_bufs.at(route.send_slot);
+      auto const& recvs = layout->owner()->recv_bufs.at(route.recv_slot);
+      int rank = route.sender->options->rank(), nb = layout->options->rank();
+      TORCH_CHECK(sends.size() == recvs.size(), "local exchange: block ", rank,
+                  " sends ", sends.size(), " variables to block ", nb,
+                  ", which expects ", recvs.size(),
+                  "; every block must exchange the same variables");
+      for (size_t n = 0; n < sends.size(); ++n) {
+        TORCH_CHECK(
+            sends[n].numel() == recvs[n].numel(),
+            "local exchange size mismatch from rank ", rank, " to rank ", nb,
+            " send_slot=", route.send_slot, " recv_slot=", route.recv_slot,
+            " send_shape=", sends[n].sizes(), " recv_shape=", recvs[n].sizes());
+        if (recvs[n].is_contiguous() && sends[n].is_contiguous() &&
+            recvs[n].sizes() == sends[n].sizes()) {
+          visit_pair(recvs[n], sends[n]);
+        } else {
+          visit_pair(recvs[n].view({-1}), sends[n].reshape({-1}));
+        }
+      }
+    }
+  }
+
+  void copy_device(std::vector<LayoutImpl*> const& layouts,
+                   torch::Device device,
+                   std::shared_ptr<SeamCopies>& cache) const {
+    std::vector<std::pair<torch::Tensor, torch::Tensor>> pairs;
+    std::vector<int64_t> signature;
+    bool graph = in_cut_host_step();
+    for (int i = 0; i < layouts.size(); ++i) {
+      visit(i, layouts[i], [&](auto dst, auto src) {
+        TORCH_CHECK(src.device() == device && dst.device() == device,
+                    "local device exchange requires both halo buffers on ",
+                    device);
+        if (graph) {
+          signature.push_back(reinterpret_cast<int64_t>(dst.data_ptr()));
+          signature.push_back(reinterpret_cast<int64_t>(src.data_ptr()));
+          signature.push_back(dst.numel());
+          signature.push_back(static_cast<int64_t>(dst.scalar_type()));
+          signature.push_back(static_cast<int64_t>(src.scalar_type()));
+        }
+        pairs.emplace_back(std::move(dst), std::move(src));
+      });
+    }
+    run_seam_copies(cache, signature, [&]() {
+      for (auto& [dst, src] : pairs) dst.copy_(src);
+    });
+  }
+};
 
 namespace {
 
@@ -80,10 +171,17 @@ struct LocalExchangeState {
   int released = 0;
   bool ready = false;
   std::exception_ptr error;
+  std::exception_ptr completed_error;
+  std::vector<LayoutImpl*> layouts;
+  using Grid = std::tuple<int, int, int, bool, bool, bool>;
+  std::vector<Grid> grids;
+  std::optional<LocalExchangePlan> plan;
 #ifdef USE_CUDA
   std::vector<std::shared_ptr<at::cuda::CUDAEvent>> arrival_events;
   std::shared_ptr<at::cuda::CUDAEvent> completion_event;
 #endif
+  //! the seam copies as a graph (B3), used inside a cut's host step
+  std::shared_ptr<SeamCopies> seam_copies;
 };
 
 struct RemoteExchangeOp {
@@ -102,8 +200,6 @@ std::mutex g_local_exchange_mutex;
 std::condition_variable g_local_exchange_cv;
 //! every same-process map below is keyed first by the Mesh (S-L1:
 //! LayoutOptions::mesh_id), so a second Mesh in the process never meets it
-//! (mesh, process, local block index)
-std::map<std::tuple<int64_t, int, int>, LayoutImpl*> g_local_layouts;
 std::map<LocalExchangeKey, LocalExchangeState> g_local_exchange_states;
 std::mutex g_process_comm_mutex;
 
@@ -123,36 +219,52 @@ std::map<std::tuple<int64_t, int, int>, torch::Tensor> g_x1_anchors;
 
 //! same-process block-to-block messages in flight (post_to_local_block),
 //! keyed by (mesh, process, sender block rank, receiver block rank, tag)
-std::map<std::tuple<int64_t, int, int, int, int>, torch::Tensor> g_local_mail;
+using MailKey = std::tuple<int64_t, int, int, int, int>;
+std::map<MailKey, torch::Tensor> g_local_mail;
+
+//! every same-process wait; throws once a block job of the Mesh failed
+template <class Ready>
+bool local_wait(std::unique_lock<std::mutex>& lock, Ready ready,
+                std::chrono::minutes cap = std::chrono::hours(24 * 365),
+                std::condition_variable& cv = g_local_exchange_cv) {
+  bool done = cv.wait_for(lock, cap, [&]() {
+    return ready() || (g_local_job_failed && g_local_job_failed());
+  });
+  TORCH_CHECK(!done || ready(), "same-process wait left: a block job failed");
+  return done;
+}
+
+// Only blocked calls register here. The exchange mutex protects registration,
+// notification and removal, including when a worker exits on failure.
+struct MailWaiters {
+  std::multimap<MailKey, std::condition_variable*> blocked;
+
+  template <class Ready>
+  bool wait(std::unique_lock<std::mutex>& lock, MailKey const& key,
+            Ready ready) {
+    if (ready()) return true;
+    std::condition_variable cv;
+    auto entry = blocked.emplace(key, &cv);
+    auto remove = c10::make_scope_exit([&] { blocked.erase(entry); });
+    return local_wait(lock, ready, std::chrono::minutes(5), cv);
+  }
+
+  void notify_one(MailKey const& key) {
+    auto entry = blocked.find(key);
+    if (entry != blocked.end()) entry->second->notify_one();
+  }
+
+  void wake_on_failure() {
+    for (auto& entry : blocked) entry.second->notify_one();
+  }
+};
+
+MailWaiters g_waiting_senders, g_waiting_receivers;
 
 std::pair<int, int> exchange_dz_bounds(LayoutImpl const& layout,
                                        SyncOptions const& opts) {
   if (layout.num_exchange_buffers() < 27) return {0, 0};
   return {opts.dz_min(), opts.dz_max()};
-}
-
-std::vector<LayoutImpl*> local_layouts_for(LayoutImpl const& layout) {
-  std::vector<LayoutImpl*> layouts(layout.options->blocks_per_process(),
-                                   nullptr);
-
-  for (auto const& [key, local_layout] : g_local_layouts) {
-    auto const& [mesh, process, index] = key;
-    if (mesh == layout.options->mesh_id() &&
-        process == layout.options->process_rank()) {
-      TORCH_CHECK(index >= 0 && index < layout.options->blocks_per_process(),
-                  "invalid local block index ", index,
-                  " for process-local layout registry");
-      layouts[index] = local_layout;
-    }
-  }
-
-  for (int i = 0; i < layouts.size(); ++i) {
-    TORCH_CHECK(layouts[i] != nullptr,
-                "missing process-local layout registration for process ",
-                layout.options->process_rank(), " local block ", i);
-  }
-
-  return layouts;
 }
 
 LocalExchangeKey make_local_exchange_key(LayoutImpl const& layout,
@@ -175,6 +287,26 @@ LocalExchangeKey make_local_exchange_key(LayoutImpl const& layout,
 
 }  // namespace
 
+thread_local std::function<bool()> g_local_job_failed;
+void wake_local_exchanges() {
+  std::lock_guard<std::mutex> lock(g_local_exchange_mutex);
+  g_local_exchange_cv.notify_all();
+  g_waiting_receivers.wake_on_failure();
+  g_waiting_senders.wake_on_failure();
+}
+
+void clear_local_exchange(int64_t mesh_id) {
+  std::lock_guard<std::mutex> lock(g_local_exchange_mutex);
+  auto drop = [&](auto& m) {
+    for (auto it = m.begin(); it != m.end();)
+      it = std::get<0>(it->first) == mesh_id ? m.erase(it) : std::next(it);
+  };
+  drop(g_local_mail), drop(g_x1_anchors), drop(g_column_boards);
+  for (auto it = g_local_exchange_states.begin();
+       it != g_local_exchange_states.end();)
+    it = it->first.mesh_id == mesh_id ? g_local_exchange_states.erase(it)
+                                      : std::next(it);
+}
 std::string exchange_buffer_key(SyncOptions const& opts,
                                 Variables const& vars) {
   std::ostringstream key;
@@ -191,6 +323,10 @@ bool buffer_matches(torch::Tensor const& buffer, torch::Tensor const& source) {
   return buffer.defined() && buffer.sizes() == source.sizes() &&
          buffer.scalar_type() == source.scalar_type() &&
          buffer.device() == source.device();
+}
+
+void ensure_like(torch::Tensor& buffer, torch::Tensor const& source) {
+  if (!buffer_matches(buffer, source)) buffer = torch::empty_like(source);
 }
 
 void LayoutImpl::for_each_direction(
@@ -218,7 +354,7 @@ bool LayoutImpl::_skips_direction(MeshBlockImpl const* pmb,
 bool LayoutImpl::_in_phase(std::tuple<int, int, int> iloc, int nb,
                            SyncOptions const& opts) const {
   if (!opts.cross_panel_only() && !opts.intra_panel_only()) return true;
-  bool same_panel = std::get<2>(iloc) == std::get<2>(loc_of(nb));
+  bool same_panel = std::get<2>(iloc) == panel_of(nb);
   return opts.cross_panel_only() ? !same_panel : same_panel;
 }
 
@@ -257,24 +393,11 @@ LayoutOptionsImpl::LayoutOptionsImpl() {
 LayoutOptions LayoutOptionsImpl::from_yaml(std::string const& filename,
                                            bool verbose) {
   auto op = LayoutOptionsImpl::create();
-  auto config = YAML::LoadFile(filename);
+  auto node = YAML::LoadFile(filename)["distribute"];
+  if (!node) return op;
+  read_layout_rows(*op, node, "distribute", verbose);
 
-  if (!config["distribute"]) return op;
-
-  auto node = config["distribute"];
-  check_keys(node, "distribute",
-             {"layout", "nb1", "nb2", "nb3", "verbose", "blocks_per_process",
-              "backend"});  // dead since #181; BACKEND env
-
-  op->type() = node["layout"].as<std::string>("slab");
-  op->py(node["nb3"].as<int>(1));
-  op->px(node["nb2"].as<int>(1));
-  op->pz(node["nb1"].as<int>(1));
-  op->backend() = get_env("BACKEND", op->backend());
-  op->device() = get_env("DEVICE", "cpu");
-  op->verbose() = node["verbose"].as<bool>(verbose);
-
-  if (op->verbose()) op->report(SINFO(LayoutOptions));
+  if (op->verbose()) report_input(SINFO(LayoutOptions), "distribute", node);
 
   return op;
 }
@@ -295,36 +418,23 @@ std::shared_ptr<LayoutImpl> LayoutImpl::create(LayoutOptions const& options,
     TORCH_CHECK(false, "Unsupported layout type: ", options->type());
   }
 
-  if (p != nullptr) {
-    std::lock_guard<std::mutex> lock(g_local_exchange_mutex);
-    g_local_layouts[{options->mesh_id(), options->process_rank(),
-                     options->local_block_index(options->rank())}] = pl.get();
-  }
-
   return pl;
 }
 
-LayoutImpl::~LayoutImpl() {
-  if (options == nullptr || owner() == nullptr) return;
-
-  std::lock_guard<std::mutex> lock(g_local_exchange_mutex);
-  auto key = std::make_tuple(options->mesh_id(), options->process_rank(),
-                             options->local_block_index(options->rank()));
-  auto it = g_local_layouts.find(key);
-  // A restarted mesh may register its replacement before the old Python
-  // mesh/block references are released. Do not unregister that replacement.
-  if (it != g_local_layouts.end() && it->second == this)
-    g_local_layouts.erase(it);
-}
+LayoutImpl::~LayoutImpl() = default;
 
 void LayoutImpl::_prepare_local_exchange(MeshBlockImpl const* pmb,
                                          SyncOptions const& opts) {
   if (options->blocks_per_process() <= 1) return;
+  // Mesh::to can move a block after its layout was constructed.
+  auto device = pmb->pcoord->x2v.device();
+  if (options->device() == "cuda")
+    device = torch::Device(pmb->options->device_str());
 
 #ifdef USE_CUDA
   std::optional<c10::cuda::CUDAStream> current_stream;
-  if (options->device() == "cuda") {
-    current_stream.emplace(c10::cuda::getCurrentCUDAStream());
+  if (device.is_cuda()) {
+    current_stream.emplace(c10::cuda::getCurrentCUDAStream(device.index()));
   }
 #endif
 
@@ -333,14 +443,25 @@ void LayoutImpl::_prepare_local_exchange(MeshBlockImpl const* pmb,
   std::unique_lock<std::mutex> lock(g_local_exchange_mutex);
   auto& state = g_local_exchange_states[key];
   int generation = state.generation;
+  int local = options->local_block_index(options->rank());
+  state.layouts.resize(expected);
+  state.grids.resize(expected);
+  auto grid = std::make_tuple(options->px(), options->py(), options->pz(),
+                              options->periodic_x(), options->periodic_y(),
+                              options->periodic_z());
+  if (state.layouts.at(local) != this || state.grids[local] != grid) {
+    state.layouts[local] = this;
+    state.grids[local] = grid;
+    state.plan.reset();
+  }
+  bool cpu = device.is_cpu();
 
 #ifdef USE_CUDA
   if (current_stream) {
     if (state.arrival_events.size() != expected) {
       state.arrival_events.resize(expected);
     }
-    int local_block = options->local_block_index(options->rank());
-    auto& arrival_event = state.arrival_events.at(local_block);
+    auto& arrival_event = state.arrival_events.at(local);
     if (!arrival_event) {
       arrival_event = std::make_shared<at::cuda::CUDAEvent>();
     }
@@ -353,7 +474,6 @@ void LayoutImpl::_prepare_local_exchange(MeshBlockImpl const* pmb,
 
   state.arrived += 1;
   if (state.arrived == expected) {
-    auto layouts = local_layouts_for(*this);
     lock.unlock();
     std::exception_ptr error;
 #ifdef USE_CUDA
@@ -369,7 +489,10 @@ void LayoutImpl::_prepare_local_exchange(MeshBlockImpl const* pmb,
         }
       }
 #endif
-      _copy_local_exchange_buffers(layouts, opts);
+      if (!state.plan) state.plan.emplace(state.layouts, opts);
+      if (!cpu) {
+        state.plan->copy_device(state.layouts, device, state.seam_copies);
+      }
 #ifdef USE_CUDA
       if (current_stream && completion_event) {
         completion_event->record(*current_stream);
@@ -384,8 +507,8 @@ void LayoutImpl::_prepare_local_exchange(MeshBlockImpl const* pmb,
     state.released = expected;
     g_local_exchange_cv.notify_all();
   } else {
-    g_local_exchange_cv.wait(
-        lock, [&]() { return state.ready && state.generation == generation; });
+    local_wait(lock,
+               [&]() { return state.ready && state.generation == generation; });
   }
 
 #ifdef USE_CUDA
@@ -397,33 +520,34 @@ void LayoutImpl::_prepare_local_exchange(MeshBlockImpl const* pmb,
   }
 #endif
 
-  if (state.error != nullptr) {
-    auto error = state.error;
-    state.released -= 1;
-    if (state.released == 0) {
-      state.arrived = 0;
-      state.ready = false;
-      state.error = nullptr;
-      state.generation += 1;
-      g_local_exchange_cv.notify_all();
-    } else {
-      g_local_exchange_cv.wait(
-          lock, [&]() { return state.generation != generation; });
+  if (cpu && !state.error) {
+    lock.unlock();
+    std::exception_ptr copy_error;
+    try {
+      state.plan->visit(local, this, [](auto dst, auto src) {
+        TORCH_CHECK(src.device().is_cpu() && dst.device().is_cpu(),
+                    "local CPU exchange requires CPU halo buffers");
+        dst.copy_(src);
+      });
+    } catch (...) {
+      copy_error = std::current_exception();
     }
-    std::rethrow_exception(error);
+    lock.lock();
+    if (copy_error && !state.error) state.error = copy_error;
   }
 
+  // Every receiver must finish reading its peers before any sender repacks.
   state.released -= 1;
   if (state.released == 0) {
     state.arrived = 0;
     state.ready = false;
-    state.error = nullptr;
+    state.completed_error = std::exchange(state.error, nullptr);
     state.generation += 1;
     g_local_exchange_cv.notify_all();
   } else {
-    g_local_exchange_cv.wait(lock,
-                             [&]() { return state.generation != generation; });
+    local_wait(lock, [&]() { return state.generation != generation; });
   }
+  if (state.completed_error) std::rethrow_exception(state.completed_error);
 }
 
 std::tuple<int, int, int> LayoutImpl::_remap_exchange_offset(
@@ -457,55 +581,6 @@ std::tuple<int, int, int> LayoutImpl::_peer_exchange_offset(
   return {-dy, -dx, -dz};
 }
 
-void LayoutImpl::_copy_local_exchange_buffers(
-    std::vector<LayoutImpl*> const& layouts, SyncOptions const& opts) const {
-  for (auto* layout : layouts) {
-    auto rank = layout->options->rank();
-    auto iloc = layout->loc_of(rank);
-
-    layout->for_each_direction(opts, [&](int dy_, int dx_, int dz_) {
-      auto offset = layout->_remap_exchange_offset(iloc, dy_, dx_, dz_);
-      int nb = layout->neighbor_rank(iloc, offset);
-      if (nb < 0 || nb == rank) return;
-
-      // this phase's peers only
-      if (!layout->_in_phase(iloc, nb, opts)) return;
-      if (layout->options->owner_process_rank(nb) !=
-          layout->options->process_rank()) {
-        return;
-      }
-
-      int bid = get_buffer_id(offset);
-      auto peer = layouts.at(layout->options->local_block_index(nb));
-      auto peer_offset = layout->_peer_exchange_offset(nb, rank, opts, offset);
-      int peer_bid = get_buffer_id(peer_offset);
-
-      auto& send_bufs = layout->owner()->send_bufs;
-      auto& peer_recv_bufs = peer->owner()->recv_bufs;
-      // a block that packed different variables than its peer would make
-      // the copy below read past the peer's buffers
-      TORCH_CHECK(peer_recv_bufs[peer_bid].size() == send_bufs[bid].size(),
-                  "local exchange: block ", rank, " sends ",
-                  send_bufs[bid].size(), " variables to block ", nb,
-                  ", which expects ", peer_recv_bufs[peer_bid].size(),
-                  "; every block must exchange the same variables");
-      for (int n = 0; n < send_bufs[bid].size(); ++n) {
-        TORCH_CHECK(
-            peer_recv_bufs[peer_bid][n].numel() == send_bufs[bid][n].numel(),
-            "local exchange size mismatch from rank ", rank, " to rank ", nb,
-            " send_offset=(", std::get<0>(offset), ",", std::get<1>(offset),
-            ",", std::get<2>(offset), ") recv_offset=(",
-            std::get<0>(peer_offset), ",", std::get<1>(peer_offset), ",",
-            std::get<2>(peer_offset),
-            ") send_shape=", send_bufs[bid][n].sizes(),
-            " recv_shape=", peer_recv_bufs[peer_bid][n].sizes());
-        peer_recv_bufs[peer_bid][n].view({-1}).copy_(
-            send_bufs[bid][n].reshape({-1}));
-      }
-    });
-  }
-}
-
 void LayoutImpl::serialize(MeshBlockImpl const* pmb, Variables& vars,
                            SyncOptions const& opts) {
   if (options->verbose()) {
@@ -537,15 +612,9 @@ void LayoutImpl::serialize(MeshBlockImpl const* pmb, Variables& vars,
     cached_recv.resize(vars.size());
     for (auto& [name, var] : vars) {
       auto source = var.index(sub);
-      if (!buffer_matches(cached_send[count], source)) {
-        cached_send[count] = torch::empty(source.sizes(), source.options());
-      }
+      ensure_like(cached_send[count], source);
       cached_send[count].copy_(source);
-
-      if (!buffer_matches(cached_recv[count], cached_send[count])) {
-        cached_recv[count] = torch::empty(cached_send[count].sizes(),
-                                          cached_send[count].options());
-      }
+      ensure_like(cached_recv[count], cached_send[count]);
       count++;
     }
     pmb->send_bufs[bid] = cached_send;
@@ -736,6 +805,7 @@ void LayoutImpl::finalize(MeshBlockImpl const* pmb, Variables& vars,
 }
 
 torch::Tensor LayoutImpl::gather_x1(torch::Tensor const& piece) {
+  refuse_in_segment_capture("the x1 column gather");
   int pz = options->pz();
   if (pz <= 1) return piece;
   auto [rx, ry, rz] = loc_of(options->rank());
@@ -779,13 +849,13 @@ torch::Tensor LayoutImpl::gather_x1(torch::Tensor const& piece) {
   if (nlocal > 1) {
     std::unique_lock<std::mutex> lock(g_local_exchange_mutex);
     auto& board = g_column_boards[{options->mesh_id(), proc, rx, ry}];
-    g_local_exchange_cv.wait(lock, [&]() { return !board.full; });
+    local_wait(lock, [&]() { return !board.full; });
     board.pieces[rz] = pieces[rz];
     if (++board.posted == nlocal) {
       board.full = true;
       g_local_exchange_cv.notify_all();
     } else {
-      g_local_exchange_cv.wait(lock, [&]() { return board.full; });
+      local_wait(lock, [&]() { return board.full; });
     }
     for (int k : local) pieces[k] = board.pieces.at(k);
   }
@@ -809,6 +879,7 @@ torch::Tensor LayoutImpl::gather_x1(torch::Tensor const& piece) {
 
 CommWorkPtr LayoutImpl::send_to_block(std::vector<torch::Tensor>& tensors,
                                       int block_rank, int tag) {
+  refuse_in_segment_capture("a send to a block");
   TORCH_CHECK(has_process_group(),
               "[Layout:send_to_block] a remote block requires an initialized "
               "process group");
@@ -824,6 +895,7 @@ CommWorkPtr LayoutImpl::send_to_block(std::vector<torch::Tensor>& tensors,
 
 CommWorkPtr LayoutImpl::recv_from_block(std::vector<torch::Tensor>& tensors,
                                         int block_rank, int tag) {
+  refuse_in_segment_capture("a receive from a block");
   TORCH_CHECK(has_process_group(),
               "[Layout:recv_from_block] a remote block requires an "
               "initialized process group");
@@ -839,6 +911,7 @@ CommWorkPtr LayoutImpl::recv_from_block(std::vector<torch::Tensor>& tensors,
 
 torch::Tensor LayoutImpl::take_x1_anchor(int above, torch::Tensor const& like,
                                          int tag) {
+  refuse_in_segment_capture("the x1 anchor take");
   if (above < 0) return torch::Tensor();
   if (!is_local_block(above)) {
     std::vector<torch::Tensor> rbuf = {torch::empty_like(like)};
@@ -851,8 +924,8 @@ torch::Tensor LayoutImpl::take_x1_anchor(int above, torch::Tensor const& like,
   std::tuple<int64_t, int, int> key = {
       options->mesh_id(), options->process_rank(), options->rank()};
   std::unique_lock<std::mutex> lock(g_local_exchange_mutex);
-  bool posted = g_local_exchange_cv.wait_for(
-      lock, std::chrono::minutes(5), [&]() { return g_x1_anchors.count(key); });
+  bool posted = local_wait(
+      lock, [&]() { return g_x1_anchors.count(key); }, std::chrono::minutes(5));
   TORCH_CHECK(posted, "[Layout:take_x1_anchor] block ", options->rank(),
               " waited 5 min for the x1 reference of block ", above,
               " above it in this process; local blocks must run concurrently "
@@ -867,6 +940,7 @@ torch::Tensor LayoutImpl::take_x1_anchor(int above, torch::Tensor const& like,
 }
 
 void LayoutImpl::pass_x1_anchor(int below, torch::Tensor const& face, int tag) {
+  refuse_in_segment_capture("the x1 anchor pass");
   if (below < 0) return;
   if (!is_local_block(below)) {
     std::vector<torch::Tensor> sbuf = {face.contiguous()};
@@ -885,6 +959,7 @@ void LayoutImpl::pass_x1_anchor(int below, torch::Tensor const& face, int tag) {
 
 void LayoutImpl::post_to_local_block(int block_rank, torch::Tensor const& t,
                                      int tag) {
+  refuse_in_segment_capture("a post to a local block");
   TORCH_CHECK(is_local_block(block_rank), "[Layout:post_to_local_block] block ",
               block_rank, " is not in this process");
   auto posted = t.contiguous();
@@ -892,38 +967,36 @@ void LayoutImpl::post_to_local_block(int block_rank, torch::Tensor const& t,
   // the receiving block reads this tensor on its own stream
   if (posted.is_cuda()) c10::cuda::getCurrentCUDAStream().synchronize();
 #endif
-  std::tuple<int64_t, int, int, int, int> key = {
-      options->mesh_id(), options->process_rank(), options->rank(), block_rank,
-      tag};
+  MailKey key = {options->mesh_id(), options->process_rank(), options->rank(),
+                 block_rank, tag};
   std::unique_lock<std::mutex> lock(g_local_exchange_mutex);
   // one message per (sender, receiver, tag) in flight: wait for the previous
   // one to be taken
-  bool free =
-      g_local_exchange_cv.wait_for(lock, std::chrono::minutes(5),
-                                   [&]() { return !g_local_mail.count(key); });
+  bool free = g_waiting_senders.wait(lock, key,
+                                     [&] { return !g_local_mail.count(key); });
   TORCH_CHECK(free, "[Layout:post_to_local_block] block ", options->rank(),
               " waited 5 min for block ", block_rank,
               " to take its previous message, tag ", tag);
   g_local_mail[key] = posted;
-  g_local_exchange_cv.notify_all();
+  g_waiting_receivers.notify_one(key);
 }
 
 torch::Tensor LayoutImpl::take_from_local_block(int block_rank, int tag) {
+  refuse_in_segment_capture("a take from a local block");
   TORCH_CHECK(is_local_block(block_rank),
               "[Layout:take_from_local_block] block ", block_rank,
               " is not in this process");
-  std::tuple<int64_t, int, int, int, int> key = {
-      options->mesh_id(), options->process_rank(), block_rank, options->rank(),
-      tag};
+  MailKey key = {options->mesh_id(), options->process_rank(), block_rank,
+                 options->rank(), tag};
   std::unique_lock<std::mutex> lock(g_local_exchange_mutex);
-  bool posted = g_local_exchange_cv.wait_for(
-      lock, std::chrono::minutes(5), [&]() { return g_local_mail.count(key); });
+  bool posted = g_waiting_receivers.wait(
+      lock, key, [&] { return g_local_mail.count(key); });
   TORCH_CHECK(posted, "[Layout:take_from_local_block] block ", options->rank(),
               " waited 5 min for block ", block_rank, ", tag ", tag,
               "; local blocks must run concurrently");
   auto t = g_local_mail.at(key);
   g_local_mail.erase(key);
-  g_local_exchange_cv.notify_all();
+  g_waiting_senders.notify_one(key);
 #ifdef USE_CUDA
   // written on the poster's stream, freed after use on this one
   if (t.is_cuda()) t.record_stream(c10::cuda::getCurrentCUDAStream());

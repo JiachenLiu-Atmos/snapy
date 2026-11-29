@@ -16,6 +16,7 @@
 #include <snap/coord/coordinate.hpp>
 #include <snap/hydro/hydro.hpp>
 #include <snap/input/check_keys.hpp>
+#include <snap/mesh/exchange_cut.hpp>
 #include <snap/mesh/meshblock.hpp>
 
 #include "forcing.hpp"
@@ -270,26 +271,6 @@ bool active(Coordinate const& coord, int idir) {
 
 }  // namespace
 
-void DiffusionOptionsImpl::report(std::ostream& os) const {
-  auto show = [&os](char const* name, torch::Tensor const& cells,
-                    torch::Tensor const& table) {
-    os << "* " << name << " = ";
-    if (cells.defined()) {
-      os << cells.numel() << " cells\n";
-    } else if (table.defined()) {
-      os << "table of " << table.size(-1) << " points in x1\n";
-    } else {
-      os << "none (uniform)\n";
-    }
-  };
-  os << "-- diffusion options --\n";
-  os << "* nu_iso = " << nu_iso() << "\n"
-     << "* kappa_iso = " << kappa_iso() << "\n"
-     << "* dynamic = " << (dynamic() ? "true" : "false") << "\n";
-  show("nu_scale_x1", nu_scale_x1(), nu_scale_x1_table());
-  show("kappa_scale_x1", kappa_scale_x1(), kappa_scale_x1_table());
-}
-
 DiffusionOptions DiffusionOptionsImpl::from_yaml(YAML::Node const& forcing) {
   if (!forcing["diffusion"]) return nullptr;
 
@@ -378,18 +359,13 @@ DiffusionOptions DiffusionOptionsImpl::from_yaml(YAML::Node const& forcing) {
 
 DiffusionImpl::DiffusionImpl(DiffusionOptions op, HydroImpl const* p)
     : SourceModule(std::move(op), p) {
-  // check_profiles reads the profiles on the host each call
-  decl_ = {"diffusion",
-           SourcePhase::pre_implicit,
-           options->implicit_radial(),
-           SourceKind::physical,
-           kMomentum | kEnergy,
-           SourceRegion::interior,
-           false};
+  decl_ = {"diffusion", SourcePhase::pre_implicit, options->implicit_radial(),
+           SourceKind::physical, kMomentum | kEnergy};
   reset();
 }
 
 void DiffusionImpl::reset() {
+  stencils_ = {};
   TORCH_CHECK(phydro, "[Diffusion] Parent Hydro is null");
 
   auto coord = phydro->pmb->pcoord;
@@ -433,8 +409,8 @@ void DiffusionImpl::reset() {
                 "[Diffusion] Cubed sphere requires positive radii, nghost >= 2 "
                 "and at least max(4, nghost) active cells per direction.");
     TORCH_CHECK(
-        phydro->pmb->options->layout()->type() == "cubed-sphere" &&
-            phydro->pmb->options->layout()->pz() == 1,
+        phydro->pmb->options->layout()->is_cubed_sphere() &&
+            phydro->pmb->options->layout()->nb(1) == 1,
         "[Diffusion] Cubed sphere requires cubed-sphere layout and nb1=1.");
     auto const& names = phydro->pmb->options->bcnames();
     TORCH_CHECK(
@@ -463,7 +439,7 @@ void DiffusionImpl::reset() {
   // one value per x1 cell centre, ghosts included, from a tensor or a table
   auto nc1 = coord->options->nc1();
   auto layout = phydro->pmb->options->layout();
-  int nb1 = layout ? layout->pz() : 1;
+  int nb1 = layout ? layout->nb(1) : 1;
   auto profile = [&](torch::Tensor const& cells, torch::Tensor const& table,
                      char const* name, double* max) {
     *max = 1.;
@@ -550,11 +526,10 @@ void DiffusionImpl::profiles_on(torch::Tensor const& w) {
 
 void DiffusionImpl::add(torch::Tensor du, StageState const& s) {
   auto w = s.w, temp = s.temp;
-  double dt = s.dt;
-  auto pmb = phydro->pmb;
-  auto coord = pmb->pcoord;
+  auto const& dt = s.dt;
+  auto coord = phydro->pmb->pcoord;
 
-  check_profiles();
+  if (!s.dt.on_device() && !in_segment_capture()) check_profiles();
   profiles_on(w);
   if (coord->options->type() == "gnomonic-equiangle") {
     if (options->nu_iso() == 0. && options->kappa_iso() == 0.) return;
@@ -562,6 +537,18 @@ void DiffusionImpl::add(torch::Tensor du, StageState const& s) {
     return;
   }
 
+  // the energy rows are post_fluxes' (A.rst 3.7): only the others enter du
+  auto fluxes = cartesian_fluxes(w, temp);
+  if (!fluxes[0].defined() && !fluxes[1].defined() && !fluxes[2].defined())
+    return;
+  auto div = coord->divergence(fluxes[0], fluxes[1], fluxes[2]);
+  du.narrow(0, 0, IPR) -= dt * div.narrow(0, 0, IPR);
+}
+
+std::array<torch::Tensor, 3> DiffusionImpl::cartesian_fluxes(
+    torch::Tensor w, torch::Tensor temp) {
+  auto pmb = phydro->pmb;
+  auto coord = pmb->pcoord;
   auto [cell_start, cell_end] = region_bounds(
       pmb->part({0, 0, 0}, PartOptions().exterior(false).ndim(3)));
   PartOptions div_options;
@@ -594,10 +581,8 @@ void DiffusionImpl::add(torch::Tensor du, StageState const& s) {
   }
 
   std::array<torch::Tensor, 3> fluxes;
-  bool has_flux = false;
   for (int idir = 0; idir < 3; ++idir) {
     if (!active(coord, idir)) continue;
-    has_flux = true;
 
     auto dim = kSpatialDims[idir] - 1;
     auto face_start = cell_start;
@@ -694,10 +679,7 @@ void DiffusionImpl::add(torch::Tensor du, StageState const& s) {
     }
     fluxes[idir] = flux;
   }
-
-  if (has_flux) {
-    du -= dt * coord->divergence(fluxes[0], fluxes[1], fluxes[2]);
-  }
+  return fluxes;
 }
 
 double DiffusionImpl::max_time_step(StageState const& s) const {

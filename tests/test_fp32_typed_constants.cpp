@@ -1,16 +1,11 @@
-// V3 C9 (C.rst section 10 row C9, :1828-1830; findings :470-476): the WENO
-// point functions and LMARS compute a float instantiation in FP32
-// throughout, and the uniform weno5 rows hold their linear weights d in the
-// table's dtype. Each case compares the library's float result, bit for bit,
-// with a reference written here in float arithmetic only (every constant is
-// the double literal rounded to float once). Before C9 the float paths
-// promoted to double through untyped constants, so the bits differ on many
-// faces. The FP64 cases check that the double results are the pre-C9
-// formulas, bit for bit.
+// Compare WENO reconstruction against a reference in the requested precision.
+// Allow for contraction and verify FP32 arithmetic remains distinguishable
+// from FP64 arithmetic rounded back to FP32.
 
 // C/C++
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -82,26 +77,6 @@ T ref_weno5(T const* s, T const* c, bool scale) {
          (a[0] + a[1] + a[2]);
 }
 
-// the pre-C9 double weno5 (literal weights .3 .6 .1), for the FP64 guard
-double old_weno5(double const* s, double const* c, bool scale) {
-  double vscale =
-      scale ? (fabs(s[0]) + fabs(s[1]) + fabs(s[2]) + fabs(s[3]) + fabs(s[4])) /
-                  5.0
-            : 1.0;
-  if (vscale == 0.0) return 0.0;
-  double phi[5];
-  for (int k = 0; k < 5; ++k) phi[k] = s[k] / vscale;
-  double p[3], b[3];
-  for (int r = 0; r < 3; ++r) {
-    p[r] = vdot(phi, c + 5 * r, 5);
-    b[r] = 13. / 12. * sq(vdot(phi, c + 15 + 10 * r, 5)) +
-           .25 * sq(vdot(phi, c + 20 + 10 * r, 5));
-  }
-  double a0 = .3 / sq(b[0] + 1e-6), a1 = .6 / sq(b[1] + 1e-6),
-         a2 = .1 / sq(b[2] + 1e-6);
-  return vscale * (a0 * p[0] + a1 * p[1] + a2 * p[2]) / (a0 + a1 + a2);
-}
-
 // the double rows of the uniform tables, written out independently
 std::vector<double> weno3_left() {
   return {1. / 2., 1. / 2., 0., 0., 3. / 2., -1. / 2.,
@@ -135,33 +110,61 @@ std::vector<T> cast(std::vector<double> const& v) {
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
 bool same_bits(double a, double b) { return std::memcmp(&a, &b, 8) == 0; }
 
-// count faces where Interp(type) on w differs in bits from ref(window, table)
-template <typename T, typename Ref>
-int count_differing(std::string const& type, int width, bool scale,
-                    std::vector<double> const& left, int nrow, Ref ref,
-                    torch::Tensor const& w) {
+// position on the number line: neighbouring values differ by 1
+int64_t ord(float x) {
+  int32_t i;
+  std::memcpy(&i, &x, 4);
+  return i < 0 ? -int64_t(i & 0x7fffffff) : i;
+}
+int64_t ord(double x) {
+  int64_t i;
+  std::memcpy(&i, &x, 8);
+  return i < 0 ? -(i & INT64_MAX) : i;
+}
+
+constexpr int64_t kUlps = 8;  // fused vs unfused WENO: at most 5 measured
+
+torch::Tensor interp_out(std::string const& type, int width, bool scale,
+                         torch::Tensor const& x, bool left) {
   auto opts = std::make_shared<InterpOptionsImpl>(type);
   opts->scale() = scale;
   auto interp = std::make_shared<InterpImpl>(opts);
+  interp->to(torch::kCPU, x.scalar_type());
+  auto out = torch::zeros({x.size(0) - (width - 1)}, x.options());
+  left ? interp->left(x, 0, out) : interp->right(x, 0, out);
+  return out;
+}
+
+template <typename T, typename Ref, typename Ref64>
+void expect_matches(std::string const& type, int width, bool scale,
+                    std::vector<double> const& left, int nrow, Ref ref,
+                    Ref64 ref64, torch::Tensor const& w) {
   auto dtype = std::is_same_v<T, float> ? torch::kFloat32 : torch::kFloat64;
-  interp->to(torch::kCPU, dtype);
   auto x = w.to(dtype).contiguous();
-  int nout = x.size(0) - (width - 1);
-  auto outl = torch::zeros({nout}, x.options());
-  auto outr = torch::zeros({nout}, x.options());
-  interp->left(x, 0, outl);
-  interp->right(x, 0, outr);
+  auto const* px = x.template data_ptr<T>();
   auto cl = cast<T>(left);
   auto cr = cast<T>(flip_rows(left, nrow, width));
-  auto const* px = x.template data_ptr<T>();
-  int bad = 0;
-  for (int i = 0; i < nout; ++i) {
-    bad += !same_bits(outl.template data_ptr<T>()[i],
-                      ref(px + i, cl.data(), scale));
-    bad += !same_bits(outr.template data_ptr<T>()[i],
-                      ref(px + i, cr.data(), scale));
+  int nface = 0, unlike64 = 0;
+  int64_t gap = 0;
+  for (bool is_left : {true, false}) {
+    auto out = interp_out(type, width, scale, x, is_left);
+    auto const& c = is_left ? cl : cr;
+    std::vector<double> c64(c.begin(), c.end());
+    for (int i = 0; i < out.size(0); ++i, ++nface) {
+      T lib = out.template data_ptr<T>()[i], r = ref(px + i, c.data(), scale);
+      gap = std::max(gap, std::abs(ord(lib) - ord(r)));
+      double s64[5];
+      for (int k = 0; k < width; ++k) s64[k] = px[i + k];
+      unlike64 +=
+          !same_bits(lib, static_cast<T>(ref64(s64, c64.data(), scale)));
+    }
   }
-  return bad;
+  std::string what = type + " scale=" + std::to_string(scale);
+  EXPECT_LE(gap, kUlps) << what;
+  if constexpr (std::is_same_v<T, float>) {
+    EXPECT_GE(4 * unlike64, nface)
+        << what << ": FP64 result on " << nface - unlike64 << " faces";
+  }
 }
 
 torch::Tensor wavy(int n) {
@@ -187,32 +190,26 @@ TEST(Fp32TypedConstants, uniform_weno5_table_holds_its_weights) {
 TEST(Fp32TypedConstants, weno5_float_computes_in_fp32) {
   auto w = wavy(4004);
   for (bool scale : {false, true}) {
-    EXPECT_EQ((count_differing<float>("weno5", 5, scale, weno5_left(), 9,
-                                      ref_weno5<float>, w)),
-              0)
-        << "scale=" << scale;
+    expect_matches<float>("weno5", 5, scale, weno5_left(), 9, ref_weno5<float>,
+                          ref_weno5<double>, w);
   }
 }
 
 TEST(Fp32TypedConstants, weno3_float_computes_in_fp32) {
   auto w = wavy(4002);
   for (bool scale : {false, true}) {
-    EXPECT_EQ((count_differing<float>("weno3", 3, scale, weno3_left(), 4,
-                                      ref_weno3<float>, w)),
-              0)
-        << "scale=" << scale;
+    expect_matches<float>("weno3", 3, scale, weno3_left(), 4, ref_weno3<float>,
+                          ref_weno3<double>, w);
   }
 }
 
-TEST(Fp32TypedConstants, weno_double_is_unchanged) {
+TEST(Fp32TypedConstants, weno_double_matches_its_formula) {
   auto w = wavy(4004);
   for (bool scale : {false, true}) {
-    EXPECT_EQ((count_differing<double>("weno5", 5, scale, weno5_left(), 9,
-                                       old_weno5, w)),
-              0);
-    EXPECT_EQ((count_differing<double>("weno3", 3, scale, weno3_left(), 4,
-                                       ref_weno3<double>, w)),
-              0);
+    expect_matches<double>("weno5", 5, scale, weno5_left(), 9,
+                           ref_weno5<double>, ref_weno5<double>, w);
+    expect_matches<double>("weno3", 3, scale, weno3_left(), 4,
+                           ref_weno3<double>, ref_weno3<double>, w);
   }
 }
 

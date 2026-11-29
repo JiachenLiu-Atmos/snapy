@@ -9,13 +9,13 @@
 // force and in hydrostatic-split mode. RED before that exchange (one-sided
 // windows at every block edge).
 //
-// The corrected-PE work of gravity-work: face exchanges the stage's density
-// change across the seam and takes the centred slope there, one-sided only at
-// the walls (#303), so the split column keeps the one-block state; the second
-// test checks a round-off gap at nz 32/64/128 and E + P (the one-block P) on
-// the split column
-// (docs/derivations/curved-gravity-work-weight.md sec 7). An implicit scheme
-// refuses an x1 split, so the VIC row has no seam (vic_refuses_x1_split).
+// The corrected-PE work of face-based gravity work exchanges the stage's
+// density change across the seam and takes the centred slope there, one-sided
+// only at the walls (#303), so the split column keeps the one-block state; the
+// second test checks a round-off gap at nz 32/64/128 and E + P (the one-block
+// P) on the split column (docs/derivations/curved-gravity-work-weight.md sec
+// 7). An implicit scheme refuses an x1 split, so the VIC row has no seam
+// (vic_refuses_x1_split).
 //
 // conversion-order 4 (ctest test_x1_seam_split_co4_face_density): the
 // fourth-order face density (wb_ref4.cpp) computes its resolution flag per
@@ -34,11 +34,14 @@
 
 // C/C++
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 // torch
@@ -53,6 +56,7 @@
 #include <snap/coord/x1_centroid.hpp>
 #include <snap/hydro/gravity_work_radial.hpp>
 #include <snap/hydro/hydro.hpp>
+#include <snap/layout/exchange.hpp>
 #include <snap/mesh/mesh.hpp>
 
 using namespace snap;
@@ -68,7 +72,7 @@ int g_conv_order = 2;
 // x1 and x2/x3 reconstruction of the next make_column (nullptr: the card's)
 char const* g_recon = nullptr;
 
-std::string column_yaml(int nx1, double nh, char const* gw, int ng = 3) {
+std::string column_yaml(int nx1, double nh, int ng = 3) {
   char buf[2048];
   std::snprintf(buf, sizeof(buf), R"(
 geometry:
@@ -94,7 +98,7 @@ integration:
   cfl: 0.4
   implicit-scheme: %d
 forcing:
-  const-gravity: {grav1: -1., non-hydrostatic: %g, gravity-work: %s}
+  const-gravity: {grav1: -1., non-hydrostatic: %g}
 boundary-condition:
   external:
     x1-inner: reflecting
@@ -104,11 +108,11 @@ boundary-condition:
     x3-inner: periodic
     x3-outer: periodic
 )",
-                kR0, kR0 + kLz, nx1, ng, g_scheme, nh, gw);
+                kR0, kR0 + kLz, nx1, ng, g_scheme, nh);
   return buf;
 }
 
-Mesh make_column(int nb1, int nx1, double nh, char const* gw, int ng = 3,
+Mesh make_column(int nb1, int nx1, double nh, int ng = 3,
                  torch::Device device = torch::kCPU, double g1 = -1.,
                  bool x1_mass_covariance = false) {
   char fname[] = "/tmp/x1-seam-split-XXXXXX";
@@ -116,7 +120,7 @@ Mesh make_column(int nb1, int nx1, double nh, char const* gw, int ng = 3,
   EXPECT_NE(fd, -1);
   if (fd != -1) close(fd);
   std::ofstream out(fname);
-  out << column_yaml(nx1, nh, gw, ng);
+  out << column_yaml(nx1, nh, ng);
   out.close();
   auto block_opts = MeshBlockOptionsImpl::from_yaml(fname);
   std::remove(fname);
@@ -197,7 +201,7 @@ torch::Tensor column_state(Mesh mesh, MeshVariables const& vars) {
 }
 
 // sum V [E + rho phi(x1v) - g1 <(x1 - x1v)^2> s[rho]] over the blocks: the
-// E + P that the corrected-PE work of gravity-work: face conserves
+// E + P that the corrected-PE work of face-based gravity work conserves
 // (meshblock.cpp pe=)
 double energy_p(Mesh mesh, MeshVariables const& vars) {
   double total = 0.;
@@ -220,11 +224,10 @@ double energy_p(Mesh mesh, MeshVariables const& vars) {
 }
 
 // max over rho, rho v1 and E of |split - one| / max|one| after nstep steps
-double split_gap(int nx1, double nh, char const* gw, int nstep,
-                 double* ep_drift = nullptr, bool cold = false,
-                 torch::Device device = torch::kCPU) {
-  auto one = make_column(1, nx1, nh, gw, 3, device);
-  auto two = make_column(2, nx1, nh, gw, 3, device);
+double split_gap(int nx1, double nh, int nstep, double* ep_drift = nullptr,
+                 bool cold = false, torch::Device device = torch::kCPU) {
+  auto one = make_column(1, nx1, nh, 3, device);
+  auto two = make_column(2, nx1, nh, 3, device);
   EXPECT_EQ(one->blocks.size(), 1u);
   EXPECT_EQ(two->blocks.size(), 2u);
   MeshVariables v1(1), v2(2);
@@ -255,7 +258,7 @@ void centroid_exact_split_matches_one_block(torch::Device device) {
   torch::set_num_threads(1);
   ASSERT_TRUE(x1_centroid_exact_enabled());
   for (double nh : {1., 0.}) {
-    double gap = split_gap(32, nh, "face", 20, nullptr, false, device);
+    double gap = split_gap(32, nh, 20, nullptr, false, device);
     std::printf("non-hydrostatic %g: 2 blocks vs 1, max rel gap %.3e\n", nh,
                 gap);
     // round-off: 20 steps of a 32-cell column
@@ -267,8 +270,7 @@ void radial_exact_split_gap(torch::Device device) {
   torch::set_num_threads(1);
   for (int nx1 : {32, 64, 128}) {
     double drift = 0.;
-    double gap =
-        split_gap(nx1, 1., "face", 20 * nx1 / 32, &drift, false, device);
+    double gap = split_gap(nx1, 1., 20 * nx1 / 32, &drift, false, device);
     std::printf(
         "nz %d: 2 blocks vs 1, max rel gap %.3e; split E+P drift %.3e\n", nx1,
         gap, drift);
@@ -295,14 +297,14 @@ void co4_face_density_at_the_seam_split_matches_one_block(
   double const pinned[2] = {0.017100679797010639, 0.036674368501359349};
   int k = 0;
   for (double nh : {1., 0.}) {
-    auto one = make_column(1, 16, nh, "face", 3, device);
+    auto one = make_column(1, 16, nh, 3, device);
     MeshVariables v1(1);
     fill_column(one, v1, /*cold=*/true);
     one->initialize(v1);
     double dt = 0.3 * (kLz / 16) / std::sqrt(kGamma);
     for (int n = 0; n < 20; ++n) step(one, v1, dt);
     double m1 = column_state(one, v1)[IVX].abs().max().item<double>();
-    double gap = split_gap(16, nh, "face", 20, nullptr, /*cold=*/true, device);
+    double gap = split_gap(16, nh, 20, nullptr, /*cold=*/true, device);
     std::printf(
         "conversion-order 4, plm, cold, non-hydrostatic %g: 2 blocks vs 1, "
         "max rel gap %.3e; one block max|m1| %.17g\n",
@@ -320,8 +322,8 @@ void co4_face_density_at_the_seam_split_matches_one_block(
 TEST(X1SeamSplit, switches_off_nghost_1_sets_up) {
   ASSERT_FALSE(std::getenv("SNAP_X1_CENTROID_EXACT"));
   // the nghost >= 3 check is the switches' own: the default nghost is 1
-  EXPECT_NO_THROW(make_column(1, 16, 1., "face", 1));
-  EXPECT_NO_THROW(make_column(2, 16, 1., "face", 1));
+  EXPECT_NO_THROW(make_column(1, 16, 1., 1));
+  EXPECT_NO_THROW(make_column(2, 16, 1., 1));
 }
 
 TEST(X1SeamSplit, centroid_exact_split_matches_one_block) {
@@ -344,16 +346,16 @@ TEST(X1SeamSplit, nghost_check_refuses_fewer_than_3_ghosts) {
   char const* setting =
       centroid ? "SNAP_X1_CENTROID_EXACT" : "dynamics/conversion-order 4";
   for (int ng : {1, 2}) try {
-      make_column(1, 16, 1., "face", ng);
+      make_column(1, 16, 1., ng);
       ADD_FAILURE() << setting << ": nghost " << ng << " accepted";
     } catch (c10::Error const& e) {
       std::string what = e.what();
       EXPECT_NE(what.find("needs nghost >= 3"), std::string::npos) << what;
       EXPECT_NE(what.find(setting), std::string::npos) << what;
     }
-  EXPECT_NO_THROW(make_column(1, 16, 1., "face", 3));
+  EXPECT_NO_THROW(make_column(1, 16, 1., 3));
   // no gravity, no reference: the check stays off
-  EXPECT_NO_THROW(make_column(1, 16, 1., "face", 1, torch::kCPU, 0.));
+  EXPECT_NO_THROW(make_column(1, 16, 1., 1, torch::kCPU, 0.));
   g_conv_order = 2;
 }
 
@@ -361,8 +363,8 @@ TEST(X1SeamSplit, nghost_check_refuses_fewer_than_3_ghosts) {
 // slope only because an implicit scheme refuses an x1 split: pin the refusal
 TEST(X1SeamSplit, vic_refuses_x1_split) {
   g_scheme = 9;
-  auto one = make_column(1, 32, 1., "face");
-  auto two = make_column(2, 32, 1., "face");
+  auto one = make_column(1, 32, 1.);
+  auto two = make_column(2, 32, 1.);
   g_scheme = 0;
   MeshVariables v1(1), v2(2);
   fill_column(one, v1, false);
@@ -405,12 +407,99 @@ TEST(X1SeamSplit, co4_face_density_at_the_seam_split_matches_one_block_cuda) {
 // nghost 3 the coordinate setup already refuses two cells, so use nghost 2.
 TEST(X1SeamSplit, x1_mass_covariance_needs_3_x1_cells) {
   try {
-    make_column(1, 2, 1., "face", 2, torch::kCPU, -1., true);
+    make_column(1, 2, 1., 2, torch::kCPU, -1., true);
     ADD_FAILURE() << "nx1 2 accepted";
   } catch (c10::Error const& e) {
     EXPECT_NE(std::string(e.what()).find("needs at least 3 x1 cells"),
               std::string::npos)
         << e.what();
   }
-  EXPECT_NO_THROW(make_column(1, 3, 1., "face", 2, torch::kCPU, -1., true));
+  EXPECT_NO_THROW(make_column(1, 3, 1., 2, torch::kCPU, -1., true));
+}
+
+// The x1 relays are seam sides of the one transport: on a column split in
+// two, side 0 of a block faces the block below and side 1 the block above,
+// the up message carries the tag and the down message tag + 1 (the
+// receiver's side), x1_seam_slab hands each block the neighbour's face slab
+// and x1_rows overwrites its ghost rows with the neighbour's interior rows.
+TEST(X1SeamSplit, the_x1_relays_are_seam_sides) {
+  auto mesh = make_column(2, 16, 1.);
+  ASSERT_EQ(mesh->blocks.size(), 2u);
+  auto on_every_block = [&](auto f) {
+    std::vector<std::thread> threads;
+    std::vector<std::exception_ptr> errors(2);
+    for (size_t b = 0; b < 2; ++b)
+      threads.emplace_back([&, b] {
+        try {
+          f(b);
+        } catch (...) {
+          errors[b] = std::current_exception();
+        }
+      });
+    for (auto& t : threads) t.join();
+    for (auto& e : errors)
+      if (e) std::rethrow_exception(e);
+  };
+  std::array<int, 2> rank;
+  std::array<std::array<Exchange::SeamSide, 2>, 2> sides;
+  for (size_t b = 0; b < 2; ++b) {
+    rank[b] = mesh->blocks[b]->get_layout()->options->rank();
+    Exchange ex(mesh->blocks[b].get());
+    for (int side = 0; side < 2; ++side) {
+      sides[b][side] = Exchange::SeamSide{1, side};
+      ex.resolve_seam(sides[b][side], false);
+    }
+  }
+  // one block is the bottom (no peer below), the other the top
+  int lo = sides[0][0].peer < 0 ? 0 : 1, hi = 1 - lo;
+  EXPECT_LT(sides[lo][0].peer, 0);
+  EXPECT_EQ(sides[lo][1].peer, rank[hi]);
+  EXPECT_EQ(sides[lo][1].peer_side, 0);
+  EXPECT_EQ(sides[hi][0].peer, rank[lo]);
+  EXPECT_EQ(sides[hi][0].peer_side, 1);
+  EXPECT_LT(sides[hi][1].peer, 0);
+  for (auto const& bs : sides)
+    for (auto const& s : bs) EXPECT_FALSE(s.reversed);
+
+  // the seam slab: each block gets the neighbour's slab for the shared face
+  std::array<torch::Tensor, 2> lower, upper, from_below, from_above;
+  for (size_t b = 0; b < 2; ++b) {
+    lower[b] = torch::full({3, 2}, 10. + b, torch::kFloat64);
+    upper[b] = torch::full({3, 2}, 20. + b, torch::kFloat64);
+  }
+  on_every_block([&](size_t b) {
+    Exchange ex(mesh->blocks[b].get());
+    std::tie(from_below[b], from_above[b]) =
+        ex.x1_seam_slab(lower[b], upper[b], 0x7790, false);
+  });
+  EXPECT_FALSE(from_below[lo].defined());
+  EXPECT_FALSE(from_above[hi].defined());
+  ASSERT_TRUE(from_above[lo].defined());
+  ASSERT_TRUE(from_below[hi].defined());
+  EXPECT_TRUE(torch::equal(from_above[lo], lower[hi]));
+  EXPECT_TRUE(torch::equal(from_below[hi], upper[lo]));
+
+  // the ghost rows: value 1000 (b + 1) + i marks every cell of block b
+  std::array<torch::Tensor, 2> field;
+  for (size_t b = 0; b < 2; ++b) {
+    auto const& c = *mesh->blocks[b]->pcoord;
+    field[b] =
+        (torch::arange(c.options->nc1(), torch::kFloat64) + 1000. * (b + 1))
+            .view({1, 1, 1, c.options->nc1()});
+  }
+  on_every_block([&](size_t b) {
+    Exchange ex(mesh->blocks[b].get());
+    ex.x1_rows({field[b]}, mesh->blocks[b]->pcoord->options->nghost(), false,
+               0x7792);
+  });
+  auto const& c = *mesh->blocks[lo]->pcoord;
+  int ng = c.options->nghost(), il = c.il(), iu = c.iu();
+  for (int k = 0; k < ng; ++k) {
+    // the bottom block's upper ghosts hold the top block's lowest interior
+    // rows; the top block's lower ghosts hold the bottom block's highest
+    EXPECT_DOUBLE_EQ(field[lo][0][0][0][iu + 1 + k].item<double>(),
+                     1000. * (hi + 1) + il + k);
+    EXPECT_DOUBLE_EQ(field[hi][0][0][0][il - ng + k].item<double>(),
+                     1000. * (lo + 1) + iu + 1 - ng + k);
+  }
 }

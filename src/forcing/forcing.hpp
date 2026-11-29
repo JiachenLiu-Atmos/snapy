@@ -38,23 +38,7 @@ struct ConstGravityOptionsImpl {
     return std::make_shared<ConstGravityOptionsImpl>(*this);
   }
 
-  void report(std::ostream& os) const {
-    os << "-- constant gravity options --\n";
-    os << "* grav1 = " << grav1() << "\n"
-       << "* grav2 = " << grav2() << "\n"
-       << "* grav3 = " << grav3() << "\n"
-       << "* non-hydrostatic = " << non_hydrostatic() << "\n"
-       << "* gravity-work = " << gravity_work() << "\n";
-  }
-
   ADD_ARG(double, non_hydrostatic) = 1.;
-  //! x1 gravity work in the energy equation (#283):
-  //!   "face" (default): face-mass-flux work in every cell (the form before
-  //!     #283), plus the work of the corrected potential energy on grids with
-  //!     a form for it (derivation curved-gravity-work-weight.md sec 7)
-  ADD_ARG(std::string, gravity_work) = "face";
-  //! removed in V3 (X5, gw1): must stay false; read so old decks still load
-  ADD_ARG(bool, gravity_work_fixer) = false;
   ADD_ARG(double, grav1) = 0.;
   ADD_ARG(double, grav2) = 0.;
   ADD_ARG(double, grav3) = 0.;
@@ -74,16 +58,16 @@ class ConstGravityImpl : public torch::nn::Cloneable<ConstGravityImpl> {
   }
   void reset() override {}
 
-  torch::Tensor forward_split(torch::Tensor du, torch::Tensor w, double dt,
+  torch::Tensor forward_split(torch::Tensor du, torch::Tensor w, StepDt dt,
                               torch::Tensor rho1);
   torch::Tensor forward(torch::Tensor du, torch::Tensor w, torch::Tensor temp,
-                        double dt);
+                        StepDt dt);
 };
 TORCH_MODULE(ConstGravity);
 
 //////// lane-A forcing options (src/options/forcing_*.yaml) ////////
 
-//! create() and clone(); members, report() and reader are generated
+//! create() and clone(); members and reader are generated
 template <class T>
 struct ForcingOptions {
   static std::shared_ptr<T> create() { return std::make_shared<T>(); }
@@ -126,7 +110,6 @@ struct CoriolisOptionsImpl : ForcingOptions<CoriolisOptionsImpl> {
 
 struct DiffusionOptionsImpl : ForcingOptions<DiffusionOptionsImpl> {
   static DiffusionOptions from_yaml(YAML::Node const& forcing);
-  void report(std::ostream& os) const;
 #include <snap_options/diffusion_members.inc>
   //! x1 profiles multiplying the kinematic nu_iso/kappa_iso, one value per x1
   //! cell centre of the block (ghosts included), set before it is built;
@@ -220,9 +203,12 @@ class DiffusionImpl : public SourceModule<DiffusionImpl, DiffusionOptions> {
   DiffusionImpl(DiffusionOptions op, HydroImpl const* p);
   void reset() override;
   void add(torch::Tensor du, StageState const& s) override;
+  //! refuses a profile changed since reset; every entry point that reads the
+  //! cached profiles (forward, max_time_step) calls it first
+  void check_profiles() const;
   double max_time_step(StageState const& s) const override;
-  //! cubed sphere: the energy row of the diffusion face fluxes goes to the
-  //! register as "diffusion" (A.rst 3.7); the momentum rows stay in add()
+  //! the energy row of the diffusion face fluxes goes to the register as
+  //! "diffusion" (A.rst 3.7); the momentum rows stay in add()
   void post_fluxes(FluxRegister& reg, StageState const& s) override;
   //! the cubed-sphere face fluxes (rows IDN..IPR, momentum in Cartesian
   //! channels, seams shared), as post_fluxes and add() build them; G9b
@@ -230,31 +216,37 @@ class DiffusionImpl : public SourceModule<DiffusionImpl, DiffusionOptions> {
   std::array<torch::Tensor, 3> face_fluxes(torch::Tensor w, torch::Tensor temp);
   //! radial conduction over dt; returns its x1 face heat flux density (the
   //! register's [nvar, faces...] layout, row IPR), undefined when off
-  torch::Tensor radial_conduction_step(torch::Tensor u, double dt);
-  void begin_split(torch::Tensor u, double dt) override;
-  void finish_split(torch::Tensor u, double dt) override;
+  torch::Tensor radial_conduction_step(torch::Tensor u, StepDt dt);
+  void begin_split(torch::Tensor u, StepDt dt) override;
+  void finish_split(torch::Tensor u, StepDt dt) override;
   //! the same, posting each half's x1 heat flux with
   //! post_split(1, "diffusion.radial", flux, 0.5, dt) (A.rst 3.7)
-  void begin_split(torch::Tensor u, double dt, FluxRegister& reg) override;
-  void finish_split(torch::Tensor u, double dt, FluxRegister& reg) override;
+  void begin_split(torch::Tensor u, StepDt dt, FluxRegister& reg) override;
+  void finish_split(torch::Tensor u, StepDt dt, FluxRegister& reg) override;
   void restore_split(torch::Tensor u) const override;
 
  private:
+  struct Stencil {
+    torch::Tensor indices, values;
+  };
+  // Face interpolation, face derivative and centre derivative on each axis.
+  std::array<std::array<Stencil, 3>, 3> stencils_;
+  torch::Tensor stencil_x1v_, stencil_x1f_;
+  int64_t stencil_v_version_ = -1, stencil_f_version_ = -1;
   torch::Tensor forward_cubed_sphere(torch::Tensor du, torch::Tensor w,
-                                     torch::Tensor temp, double dt);
+                                     torch::Tensor temp, StepDt dt);
   //! the cubed-sphere face fluxes (rows IDN..IPR), seams shared
   std::array<torch::Tensor, 3> cubed_sphere_fluxes(torch::Tensor w,
                                                    torch::Tensor temp);
-  //! this stage's fluxes whose energy rows post_fluxes put in the register;
-  //! add() takes their other rows and clears them
-  std::array<torch::Tensor, 3> posted_;
+  //! the face fluxes of the other grids (w's rows; undefined in an inactive
+  //! direction)
+  std::array<torch::Tensor, 3> cartesian_fluxes(torch::Tensor w,
+                                                torch::Tensor temp);
+  void save_split_initial(torch::Tensor const& u);
   torch::Tensor split_initial_;
   //! the x1 profiles in w's device and dtype, so a profile of ones changes
   //! no bit
   void profiles_on(torch::Tensor const& w);
-  //! refuses a profile changed since reset; every entry point that reads the
-  //! cached profiles (forward, max_time_step) calls it first
-  void check_profiles() const;
 
   //! the x1 profiles on this block's cells (float64, CPU), their maxima, and
   //! copies in the state's device and dtype
@@ -360,8 +352,13 @@ class PlumeForcingImpl
   PlumeForcingImpl() = default;
   explicit PlumeForcingImpl(PlumeForcingOptions op)
       : SourceModule(std::move(op), nullptr) {
-    decl_ = {"plume-forcing", SourcePhase::pre_implicit, false,
-             SourceKind::physical, kMass | kMomentum | kEnergy};
+    decl_ = {"plume-forcing",
+             SourcePhase::pre_implicit,
+             false,
+             SourceKind::physical,
+             kMass | kMomentum | kEnergy,
+             SourceRegion::interior,
+             false};
   }
   void add(torch::Tensor du, StageState const& s) override;
 };

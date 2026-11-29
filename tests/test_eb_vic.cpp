@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <snap/diagnostics/budget.hpp>
 #include <snap/implicit/eb_wall.hpp>
 #include <snap/mesh/meshblock.hpp>
 
@@ -73,6 +74,8 @@ TEST(EmbeddedVIC, closed_segments_and_oblique_pressure) {
         auto vol = c->cell_volume();
         // Vertical acoustic Courant number exceeds one.
         double dt = 1.3 * c->options->dx1();
+        auto& reg = b->phydro->flux_register();
+        for (int dim : {1, 2}) reg.request_step_field(dim);
         for (size_t k = 0; k < b->pintg->stages.size(); ++k)
           b->forward(vars, dt, k);
         auto u = vars.at("hydro_u");
@@ -96,10 +99,8 @@ TEST(EmbeddedVIC, closed_segments_and_oblique_pressure) {
                           .item<double>(),
                       0., 1.e-11);
         }
-        auto& reg = b->phydro->flux_register();
         auto delta = ((u - u0) * vol).index(inside).sum({1, 2, 3});
-        auto net =
-            delta + reg.monitor().boundary(1) + reg.monitor().boundary(2);
+        auto net = delta + BudgetConsumer().boundary(*b, vars, reg);
         EXPECT_LT(net.abs().max().item<double>(), 1.e-9);
         auto moved = b->phydro->implicit_mass_correction()[IVX];
         auto closed = g.face_fraction[0].narrow(-1, 0, moved.size(-1)).eq(0.);
