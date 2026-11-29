@@ -6,6 +6,7 @@ import tempfile
 import torch
 import yaml
 import snapy
+from cuda_build import build_has_cuda
 
 
 def evolve(n, device):
@@ -54,6 +55,6 @@ if __name__ == "__main__":
     e2, reference = evolve(32, "cpu")
     print(f"Volume-weighted density error at 16 and 32 cells: {e1:g}, {e2:g}")
     assert 0 < e2 < 0.75 * e1, (e1, e2)
-    if torch.cuda.is_available():
+    if build_has_cuda():
         _, gpu = evolve(32, "cuda")
         torch.testing.assert_close(gpu, reference)

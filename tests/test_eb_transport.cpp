@@ -5,6 +5,8 @@
 #include <snap/mesh/mesh.hpp>
 #include <snap/output/output_type.hpp>
 
+#include "cuda_test_gate.hpp"
+
 using namespace snap;
 
 namespace {
@@ -178,7 +180,8 @@ TEST(EmbeddedBoundary, restart_and_retry) {
 }
 
 TEST(EmbeddedBoundary, restart_and_retry_cuda) {
-  if (!torch::cuda::is_available()) GTEST_SKIP() << "no CUDA device";
+  if (!snapy_cuda_test_enabled())
+    GTEST_SKIP() << "CUDA build and device required";
   check_restart_and_retry(torch::Device(torch::kCUDA, 0));
 }
 
