@@ -63,9 +63,8 @@ def main():
     # V3 I-6: both meters count the retried columns (one step); a retry that
     # succeeds is not a failure of the step: implicit.column stays clear
     assert b.buffer("hydro.monitor_counters")[-1].item() == n
-    # The first four retry flags are EF causes. Subsequent operators can
-    # append their own flags after implicit.column.
-    implicit_column = 4
+    # The register declares implicit.column first, then eb.inadmissible.
+    implicit_column = 0
     assert b.buffer("hydro.monitor_retry")[implicit_column].item() == 0
     b, v = column("float32", gravity=False, fallback=False)
     for stage in range(len(b.intg.stages)):
