@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <snap/hydro/sweep.hpp>
 #include <snap/mesh/mesh.hpp>
 #include <snap/output/output_type.hpp>
 
@@ -56,6 +57,38 @@ MeshVariables initialize(Mesh &m, bool uniform) {
   return vars;
 }
 }  // namespace
+
+TEST(EmbeddedBoundary, cut_cell_faces_at_a_local_pressure_minimum) {
+  auto xy = torch::arange(7, torch::kFloat64);
+  auto z = torch::arange(2, xy.options());
+  auto phi = (xy + xy.view({-1, 1}) - 4.2).expand({2, 7, 7});
+  auto g = EBGeometry::from_level_set(phi, xy, xy, z);
+  // The wall clips one corner of cell (2,2), leaving four open faces.
+  auto pressure = torch::ones_like(g.volume_fraction);
+  pressure[0][2][2] = 0.1;
+  pressure[0][2][3] = 2.;
+  pressure[0][3][2] = 4.;
+  auto linear = [](torch::Tensor const &x) {
+    return 10. + 0.75 * x[0] - 0.25 * x[1];
+  };
+  auto state = torch::stack({pressure, linear(g.cell_centroid)});
+  CutCellReconstruction cut(g, state, 2);
+  auto regular = torch::zeros_like(torch::stack({state, state}));
+  for (int d : {0, 1}) {
+    auto faces = cut.faces(regular, 3 - d, 2);
+    for (int side : {0, 1}) {
+      int i = 2 + (d == 0 ? side : 0), j = 2 + (d == 1 ? side : 0);
+      auto donor = faces[side ? ILT : IRT];
+      EXPECT_NEAR(donor[0][0][j][i].item<double>(), 0.1, 1.e-12);
+      EXPECT_NEAR(donor[1][0][j][i].item<double>(),
+                  linear(g.face_centroid[d])[0][j][i].item<double>(), 1.e-12);
+    }
+  }
+  auto wall = cut.wall_state();
+  EXPECT_NEAR(wall[0][0][2][2].item<double>(), 0.1, 1.e-12);
+  EXPECT_NEAR(wall[1][0][2][2].item<double>(),
+              linear(g.wall_centroid)[0][2][2].item<double>(), 1.e-12);
+}
 
 TEST(EmbeddedBoundary, single_block_periodic_face_metrics) {
   auto m = mesh(1, "rk3", {}, true);
