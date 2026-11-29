@@ -6,6 +6,7 @@
 // snap
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/mesh/meshblock.hpp>
+#include <snap/recon/conversion.hpp>
 
 #include "hydro.hpp"
 
@@ -42,8 +43,11 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   int dim = dir.dim;
   auto& monitor = hydro.flux_register().monitor();
   auto recon = dim == DIM1 ? hydro.precon1 : hydro.precon23;
+  // conversion order 4: x2/x3 faces read density-weighted u and q (#289)
+  auto const* conv = dim == DIM1 ? nullptr : hydro.conversion4();
+  auto const& in = conv ? conv->horizontal_input(w) : w;
   if (!hydro.fp32()) {
-    auto lr = recon->forward(w, dim);
+    auto lr = recon->forward(in, dim);
     post_face_floors(*recon, monitor);
     return lr;
   }
@@ -55,7 +59,7 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   // |pressure0 - gauge| at half the range, as small as any constant can.
   auto [lo, hi] = torch::aminmax(perturb->pressure0, dim - 1, true);
   auto gauge = 0.5 * (lo + hi);
-  auto input = w.to(torch::kFloat32);
+  auto input = in.to(torch::kFloat32);
   input[IPR].copy_((perturb->pressure0 - gauge) + perturb->pressure_delta);
   auto lr = recon->forward(input, dim, false);
   post_face_floors(*recon, monitor);

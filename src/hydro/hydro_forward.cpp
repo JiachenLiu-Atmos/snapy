@@ -534,10 +534,9 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
                        !is_outflow(pmb->options->bfuncs()[f]);
         wb.wall4[f] = wall4[f];
       }
-      if (wall4[0] || wall4[1]) {
-        wb.conv4 = conv4_.get();
+      wb.conv4 = conv4_.get();  // key 4: its fallback mask and wall ghosts
+      if (wall4[0] || wall4[1])
         wb.conv4_trips = pmb->pefs->slot(EfStatus::kConvTrips);
-      }
       wb.covariance = x1_mass_covariance();
       if (split_flux) {
         wb.pressure0 = perturb.pressure0;

@@ -493,6 +493,10 @@ snapy_add_python_test(test_dry_carry_zero_base TIMEOUT 60 LABELS "python;forcing
 snapy_add_python_test(test_local_horizontal_cells TIMEOUT 60 LABELS "python;mesh;coordinate")
 snapy_add_python_test(test_diffusion_x1_scale TIMEOUT 120 LABELS "python;forcing")
 snapy_add_python_test(test_horizontal_flux_covariance TIMEOUT 180 LABELS "python;hydro")
+# conversion-order 4: the x2 face mass flux converges at fourth order
+snapy_add_python_test(test_conversion4_face_mass TIMEOUT 120 LABELS "python;hydro")
+# dynamics/x1-mass-covariance at conversion-order 4 corrects only W(u) cells
+snapy_add_python_test(test_x1_mass_covariance_key4 TIMEOUT 120 LABELS "python;hydro")
 snapy_add_python_test(test_flux_covariance_rows TIMEOUT 300
                       LABELS "python;hydro;cubed-sphere")
 snapy_add_python_test(test_flux_covariance_seams TIMEOUT 300

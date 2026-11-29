@@ -73,7 +73,10 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
       rho_1.select(-1, iu).copy_(
           x1_cov_one_sided(density, x1v, iu, -1, stretched));
     auto w_1 = x1_cov_d1_centred(velocity, x1v, stretched);
-    wx1[IVX] -= dx1f * dx1f / 12. * rho_1 * w_1 / density;
+    auto dw = dx1f * dx1f / 12. * rho_1 * w_1 / density;
+    // key 4: converted cells already hold volume means; only W(u) cells take it
+    if (conv4) dw.mul_(conv4->fallback());
+    wx1[IVX] -= dw;
     // ghosts at reflecting walls: odd mirror of the corrected interior
     if (mirror[0])
       wx1[IVX]

@@ -69,7 +69,8 @@ void Conversion::forward(torch::Tensor averages, torch::Tensor const& w,
   auto ok = [&](torch::Tensor const& a, bool p) {
     return conv4_admissible(a, p, &eos, limiter);
   };
-  auto w0 = w.clone();
+  wu_ = w.clone();
+  auto w0 = any_wall() ? wu_.clone() : wu_;
   // the wall cell's row reads one-sided ghosts, m odd parity (m(0) = 0); W(u)
   // has no wall condition (m/rho = v + O(h^2), not zero at the wall)
   if (any_wall()) {
@@ -98,7 +99,17 @@ void Conversion::forward(torch::Tensor averages, torch::Tensor const& w,
   good &= ok(w, true);
   w.add_(lap(w0));
   w.copy_(torch::where(good, w, w0));
-  if (trips.defined()) trips.add_(good.logical_not().sum());
+  fallback_ = good.logical_not();
+  if (trips.defined()) trips.add_(fallback_.sum());
+}
+
+torch::Tensor Conversion::horizontal_input(torch::Tensor const& w) const {
+  // m/rho and (rho q)/rho of the averages are their Favre means; rho and p stay
+  auto in = w.clone();
+  in.narrow(0, IVX, 3).copy_(wu_.narrow(0, IVX, 3));
+  int ny = w.size(0) - 5;
+  if (ny > 0) in.narrow(0, ICY, ny).copy_(wu_.narrow(0, ICY, ny));
+  return in;
 }
 
 }  // namespace snap

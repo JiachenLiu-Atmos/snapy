@@ -196,6 +196,8 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! add the O(dx1^2) covariance term to the x2/x3 face fluxes (#289)?
   //! dynamics/flux-covariance, on by default
   bool flux_covariance() const { return options->flux_covariance(); }
+  //! conversion order 4's state for the face inputs; null at key 2
+  Conversion const* conversion4() const { return conv4_.get(); }
   //! subtract the x1 rho-w covariance dz^2/12 rho_1 w_1 / rho from the
   //! reconstructed cell velocity? dynamics/x1-mass-covariance, off by default
   bool x1_mass_covariance() const { return options->x1_mass_covariance(); }
