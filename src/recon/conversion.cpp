@@ -75,7 +75,17 @@ void Conversion::forward(torch::Tensor averages, torch::Tensor const& w,
   // has no wall condition (m/rho = v + O(h^2), not zero at the wall)
   if (any_wall()) {
     averages = averages.clone();  // all rows at once, then m on its slot
+    // its energy row is guarded as E - offset(rho) = rho cv T + KE (> 0)
+    auto e = averages[IPR].clone();
+    averages[IPR] -= eos.internal_energy_offset(averages);
     fill_walls(averages, 0, true, {}, pos_, trips);
+    auto ef = averages[IPR] + eos.internal_energy_offset(averages);
+    averages[IPR].copy_(e);
+    for (int s : {0, 1})
+      if (walls_[s]) {
+        int g = E_.size(2), i = s ? iu_ + 1 : is_ - g;
+        averages[IPR].narrow(-1, i, g).copy_(ef.narrow(-1, i, g));
+      }
     fill_walls(averages.narrow(0, IVX, 1), 1, false, {});
     fill_walls(w0, 0, true, {}, pos_, trips);
   }

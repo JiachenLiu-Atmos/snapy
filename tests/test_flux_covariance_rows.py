@@ -13,6 +13,7 @@ and moist decks differ):
   3. offset invariance: shifting the vapor energy offset u0 leaves the primitive state of a sheared,
      stratified moist box unchanged to round-off with the term on (the energy row's shift is then
      exactly the offset times the tracer rows');
+     the same at conversion-order 4, where the energy zero point (Tref 300 vs 250 K) must not matter either;
   4. dry Cartesian limit: with the term on, the one-step eps_eff nz^2 of
      test_horizontal_flux_covariance stays within 2e-3 of its value recorded with the x1 wall
      continuation of the default reference and the corrected-PE face work at nz 16, 32, 64.
@@ -54,7 +55,7 @@ REACTIONS = [{"equation": "vapor <=> cloud", "type": "nucleation",
               "rate-constant": {"formula": "h2o_ideal"}}]
 
 
-def card(geom, moist=False, u0_vapor=None):
+def card(geom, moist=False, u0_vapor=None, key=2, tref=300.0):
     if geom == "spherical-polar":
         geometry = {"type": "spherical-polar",
                     "bounds": {"x1min": 6.0e6, "x1max": 6.4e6, "x2min": 1.2, "x2max": 1.9,
@@ -86,7 +87,7 @@ def card(geom, moist=False, u0_vapor=None):
         if u0_vapor is not None:
             v["u0_R"] = u0_vapor
         species += [v, dict(CLOUD)]
-    cfg = {"reference-state": {"Tref": 300.0, "Pref": 1.0e5}, "species": species,
+    cfg = {"reference-state": {"Tref": tref, "Pref": 1.0e5}, "species": species,
            "geometry": geometry,
            "dynamics": {"equation-of-state": {"type": "ideal-moist" if moist else "ideal-gas",
                                               "density-floor": 1.e-20, "pressure-floor": 1.e-20,
@@ -103,6 +104,8 @@ def card(geom, moist=False, u0_vapor=None):
         cfg["reactions"] = REACTIONS
     if COV is not None:
         cfg["dynamics"]["flux-covariance"] = COV
+    if key != 2:
+        cfg["dynamics"]["conversion-order"] = key
     if dist:
         cfg["distribute"] = dist
     return cfg
@@ -224,9 +227,9 @@ def arm_uniform(device):
     return max(float((w[kIPR + 1] - q0).abs().max()) for w in end_prims(blocks, mv))
 
 
-def arm_offset(u0, device):
+def arm_offset(u0, device, key=2, tref=300.0):
     from snapy import kIDN
-    cfg = card("cartesian", moist=True, u0_vapor=u0)
+    cfg = card("cartesian", moist=True, u0_vapor=u0, key=key, tref=tref)
     mesh, blocks = blocks_of(cfg, device)
     b = blocks[0]
     nx1 = cfg["geometry"]["cells"]["nx1"]
@@ -261,8 +264,9 @@ def child(task, out, device):
         json.dump(arm_uniform(device), open(out, "w"))
     elif task == "cartesian":
         json.dump(arm_cartesian(device), open(out, "w"))
-    elif task.startswith("offset:"):
-        torch.save(arm_offset(float(task[7:]), device), out)
+    elif task.startswith("offset:"):  # offset:u0[:key[:tref]]
+        f = task[7:].split(":") + ["2", "300"]
+        torch.save(arm_offset(float(f[0]), device, int(f[1]), float(f[2])), out)
 
 
 def run(task, switch, device, tmpdir):
@@ -311,6 +315,18 @@ def main():
                   flush=True)
             if sw == "1" and not rel < OFFSET_TOL:
                 failures.append(f"offset invariance broken with the term on: {rel:.3e}")
+        # conversion-order 4 (term on): the same offset pair, and the energy zero point Tref 300 vs 250 K
+        def rel_diff(ta, tb):
+            wa, wb = torch.load(run(ta, "1", a.device, tmp)), torch.load(run(tb, "1", a.device, tmp))
+            scale = wa.abs().amax(dim=tuple(range(1, wa.dim())), keepdim=True).clamp_min(1e-300)
+            return float(((wa - wb).abs() / scale).max())
+        for name, ta, tb, enforce in (("key 2 Tref 300 vs 250", "offset:0:2:300", "offset:0:2:250", False),
+                                      ("key 4 offset u0_R 0 vs 2000", "offset:0:4:300", "offset:2000:4:300", True),
+                                      ("key 4 Tref 300 vs 250", "offset:0:4:300", "offset:0:4:250", True)):
+            rel = rel_diff(ta, tb)
+            print(f"{name}, switch 1: max rel primitive diff {rel:.3e}", flush=True)
+            if enforce and not rel < OFFSET_TOL:
+                failures.append(f"{name}: {rel:.3e}")
         eps = json.load(open(run("cartesian", "1", a.device, tmp)))
         for nz, ref in CART_REF.items():
             got = eps[str(nz)]
