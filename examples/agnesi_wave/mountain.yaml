@@ -1,0 +1,32 @@
+# Doyle and Skamarock, linear hydrostatic mountain wave. Coordinates x1=z, x2=x.
+reference-state: {Tref: 250., Pref: 100000.}
+species:
+  - name: dry
+    composition: {O: 0.42, N: 1.56, Ar: 0.01}
+    cv_R: 2.5
+geometry:
+  type: cartesian
+  bounds: {x1min: 0., x1max: 30000., x2min: -40000., x2max: 40000., x3min: 0., x3max: 1.}
+  cells: {nx1: 120, nx2: 40, nx3: 1, nghost: 3}
+dynamics:
+  conversion-order: 2
+  flux-covariance: false
+  x1-mass-covariance: false
+  equation-of-state: {type: ideal-gas, gammad: 1.4, weight: 0.02897025, limiter: false}
+  reconstruct:
+    vertical: {type: weno5, scale: false, shock: false}
+    horizontal: {type: weno5, scale: false, shock: false}
+  riemann-solver: {type: hllc}
+forcing:
+  const-gravity: {grav1: -9.81}
+boundary-condition:
+  external:
+    x1-inner: reflecting
+    x1-outer: outflow
+    x2-inner: outflow
+    x2-outer: outflow
+    x3-inner: reflecting
+    x3-outer: reflecting
+integration: {type: rk3, cfl: 0.85, implicit-scheme: 0, nlim: -1, tlim: 15000.}
+outputs:
+  - {type: netcdf, variables: [prim], dt: 1500.}

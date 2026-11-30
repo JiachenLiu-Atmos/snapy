@@ -137,6 +137,7 @@ struct PartOptions {
 class StageExecutor;
 class ChemistrySource;
 class EmbeddedBoundaryUpdate;
+struct EBGravity;
 struct SeamRotationCache;
 
 class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
@@ -187,6 +188,7 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! Flat indices into the full block tensor, owned fluid cells only.
   torch::Tensor const& eb_fluid_indices() const { return _eb_fluid_indices; }
   void prepare_embedded_boundary();
+  const EBGravity* eb_gravity() const;
   void write_eb_restart(Variables& data) const;
   void read_eb_restart(Variables const& data);
   Hydro phydro = nullptr;
@@ -345,7 +347,7 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
  private:
   std::shared_ptr<EBGeometry> _eb;
   torch::Tensor _eb_fluid_indices, _eb_neutral_w, _eb_neutral_u;
-  std::shared_ptr<EmbeddedBoundaryUpdate> _eb_update;
+  mutable std::shared_ptr<EmbeddedBoundaryUpdate> _eb_update;
   torch::Tensor redistribute(torch::Tensor hydro, torch::Tensor scalar);
 
   void _reset_policy(torch::Device device);

@@ -318,10 +318,13 @@ void print_cycle_line(
       add(ke_sum, (ke * vol).index(interior).sum({1, 2, 3}));
       if (hydro->options->grav() && hydro->options->grav()->grav1() != 0.) {
         auto grav1 = hydro->options->grav()->grav1();
-        auto pe = rho * (-grav1 * coord->x1v);
+        auto eb = block->eb_geometry();
+        auto pe = rho * (-grav1 * (eb ? eb->cell_centroid[0] -
+                                            coord->options->global_x1min()
+                                      : coord->x1v));
         // face-based gravity work books the work of the corrected potential
         // energy P, so log P: E + P is what that work conserves
-        if (hydro->radial_exact_work()) {
+        if (!eb && hydro->radial_exact_work()) {
           int is = coord->il(), ie = coord->iu() + 1;
           // across an x1 seam the ghost rho (exchanged after every stage) is
           // the neighbour's: P of a split column is one block's (#303); a

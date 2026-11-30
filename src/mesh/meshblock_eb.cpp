@@ -3,6 +3,7 @@
 #include <kintera/constants.h>
 
 #include <kintera/thermo/thermo.hpp>
+#include <snap/eb/gravity.hpp>
 #include <snap/eb/redistribution.hpp>
 #include <snap/eb/sphere_exchange.hpp>
 #include <snap/eb/sphere_transport.hpp>
@@ -69,7 +70,10 @@ Tensor extend(MeshBlockImpl const& block, Tensor t, std::array<int, 3> blocks,
 
 class EmbeddedBoundaryUpdate {
  public:
+  std::unique_ptr<EBGravity> gravity;
   explicit EmbeddedBoundaryUpdate(MeshBlockImpl const& block) {
+    if (auto g = block.phydro->options->grav(); g && g->grav1() != 0.)
+      gravity = std::make_unique<EBGravity>(block);
     auto const& eb = *block.eb_geometry();
     auto c = block.pcoord;
     auto const& l = *block.options->layout();
@@ -258,6 +262,26 @@ class EmbeddedBoundaryUpdate {
       owned.add_(box(delta, lo_, hi_));
       return bad;
     }
+    if (gravity) {
+      // Redistribute departures in conservative (rho, m, E + rho*phi)
+      // variables. A static reference remains a fixed point even in a sliver.
+      const auto& ref = *gravity;
+      auto departure = owned.clone();
+      auto phi = box(ref.phi, lo_, hi_);
+      departure[IDN].sub_(box(ref.rho0, lo_, hi_));
+      departure[IPR].add_(departure[IDN] * phi - box(ref.energy0, lo_, hi_));
+      auto full = extend(block, departure, blocks_, false, periods_);
+      auto change = box(op_->apply(full), inner_lo_, inner_hi_) - departure;
+      change[IPR].sub_(change[IDN] * phi);
+      owned.add_(change);
+      auto rho = owned[IDN];
+      auto ie = owned[IPR] - 0.5 * owned.narrow(0, IVX, 3).square().sum(0) /
+                                 torch::where(rho > 0., rho, 1.);
+      auto fluid = box(block.eb_geometry()->volume_fraction, lo_, hi_) > 0.;
+      return (fluid & (~owned.isfinite().all(0) | (rho <= 0.) |
+                       (ie <= rho * min_energy_[0])))
+          .any();
+    }
     auto full = extend(block, owned, blocks_, false, periods_);
     Tensor bad;
     owned.copy_(box(op_->apply(full, hydro_rows_, &bad, min_energy_), inner_lo_,
@@ -326,10 +350,30 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
                 "reflecting endpoints");
   }
   auto gravity = phydro->options->grav();
-  TORCH_CHECK(!gravity || (gravity->grav1() == 0 && gravity->grav2() == 0 &&
-                           gravity->grav3() == 0),
-              "embedded-boundary transport with gravity requires cut-cell "
-              "potential-energy accounting");
+  if (gravity && (gravity->grav1() != 0. || gravity->grav2() != 0. ||
+                  gravity->grav3() != 0.)) {
+    const auto& e = phydro->peos->options;
+    TORCH_CHECK(
+        !sphere && gravity->grav2() == 0. && gravity->grav3() == 0. &&
+            gravity->non_hydrostatic() == 1. && !phydro->options->icorr() &&
+            type == "ideal-gas" && phydro->peos->nvar() == ICY &&
+            !pscalar->nvar() && !phydro->fp32() &&
+            phydro->options->conversion_order() == 2 &&
+            !phydro->flux_covariance() && !phydro->x1_mass_covariance() &&
+            options->coord()->nx1() > 1 && !disabled[0] &&
+            (!disabled[1] || options->coord()->global_nx2() == 1) &&
+            (!disabled[2] || options->coord()->global_nx3() == 1) &&
+            !options->layout()->periodic_z() &&
+            Exchange(this).kind(0) != FaceKind::periodic,
+        "experimental embedded gravity requires explicit dry Cartesian FP64 "
+        "dynamics, "
+        "vertical gravity, nonperiodic x1, second-order conversion and no flux "
+        "covariance or passive scalars");
+    TORCH_CHECK(
+        e->thermo() && e->thermo()->Tref() > 0. && e->thermo()->Pref() > 0.,
+        "embedded gravity requires positive isothermal reference-state Tref "
+        "and Pref");
+  }
   TORCH_CHECK(
       !phydro->options->diffusion(),
       "embedded-boundary diffusive face and wall fluxes are unsupported");
@@ -382,9 +426,12 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
   bump_config_generation();
 }
 
-void MeshBlockImpl::prepare_embedded_boundary() {
+void MeshBlockImpl::prepare_embedded_boundary() { eb_gravity(); }
+
+const EBGravity* MeshBlockImpl::eb_gravity() const {
   if (_eb && !_eb_update)
     _eb_update = std::make_shared<EmbeddedBoundaryUpdate>(*this);
+  return _eb_update ? _eb_update->gravity.get() : nullptr;
 }
 
 Tensor MeshBlockImpl::redistribute(Tensor hydro, Tensor scalar) {

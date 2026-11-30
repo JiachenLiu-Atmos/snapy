@@ -397,6 +397,7 @@ endfunction()
 
 snapy_add_python_test(test_eb_advection TIMEOUT 180 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_moist TIMEOUT 120 LABELS "python;weighted-srd")
+snapy_add_python_test(test_eb_gravity TIMEOUT 120 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_distributed TIMEOUT 120 LABELS "python;weighted-srd")
 snapy_add_python_test(test_mesh_exchange LABELS "python;exchange")
 snapy_add_python_test(test_cubed_sphere_vertical_velocity_exchange

@@ -11,6 +11,7 @@
 
 #include <snap/coord/x1_centroid.hpp>
 #include <snap/eb/geometry.hpp>
+#include <snap/eb/gravity.hpp>
 #include <snap/eb/sphere_transport.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/eos/species_sum.hpp>
@@ -413,9 +414,13 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
         perturb.density_delta + (w[IDN] - raw_primitive[IDN]);
   }
 
+  const auto* eg = eb && pgrav && options->grav()->grav1() != 0.
+                       ? pmb->eb_gravity()
+                       : nullptr;
+  auto recon_w = eg ? eg->normalized(w, *pmb) : w;
   std::optional<CutCellReconstruction> cut;
   if (eb)
-    cut.emplace(*eb, w,
+    cut.emplace(*eb, recon_w,
                 std::max(precon1->pinterp1->stencils(),
                          precon23->pinterp1->stencils()) /
                         2 +
@@ -470,7 +475,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     // neighbor state. Gate each face on whether it is actually physical.
     // (Slab / single-rank: every block owns the whole x1 column, so both
     // faces are physical and behavior is unchanged — bit-identical.)
-    bool grav1 = options->grav() && (options->grav()->grav1() != 0);
+    bool grav1 = !eg && options->grav() && (options->grav()->grav1() != 0);
     bool phys_x1inner = pmb->options->is_physical_boundary(0, 0, -1);
     bool phys_x1outer = pmb->options->is_physical_boundary(0, 0, 1);
 
@@ -492,7 +497,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     // below are formulas for plain averages. They read the plain means instead
     // (x1_centroid.hpp, docs/derivations/x1-centroid-spherical.md); the
     // primitives themselves are not changed.
-    torch::Tensor wx1 = w;
+    torch::Tensor wx1 = recon_w;
     if (x1_centroid_exact_enabled() &&
         pmb->pcoord->options->type() == "spherical-polar") {
       if (!x1pm_ || x1pm_->stale(w)) {
@@ -568,6 +573,8 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     auto wlr1 =
         cut ? cut->faces(wtmp, DIM1, precon1->pinterp1->stencils() / 2 + 1)
             : wtmp;
+
+    if (eg) eg->restore(wlr1, 0);
 
     // Compute hydrostatic pressure correction
     if (options->grav() && (options->grav()->grav1() != 0) &&
@@ -725,7 +732,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   FaceDir const dir3{DIM3, kTagFaceX3, options->disable_flux_x3()};
 
   if (u.size(DIM2) > 1) {
-    wtmp2 = reconstruct_faces(*this, dir2, w, split, pressure_base2);
+    wtmp2 = reconstruct_faces(*this, dir2, recon_w, split, pressure_base2);
     if (sphere_eb)
       wtmp2 = cut->faces(wtmp2, DIM2, precon23->pinterp1->stencils() / 2 + 1);
 
@@ -739,7 +746,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
 
   //// ------------ (3.B) Calculate dimension 3 LR states ------------ ////
   if (u.size(DIM3) > 1) {
-    wtmp3 = reconstruct_faces(*this, dir3, w, split, pressure_base3);
+    wtmp3 = reconstruct_faces(*this, dir3, recon_w, split, pressure_base3);
     if (sphere_eb)
       wtmp3 = cut->faces(wtmp3, DIM3, precon23->pinterp1->stencils() / 2 + 1);
 
@@ -844,6 +851,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
         cut && !sphere_eb
             ? cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1)
             : faces;
+    if (eg) eg->restore(lr, 3 - dir.dim);
     solve_faces(*this, dir, lr, split, background, c2, covariance);
     if (dir.disabled) return false;
     if (dcov.defined()) add_cov(flux, dcov);
@@ -1015,6 +1023,8 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     auto norm = area.square().sum(0).sqrt();
     auto normal = area / torch::where(norm > 0., norm, 1.);
     auto wall = cut->wall_state();
+    if (eg)
+      for (int row : {IDN, IPR}) wall[row].mul_(eg->wall_sigma);
     if (picorr) _eb_wall_state = wall.clone();
     auto vn = (wall.narrow(0, IVX, 3) * normal).sum(0);
     // In the normal frame the stationary slip wall has opposite normal
@@ -1042,6 +1052,11 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
         if (freg.total(d + 1).defined())
           freg.post_wall_pressure(
               d + 1, traction.narrow(0, d, 1).index(interior).sum());
+    if (eg) {
+      auto balanced = torch::zeros_like(du);
+      eg->add(balanced, w[IDN], {_flux1, _flux2, _flux3}, dt.value());
+      du.index(interior).add_(balanced.index(interior));
+    }
     _eb_transport = du.clone();
   }
 
@@ -1073,7 +1088,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   if (split_gravity && pgrav)
     pgrav->forward_split(forcing_du, w, dt,
                          perturb.density_delta.to(w.options()));
-  else if (pgrav)
+  else if (pgrav && !eg)
     pgrav->forward(forcing_du, w, temp, dt);
   StageState stage{w, temp, dt, wc1};
   for (auto const& r : sources.runs(SourcePhase::pre_implicit))
@@ -1107,8 +1122,8 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   // sedimentation. Implicit face mode consumes it before the solve; the
   // other modes add it after the solve.
   torch::Tensor gravity_energy_correction;
-  if (options->grav() && options->grav()->grav1() != 0. && _flux1.defined() &&
-      !options->disable_flux_x1()) {
+  if (!eg && options->grav() && options->grav()->grav1() != 0. &&
+      _flux1.defined() && !options->disable_flux_x1()) {
     auto grav1 = options->grav()->grav1();
     auto non_hydrostatic = options->grav()->non_hydrostatic();
     auto vertical_mass_flux1 = _flux1[IDN].clone();
