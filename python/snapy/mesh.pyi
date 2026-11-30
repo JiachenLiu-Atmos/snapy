@@ -63,6 +63,11 @@ class MeshBlockOptions:
     def verbose(self, value: bool) -> "MeshBlockOptions": ...
 
     @overload
+    def redo(self) -> bool: ...
+    @overload
+    def redo(self, value: bool) -> "MeshBlockOptions": ...
+
+    @overload
     def basename(self) -> str: ...
     @overload
     def basename(self, value: str) -> "MeshBlockOptions": ...
@@ -157,10 +162,11 @@ class MeshBlock:
     def make_outputs(self, vars: Variables, time: float, final_write: bool = False) -> None: ...
     def print_cycle_info(self, vars: Variables, time: float, dt: float) -> None: ...
     def finalize(self, vars: Variables, time: float) -> int: ...
-    def check_redo(self, vars: Variables) -> int:
+    def check_redo(self, vars: Variables, refresh_primitives: bool = True) -> int:
         """Refresh hydro_w on acceptance (0); restore the saved state on retry (1).
 
-        Returns -1 when stopping. Accepted primitives are updated in place.
+        Returns -1 when stopping. With redo disabled and no configured outputs,
+        refresh_primitives=False leaves hydro_w at the last RK stage input.
         Never changes the cycle; callers increment it only after acceptance.
         """
         ...
@@ -242,10 +248,11 @@ class Mesh:
         self, vars: MeshVariables, current_time: float, final_write: bool = False
     ) -> None: ...
     def print_cycle_info(self, vars: MeshVariables, time: float, dt: float) -> None: ...
-    def check_redo(self, vars: MeshVariables) -> int:
+    def check_redo(self, vars: MeshVariables, refresh_primitives: bool = True) -> int:
         """Refresh hydro_w on acceptance (0); restore the saved state on retry (1).
 
-        Returns -1 when stopping. Accepted primitives are updated in place.
+        Returns -1 when stopping. With redo disabled and no configured outputs,
+        refresh_primitives=False leaves hydro_w at the last RK stage input.
         Never changes the cycle; callers increment it only after acceptance.
         """
         ...

@@ -15,4 +15,15 @@ using recon_fn = void (*)(at::TensorIterator &iter, at::Tensor rows, int dim,
 
 DECLARE_DISPATCH(recon_fn, call_recon);
 
+// CUDA stencils write a complete face line, including its ghost slots.
+using padded_recon_fn = void (*)(at::TensorIterator &, at::Tensor, int dim,
+                                 int scheme, bool scale, int face_offset,
+                                 bool per_face);
+DECLARE_DISPATCH(padded_recon_fn, call_padded_recon);
+
+// FP32 radial pressure and density with their FP64 references. The two bool
+// outputs record the same nonpositive-total fallbacks as the face update.
+using restore_face_fn = void (*)(at::TensorIterator &);
+DECLARE_DISPATCH(restore_face_fn, call_restore_split_face);
+
 }  // namespace at::native

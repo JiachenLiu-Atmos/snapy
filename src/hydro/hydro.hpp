@@ -280,13 +280,13 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
    *                   thin to difference
    */
   torch::Tensor _flux_covariance(torch::Tensor const& wl,
-                                 torch::Tensor const& wr, int dim) const;
+                                 torch::Tensor const& wr, int dim,
+                                 torch::Tensor const& mean_pressure) const;
 
   // Per-column hydrostatic references for the well-balanced x1
   // reconstruction (X1Reference over this block's x1 column), rebuilt from
-  // the current field on every call; dw defined: the split path
-  ReferenceFaces _hydro_ref_x1(torch::Tensor const& w,
-                               torch::Tensor const& dw = torch::Tensor()) const;
+  // the current pressure and density fields on every call
+  ReferenceFaces _hydro_ref_x1(ReferenceInput const& input) const;
   //! post_dt: the step's dt, for the solve's register posts (V3 I-4)
   torch::Tensor _apply_implicit_correction(torch::Tensor& du,
                                            torch::Tensor const& w, StepDt dt,
@@ -322,7 +322,7 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   torch::Tensor _flux1, _flux2, _flux3, _face_pressure1, _div, _forcing_dry;
   // Reusable stage scratch; not restart state. Recreated on shape/device
   // change.
-  torch::Tensor _forcing_work, _forcing_cast;
+  torch::Tensor _forcing_work;
   //! this stage's x2 [0] / x3 [1] face states the covariance was built from
   //! and the dry-mass row it added (undefined when the switch is off)
   torch::Tensor _cov_wl[2], _cov_wr[2], _cov_dry[2];

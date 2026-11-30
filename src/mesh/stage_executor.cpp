@@ -664,8 +664,10 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   if (!capture_riemann.count(hydro->riemann()->type()))
     why.push_back("riemann solver is " + hydro->riemann()->type() +
                   "; capture allows lmars, hllc");
-  if (op->intg()->type() != "rk3")
-    why.push_back("integration type is " + op->intg()->type() + ", not rk3");
+  auto const& integrator = op->intg()->type();
+  if (integrator != "rk2" && integrator != "rk3")
+    why.push_back("integration type is " + integrator +
+                  "; capture allows rk2, rk3");
   // N blocks (B2): the blocks of one process capture. Their exchanges inside
   // a stage (conversion-order 4's primitive ghosts, the positivity limiters'
   // theta sync) are cuts (B3: pack and unpack captured, the rendezvous on the

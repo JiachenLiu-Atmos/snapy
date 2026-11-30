@@ -92,6 +92,7 @@ void bind_mesh(py::module& m) {
           py::arg("dx3"), py::arg("dx2"), py::arg("dx1"), py::arg("func"),
           py::arg("name") = "")
       .ADD_OPTION(bool, snap::MeshBlockOptionsImpl, verbose)
+      .ADD_OPTION(bool, snap::MeshBlockOptionsImpl, redo)
       .ADD_OPTION(std::string, snap::MeshBlockOptionsImpl, basename)
       .ADD_OPTION(std::string, snap::MeshBlockOptionsImpl, output_dir)
       .ADD_OPTION(std::vector<snap::OutputOptions>, snap::MeshBlockOptionsImpl,
@@ -283,7 +284,10 @@ without its closure (the flux-form Coriolis torque only).)doc")
       .def("get_layout", &snap::MeshBlockImpl::get_layout)
       .def("print_cycle_info", &snap::MeshBlockImpl::print_cycle_info)
       .def("finalize", &snap::MeshBlockImpl::finalize)
-      .def("check_redo", &snap::MeshBlockImpl::check_redo)
+      .def("check_redo",
+           py::overload_cast<snap::Variables&, bool>(
+               &snap::MeshBlockImpl::check_redo),
+           py::arg("vars"), py::arg("refresh_primitives") = true)
       .def("execution_report", &snap::MeshBlockImpl::execution_report)
       .def(
           "execution_capability",
@@ -373,7 +377,10 @@ last-stage op, before the axial closure, as on a bare block.)doc")
            py::arg("current_time"), py::arg("final_write") = false)
       .def("print_cycle_info", &snap::MeshImpl::print_cycle_info,
            py::arg("vars"), py::arg("time"), py::arg("dt"))
-      .def("check_redo", &snap::MeshImpl::check_redo, py::arg("vars"))
+      .def("check_redo",
+           py::overload_cast<snap::MeshVariables&, bool>(
+               &snap::MeshImpl::check_redo),
+           py::arg("vars"), py::arg("refresh_primitives") = true)
       .def("set_cycle", &snap::MeshImpl::set_cycle, py::arg("cycle"))
       .def("execution_report", &snap::MeshImpl::execution_report)
       .def("finalize", &snap::MeshImpl::finalize, py::arg("vars"),

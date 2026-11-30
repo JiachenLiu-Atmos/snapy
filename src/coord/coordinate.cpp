@@ -608,11 +608,20 @@ torch::Tensor CoordinateImpl::radial_face_centroid_shift_(
   return torch::where(radial_regular_(h, rbar), shift, torch::zeros_like(h));
 }
 
+// Negative axes address the same spatial dimension in a face area and in a
+// flux with an extra leading variable dimension. Weight each shared face
+// once, promoting an FP32 flux to the FP64 accumulation dtype here.
+static torch::Tensor face_difference(torch::Tensor const& flux,
+                                     torch::Tensor const& area, int axis,
+                                     int first, int end) {
+  auto amount =
+      area.slice(axis, first, end + 1) * flux.slice(axis, first, end + 1);
+  return amount.slice(axis, 1) - amount.slice(axis, 0, -1);
+}
+
 torch::Tensor CoordinateImpl::x1_face_difference(
     torch::Tensor const& flux1, torch::Tensor const& area1) const {
-  int si = il(), ei = iu() + 1;
-  return area1.slice(-1, si + 1, ei + 1) * flux1.slice(-1, si + 1, ei + 1) -
-         area1.slice(-1, si, ei) * flux1.slice(-1, si, ei);
+  return face_difference(flux1, area1, -1, il(), iu() + 1);
 }
 
 torch::Tensor CoordinateImpl::divergence(torch::Tensor flux1,
@@ -622,16 +631,15 @@ torch::Tensor CoordinateImpl::divergence(torch::Tensor flux1,
 
   auto vol = cell_volume();
 
-  torch::Tensor dflx;
-  if (flux1.defined()) {
-    dflx = torch::zeros_like(flux1);
-  } else if (flux2.defined()) {
-    dflx = torch::zeros_like(flux2);
-  } else if (flux3.defined()) {
-    dflx = torch::zeros_like(flux3);
-  } else {
-    TORCH_CHECK(false, "At least one flux tensor must be defined");
-  }
+  auto const& flux =
+      flux1.defined() ? flux1 : (flux2.defined() ? flux2 : flux3);
+  TORCH_CHECK(flux.defined(), "At least one flux tensor must be defined");
+  // Wide area tensors promote the face products before either subtraction.
+  // Accumulate across directions and divide by volume in that same dtype.
+  auto dtype = pmb && pmb->policy.fp32()
+                   ? pmb->policy.compute(Quantity::kHydroState)
+                   : flux.scalar_type();
+  auto dflx = torch::zeros_like(flux, flux.options().dtype(dtype));
 
   int si = il();
   int ei = iu() + 1;
@@ -640,22 +648,18 @@ torch::Tensor CoordinateImpl::divergence(torch::Tensor flux1,
   int sk = kl();
   int ek = ku() + 1;
 
-  if (flux1.defined() > 0)
+  if (flux1.defined())
     dflx.slice(DIM1, si, ei) +=
         x1_face_difference(flux1, area1_cast_.get(face_area1(), dflx));
 
-  if (flux2.defined() > 0) {
+  if (flux2.defined()) {
     auto area = area2_cast_.get(face_area2(), dflx);
-    dflx.slice(DIM2, sj, ej) +=
-        area.slice(1, sj + 1, ej + 1) * flux2.slice(DIM2, sj + 1, ej + 1) -
-        area.slice(1, sj, ej) * flux2.slice(DIM2, sj, ej);
+    dflx.slice(DIM2, sj, ej) += face_difference(flux2, area, -2, sj, ej);
   }
 
-  if (flux3.defined() > 0) {
+  if (flux3.defined()) {
     auto area = area3_cast_.get(face_area3(), dflx);
-    dflx.slice(DIM3, sk, ek) +=
-        area.slice(0, sk + 1, ek + 1) * flux3.slice(DIM3, sk + 1, ek + 1) -
-        area.slice(0, sk, ek) * flux3.slice(DIM3, sk, ek);
+    dflx.slice(DIM3, sk, ek) += face_difference(flux3, area, -3, sk, ek);
   }
 
   return dflx / volume_cast_.get(vol, dflx);

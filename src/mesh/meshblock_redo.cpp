@@ -29,6 +29,14 @@
 
 namespace snap {
 
+static void refresh_accepted_primitives(HydroImpl &hydro,
+                                        Variables const &vars) {
+  // The EOS may limit its input in place. The accepted conserved state is
+  // also the RK input for the next step.
+  DeferVaporCheck defer(hydro.peos.get());
+  hydro.peos->forward(vars.at("hydro_u").clone(), vars.at("hydro_w"));
+}
+
 int MeshBlockImpl::apply_redo(Variables &vars, int causes) {
   // V3 I-5: the VIC's failed columns (cause bit 5), logged on a redo only
   if ((causes & 32) && phydro->picorr)
@@ -99,10 +107,7 @@ torch::Tensor MeshBlockImpl::local_redo_flag_tensor(Variables const &vars) {
   // Retain the checked primitives for output and the next timestep.
   // A rejected step restores both fields in apply_redo.
   auto const &hydro_w = vars.at("hydro_w");
-  {
-    DeferVaporCheck defer(phydro->peos.get());
-    phydro->peos->forward(hydro_u.clone(), hydro_w);
-  }
+  refresh_accepted_primitives(*phydro, vars);
   auto w = hydro_w.index(interior);
   auto const &eos = phydro->peos->options;
   // negated so a NaN, which fails every comparison, counts as a hit
@@ -201,6 +206,17 @@ int MeshBlockImpl::decide_retry(std::vector<MeshBlockImpl *> const &blocks,
 }
 
 int MeshBlockImpl::check_redo(Variables &vars) {
+  return check_redo(vars, true);
+}
+
+int MeshBlockImpl::accept_unchecked(Variables &vars, bool refresh_primitives) {
+  if (refresh_primitives || !output_types.empty())
+    refresh_accepted_primitives(*phydro, vars);
+  return apply_redo(vars, 0);
+}
+
+int MeshBlockImpl::check_redo(Variables &vars, bool refresh_primitives) {
+  if (!options->redo()) return accept_unchecked(vars, refresh_primitives);
   return apply_redo(vars, decide_retry({this}, {&vars}));
 }
 

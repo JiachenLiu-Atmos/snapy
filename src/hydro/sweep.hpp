@@ -37,11 +37,13 @@ void post_riemann_events(RiemannSolverImpl const& solver,
 //! the face states [wl, wr] of w along dir. perturb: the split path's
 //! background and increments (null on the total path); the FP32 split path
 //! reconstructs the gauge perturbation, floors the totals itself and, on an
-//! active horizontal sweep, sets background, its static face gauge
+//! active Cartesian sweep, sets its static face gauge. Cubed-sphere sweeps
+//! request the FP64 total pressure separately for the cross-panel exchange.
 torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
                                 torch::Tensor const& w,
                                 IdealMoistPerturbations const* perturb,
-                                torch::Tensor& background);
+                                torch::Tensor& background,
+                                torch::Tensor* total_pressure = nullptr);
 
 //! one Riemann solve of the face states lr into flux, with its events. On the
 //! split path (perturb) the solver sees perturbations about background (the

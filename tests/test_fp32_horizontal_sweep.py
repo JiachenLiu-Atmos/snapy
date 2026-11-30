@@ -66,7 +66,8 @@ def compare(dim):
         assert not getattr(hydro.options, f"disable_flux_x{dim}")()
         assert getattr(hydro.options, f"disable_flux_x{other_dim}")()
         state, _ = block.initialize({"hydro_w": w.clone()})
-        assert state["hydro_u"].dtype == getattr(torch, precision)
+        assert state["hydro_u"].dtype == torch.float64
+        assert hydro.buffer(f"F{dim}").dtype == getattr(torch, precision)
         assert state["hydro_u"].device.type == os.environ["SNAP_TEST_DEVICE"]
         run_steps(block, state, NSTEP, dt=DT)
         hydro_eos = block.module("hydro.eos")

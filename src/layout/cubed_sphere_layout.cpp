@@ -202,6 +202,8 @@ void CubedSphereLayoutImpl::_transform_velocity_(
     cosine = cosine_cell.index(sub3);
   else if (opts.type() != kPrimitive)
     return;  // kScalar: nothing to rotate
+  // A one-row pressure field accompanies reduced-precision primitive faces.
+  if (opts.type() == kPrimitive && var.size(0) == 1) return;
   auto vel = var.narrow(0, IVX, 3);
   auto const& matrix =
       _velocity_transform(opts, buffer_id, to_global, alpha, beta, cosine, vel);

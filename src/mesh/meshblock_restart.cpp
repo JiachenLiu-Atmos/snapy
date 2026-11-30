@@ -192,9 +192,9 @@ double MeshBlockImpl::_init_from_restart(Variables &vars, std::string fname) {
       phydro->sub_reference_(vars.at("fill_solid_hydro_u"));
   }
 
-  if (phydro->options->perturbation_flux()) {
+  if (policy.fp32() || phydro->options->perturbation_flux()) {
     vars["hydro_u"] = policy.store(Quantity::kHydroState, vars.at("hydro_u"));
-    vars["hydro_w"] = vars.at("hydro_w").to(torch::kFloat64);
+    vars["hydro_w"] = policy.store(Quantity::kPrimitive, vars.at("hydro_w"));
     if (vars.count("scalar_s"))
       vars["scalar_s"] =
           policy.store(Quantity::kScalarState, vars.at("scalar_s"));

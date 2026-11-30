@@ -110,6 +110,10 @@ void call_recon_cpu(at::TensorIterator& iter, torch::Tensor rows, int dim,
 namespace at::native {
 
 DEFINE_DISPATCH(call_recon);
+DEFINE_DISPATCH(call_restore_split_face);
+REGISTER_NO_CPU_DISPATCH(call_restore_split_face);
+DEFINE_DISPATCH(call_padded_recon);
+REGISTER_NO_CPU_DISPATCH(call_padded_recon);
 
 REGISTER_ALL_CPU_DISPATCH(call_recon, &snap::call_recon_cpu);
 

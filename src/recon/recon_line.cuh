@@ -18,7 +18,6 @@
 // guard, so this header does not include it again.
 
 #define INP(j, i) (inp[(j) * stride_in2 + (i) * stride_in1])
-#define OUT(j, i) (out[(j) * stride_out2 + (i) * stride_out1])
 
 namespace snap {
 
@@ -34,6 +33,25 @@ struct ReconOp {
   }
 };
 
+// The owning thread replicates its boundary face directly from the register.
+// An ordinary Interp call receives a compact output view and stores one value.
+template <int Stencil, typename T>
+__device__ void store_face(T *out, int stride, int start, int nline,
+                           int face_offset, T value) {
+  if (face_offset < 0) {
+    out[start * stride] = value;
+    return;
+  }
+  constexpr int first = Stencil / 2 + 1;
+  int last = nline - first, face = start + face_offset;
+  if (face < first || face > last) return;
+  out[face * stride] = value;
+  if (face == first)
+    for (int i = 0; i < first; ++i) out[i * stride] = value;
+  if (face == last)
+    for (int i = last + 1; i < nline; ++i) out[i * stride] = value;
+}
+
 // One line per CUDA block, one output per thread: the block loads the line
 // (blockDim.x inputs per variable) into shared memory, and the NCoeff weights
 // too unless Nu; the last Stencil - 1 threads only load. Nu: coeff is a
@@ -42,7 +60,7 @@ template <typename T, int Stencil, int NCoeff, typename Op, bool Nu = false>
 __device__ void recon_line_block(T *out, T *inp, T const *coeff, int nvar,
                                  int stride_in1, int stride_in2,
                                  int stride_out1, int stride_out2, bool scale,
-                                 T *smem) {
+                                 T *smem, int face_offset) {
   int id = threadIdx.x;
   int nt = blockDim.x;
 
@@ -69,7 +87,8 @@ __device__ void recon_line_block(T *out, T *inp, T const *coeff, int nvar,
   if (!active) return;
 
   for (int j = 0; j < nvar; ++j) {
-    OUT(j, id) = Op::template eval<T>(sinp, row, j, id, nt, scale);
+    store_face<Stencil>(out + j * stride_out2, stride_out1, id, nt, face_offset,
+                        Op::template eval<T>(sinp, row, j, id, nt, scale));
   }
 }
 
@@ -79,7 +98,7 @@ template <typename T, int Stencil, int NCoeff, typename Op, bool Nu = false>
 __device__ void recon_line_tiled(T *out, T *inp, T const *coeff, int nvar,
                                  int stride_in1, int stride_in2,
                                  int stride_out1, int stride_out2, bool scale,
-                                 int nline, T *smem) {
+                                 int nline, T *smem, int face_offset) {
   int id = threadIdx.x;
   int nt = blockDim.x;
   int overhang = Stencil - 1;
@@ -111,14 +130,17 @@ __device__ void recon_line_tiled(T *out, T *inp, T const *coeff, int nvar,
       T const *row = scoeff;
       if constexpr (Nu) row = coeff + static_cast<int64_t>(start + id) * NCoeff;
       for (int j = 0; j < nvar; ++j) {
-        OUT(j, start + id) =
-            Op::template eval<T>(sinp, row, j, id, window, scale);
+        store_face<Stencil>(
+            out + j * stride_out2, stride_out1, start + id, nline, face_offset,
+            Op::template eval<T>(sinp, row, j, id, window, scale));
       }
     }
 
     __syncthreads();
   }
 }
+
+inline constexpr int kReconTileThreads = 256;
 
 // 0 means the line fits in one CUDA block, so the caller keeps stencil_kernel.
 // Otherwise returns the tile width and the dynamic shared-memory size for
@@ -134,7 +156,7 @@ inline int recon_tile_width(int64_t nline, int nvar, int stencil,
               "recon line does not fit in int: ", nline);
   TORCH_CHECK(nvar > 0 && stencil >= 2 && ncoeff >= 0);
   constexpr size_t kSharedLimit = 48 * 1024;
-  int tile = 256;
+  int tile = kReconTileThreads;
   auto bytes = [&](int t) -> size_t {
     return (static_cast<size_t>(t + stencil - 1) * static_cast<size_t>(nvar) +
             static_cast<size_t>(ncoeff)) *
@@ -157,7 +179,7 @@ template <typename scalar_t, int Arity, typename func_t>
 void stencil_kernel_tiled(at::TensorIterator &iter, int dim, int block_x,
                           size_t shared_bytes, const func_t &f) {
   TORCH_CHECK(iter.ninputs() + iter.noutputs() == Arity);
-  TORCH_CHECK(block_x >= 1 && block_x <= 1024);
+  TORCH_CHECK(block_x >= 1 && block_x <= kReconTileThreads);
 
   std::array<char *, Arity> data;
   for (int i = 0; i < Arity; i++) {
@@ -195,15 +217,15 @@ void stencil_kernel_tiled(at::TensorIterator &iter, int dim, int block_x,
   dim3 block(block_x, line_block.y, line_block.z);
 
   auto stream = at::cuda::getCurrentCUDAStream();
-  native::reduce_kernel<scalar_t><<<grid, block, shared_bytes, stream>>>(
-      numel, [=] __device__(int bid, scalar_t *smem) {
-        auto offsets = offset_calc.get(bid);
-        f(data.data(), offsets.data(), smem);
-      });
+  native::reduce_kernel<scalar_t, kReconTileThreads>
+      <<<grid, block, shared_bytes, stream>>>(
+          numel, [=] __device__(int bid, scalar_t *smem) {
+            auto offsets = offset_calc.get(bid);
+            f(data.data(), offsets.data(), smem);
+          });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace snap
 
 #undef INP
-#undef OUT

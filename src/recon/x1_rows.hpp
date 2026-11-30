@@ -67,6 +67,8 @@ at::TensorIterator x1_nu_iterator(torch::Tensor const& w, int dim,
                                   torch::Tensor const& out,
                                   torch::Tensor const& c);
 
+void x1_coeffs_check_rows(int64_t nout, torch::Tensor const& c, int ncoeff,
+                          char const* what);
 void x1_coeffs_check_rows(at::TensorIterator const& iter,
                           torch::Tensor const& c, int dim, int ncoeff,
                           char const* what);

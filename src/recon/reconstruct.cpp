@@ -218,6 +218,23 @@ void _apply_inplace(int dim, int il, int iu, const torch::Tensor& w,
                     Interp& pinterp, torch::Tensor wlr) {
   if (il > iu) return;
 
+  if (w.is_cuda() && pinterp->cm.defined()) {
+    bool per_face = pinterp->has_x1_coeffs();
+    auto side = [&](int s, torch::Tensor const& table, TensorCastCache& cache,
+                    int offset) {
+      auto faces = wlr[s];  // the iterator borrows this view through dispatch
+      auto iter = x1_uniform_iterator(w, dim, faces);
+      at::native::call_padded_recon(
+          w.device().type(), iter, cache.get(table, w), dim,
+          static_cast<int>(pinterp->scheme), pinterp->options->scale(), offset,
+          per_face);
+    };
+    side(IRT, per_face ? pinterp->cm_x1 : pinterp->cm,
+         per_face ? pinterp->cm_x1_cast : pinterp->cm_cast, il - 1);
+    side(ILT, per_face ? pinterp->cp_x1 : pinterp->cp,
+         per_face ? pinterp->cp_x1_cast : pinterp->cp_cast, il);
+    return;
+  }
   auto outl = wlr[IRT].slice(dim, il - 1, iu + 1);
   auto outr = wlr[ILT].slice(dim, il, iu + 2);
 

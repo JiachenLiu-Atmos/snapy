@@ -96,6 +96,8 @@ void riemann_cpu(at::TensorIterator& iter, int kind, int dim,
 
 namespace at::native {
 
+DEFINE_DISPATCH(call_dry_face_thermo);
+REGISTER_NO_CPU_DISPATCH(call_dry_face_thermo);
 DEFINE_DISPATCH(call_riemann);
 REGISTER_ALL_CPU_DISPATCH(call_riemann, &snap::riemann_cpu);
 REGISTER_MPS_DISPATCH(call_riemann, &snap::OnHost<&snap::riemann_cpu>::run);

@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <exception>
+#include <snap/recon/recon_dispatch.hpp>
 #include <snap/recon/reconstruct.hpp>
 #include <sstream>
 #include <vector>
@@ -113,6 +114,86 @@ void expect_matches_cpu(Kind kind, torch::Tensor w, int dim) {
 }
 
 }  // namespace
+
+// The existing compact GPU interpolation supplies an independent oracle for
+// both sides of every face, including the duplicate faces at either end.
+TEST(recon_cuda, full_faces_match_padded_compact_interpolation) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
+  for (auto dtype : {torch::kFloat32, torch::kFloat64}) {
+    auto opts = torch::TensorOptions().device(torch::kCUDA).dtype(dtype);
+    for (auto name : {"cp3", "weno3", "cp5", "weno5"}) {
+      auto options = ReconstructOptionsImpl::create();
+      options->interp()->type(name).scale(true);
+      int ng = make_interp(name)->stencils() / 2 + 1;
+      for (int dim : {1, 2, 3}) {
+        for (int length : {2 * ng, 31, 1024, 1025}) {
+          ReconstructImpl recon(options);
+          recon.to(torch::kCUDA, dtype);
+          auto interp = recon.pinterp1;
+          SCOPED_TRACE(::testing::Message()
+                       << name << " dim=" << dim << " length=" << length);
+          std::vector<int64_t> shape{5, 2, 3, 4};
+          shape[dim] = length;
+          auto w = torch::rand(shape, opts);
+          auto check = [&] {
+            auto [minus, plus] = interp->forward(w, dim);
+            auto j = torch::arange(length, opts.dtype(torch::kLong))
+                         .clamp(ng, length - ng) -
+                     ng;
+            auto expect = torch::stack(
+                {plus.index_select(dim, j), minus.index_select(dim, j + 1)});
+            EXPECT_TRUE(
+                torch::equal(recon.forward(w, dim), expect.clamp_min_(0)));
+          };
+          check();
+          if (dim == 3 && interp->stencils() == 5) {
+            auto faces = torch::linspace(0., 1., length + 1, torch::kFloat64);
+            recon.set_x1_faces(faces + 0.125 * faces.square());
+            check();
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(recon_cuda, split_radial_floor_matches_wide_reference) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
+  auto narrow =
+      torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
+  auto wide = narrow.dtype(torch::kFloat64);
+  auto p = torch::tensor({1.e-4, 0., -3., 7.}, narrow);
+  auto rho = torch::tensor({-1., -2., 2., 1.e-8}, narrow);
+  auto pf = torch::empty_like(p, narrow.dtype(torch::kBool));
+  auto rf = torch::empty_like(pf);
+  auto base = torch::tensor({1.e5, 1.e5, 1., 0.}, wide);
+  auto delta = torch::tensor({1.e-6, 2.e-6, -1.e-6, 1.}, wide);
+  auto gauge = torch::tensor({-1.e5, -1.e5, 0., 0.}, wide);
+  auto dr = torch::tensor({1. + 1.e-10, 2., -3., 0.}, wide);
+  auto fallback = torch::tensor({4., 5., 6., 7.}, wide);
+  auto goodp = (p + base) + gauge > 0.;
+  auto goodr = rho + dr > 0.;
+  auto expected_p = torch::where(goodp, p + delta, delta - gauge).to(narrow);
+  auto expected_r = torch::where(goodr, rho + dr, fallback).to(narrow);
+  auto iter = at::TensorIteratorConfig()
+                  .resize_outputs(false)
+                  .check_all_same_dtype(false)
+                  .add_output(p)
+                  .add_output(rho)
+                  .add_output(pf)
+                  .add_output(rf)
+                  .add_input(base)
+                  .add_input(delta)
+                  .add_input(gauge)
+                  .add_input(dr)
+                  .add_input(fallback)
+                  .build();
+  at::native::call_restore_split_face(p.device().type(), iter);
+  EXPECT_TRUE(torch::equal(expected_p, p));
+  EXPECT_TRUE(torch::equal(expected_r, rho));
+  EXPECT_TRUE(torch::equal(pf, goodp.logical_not()));
+  EXPECT_TRUE(torch::equal(rf, goodr.logical_not()));
+}
 
 TEST(recon_cuda, line_above_1024_matches_cpu) {
   if (!snapy_cuda_test_enabled()) {

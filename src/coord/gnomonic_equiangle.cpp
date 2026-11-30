@@ -1,5 +1,7 @@
 // torch
 #include <ATen/TensorIterator.h>
+#include <torch/csrc/autograd/VariableTypeUtils.h>
+#include <torch/csrc/autograd/functions/utils.h>
 
 // snap
 #include <snap/snap.h>
@@ -354,12 +356,79 @@ void GnomonicEquiangleImpl::_set_face3_metric() const {
   gi33.set_(1. / (sin_theta * sin_theta));
 }
 
+// A radial face uses the cell's angular metric. Keep the projection and its
+// inverse in wide registers and round only the two final FP32 components.
+static bool rotate_radial_rows(torch::Tensor const& state,
+                               torch::Tensor const& cosine,
+                               torch::Tensor const& sine, bool inverse) {
+  if (!(state.is_cuda() || state.is_cpu()) ||
+      state.scalar_type() != torch::kFloat32 ||
+      cosine.scalar_type() != torch::kFloat64 ||
+      sine.scalar_type() != torch::kFloat64 ||
+      torch::autograd::compute_requires_grad(state, cosine, sine))
+    return false;
+  auto y = state[IVY], z = state[IVZ];
+  auto iter = at::TensorIteratorConfig()
+                  .resize_outputs(false)
+                  .check_all_same_dtype(false)
+                  .add_output(y)
+                  .add_output(z)
+                  .add_input(cosine)
+                  .add_input(sine)
+                  .build();
+  at::native::call_cs_radial_rotate(state.device().type(), iter, inverse);
+  torch::autograd::increment_version(y);
+  torch::autograd::increment_version(z);
+  return true;
+}
+
 void GnomonicEquiangleImpl::prim2local1_(torch::Tensor const& w) const {
   auto cos_theta = cosine_cell_kj;
   auto sin_theta = sine_cell_kj;
 
+  if (rotate_radial_rows(w, cos_theta, sin_theta, false)) return;
   w[IVY] += w[IVZ] * cos_theta;
   w[IVZ] *= sin_theta;
+}
+
+// The mixed-precision path keeps the metric in FP64, and rounds the
+// contravariant flux components to FP32 before lowering the index.
+static void rotate_face_rows(torch::Tensor n, torch::Tensor t,
+                             torch::Tensor const& nscale,
+                             torch::Tensor const& shear,
+                             torch::Tensor const& tscale,
+                             torch::Tensor const& cosine = {}) {
+  bool gradients =
+      torch::GradMode::is_enabled() &&
+      (n.requires_grad() || nscale.requires_grad() || shear.requires_grad() ||
+       tscale.requires_grad() || (cosine.defined() && cosine.requires_grad()));
+  if (!gradients && n.scalar_type() == torch::kFloat32 &&
+      nscale.scalar_type() == torch::kFloat64 && (n.is_cpu() || n.is_cuda())) {
+    auto iter = at::TensorIteratorConfig()
+                    .resize_outputs(false)
+                    .check_all_same_dtype(false)
+                    .add_output(n)
+                    .add_output(t)
+                    .add_input(nscale)
+                    .add_input(shear)
+                    .add_input(tscale)
+                    .add_input(cosine.defined() ? cosine : shear)
+                    .build();
+    // The dispatch stub writes both views directly, bypassing ATen copy_.
+    torch::autograd::increment_version(n);
+    torch::autograd::increment_version(t);
+    at::native::call_cs_face_rotate(n.device().type(), iter, cosine.defined());
+    return;
+  }
+  auto tf = (shear * n + tscale * t).to(t.scalar_type());
+  auto nf = (nscale * n).to(n.scalar_type());
+  if (cosine.defined()) {
+    n.copy_(nf + tf * cosine);
+    t.copy_(tf + nf * cosine);
+  } else {
+    t.copy_(tf);
+    n.copy_(nf);
+  }
 }
 
 void GnomonicEquiangleImpl::prim2local2_(torch::Tensor const& w) const {
@@ -375,8 +444,7 @@ void GnomonicEquiangleImpl::prim2local2_(torch::Tensor const& w) const {
   auto T33 = g33.sqrt();
 
   // Transform projected velocities
-  w[IVZ] = T32 * uu2 + T33 * uu3;
-  w[IVY] = T22 * uu2;
+  rotate_face_rows(uu2, uu3, T22, T32, T33);
 }
 
 void GnomonicEquiangleImpl::prim2local3_(torch::Tensor const& w) const {
@@ -392,8 +460,7 @@ void GnomonicEquiangleImpl::prim2local3_(torch::Tensor const& w) const {
   auto T33 = 1.0 / gi33.sqrt();
 
   // Transform projected velocities
-  w[IVY] = T22 * uu2 + T23 * uu3;
-  w[IVZ] = T33 * uu3;
+  rotate_face_rows(uu3, uu2, T33, T23, T22);
 }
 
 // de-orthonormal and transforms to covariant form
@@ -402,6 +469,7 @@ void GnomonicEquiangleImpl::flux2global1_(torch::Tensor const& flux) const {
   auto sin_theta = sine_cell_kj;
 
   // Extract contravariant fluxes
+  if (rotate_radial_rows(flux, cos_theta, sin_theta, true)) return;
   auto tz = flux[IVZ] / sin_theta;
   auto ty = flux[IVY] - tz * cos_theta;
 
@@ -423,17 +491,7 @@ void GnomonicEquiangleImpl::flux2global2_(torch::Tensor const& flux) const {
   auto T32 = -gi22.sqrt() * g23 / g33;
   auto T33 = 1.0 / g33.sqrt();
 
-  // Set fluxes
-  flux[IVZ] = T32 * txy + T33 * txz;
-  flux[IVY] = T22 * txy;
-
-  // Extract contravariant fluxes
-  auto ty = flux[IVY].clone();
-  auto tz = flux[IVZ].clone();
-
-  // Transform to covariant fluxes
-  flux[IVY] = ty + tz * cosine_face2_kj.narrow(1, 0, options->nc2());
-  flux[IVZ] = tz + ty * cosine_face2_kj.narrow(1, 0, options->nc2());
+  rotate_face_rows(txy, txz, T22, T32, T33, g23);
 }
 
 // de-orthonormal and transforms to covariant form
@@ -449,17 +507,7 @@ void GnomonicEquiangleImpl::flux2global3_(torch::Tensor const& flux) const {
   auto T23 = -g23 / g22 * gi33.sqrt();
   auto T33 = gi33.sqrt();
 
-  // Set fluxes
-  flux[IVY] = T22 * txy + T23 * txz;
-  flux[IVZ] = T33 * txz;
-
-  // Extract contravariant fluxes
-  auto ty = flux[IVY].clone();
-  auto tz = flux[IVZ].clone();
-
-  // Transform to covariant fluxes
-  flux[IVY] = ty + tz * cosine_face3_kj.narrow(0, 0, options->nc3());
-  flux[IVZ] = tz + ty * cosine_face3_kj.narrow(0, 0, options->nc3());
+  rotate_face_rows(txz, txy, T33, T23, T22, g23);
 }
 
 torch::Tensor GnomonicEquiangleImpl::forward(torch::Tensor prim,
@@ -467,6 +515,13 @@ torch::Tensor GnomonicEquiangleImpl::forward(torch::Tensor prim,
                                              torch::Tensor flux2,
                                              torch::Tensor flux3,
                                              torch::Tensor face_pressure1) {
+  return forward_split(prim, flux1, flux2, flux3, face_pressure1, {}, {});
+}
+
+torch::Tensor GnomonicEquiangleImpl::forward_split(
+    torch::Tensor prim, torch::Tensor flux1, torch::Tensor flux2,
+    torch::Tensor flux3, torch::Tensor face_pressure1,
+    torch::Tensor const& pressure_base2, torch::Tensor const& pressure_base3) {
   std::string eos_type = pmb->phydro->peos->options->type();
   auto div = CoordinateImpl::forward(prim, flux1, flux2, flux3);
 
@@ -508,14 +563,29 @@ torch::Tensor GnomonicEquiangleImpl::forward(torch::Tensor prim,
     div[IVX] -= src1;
   }
 
-  // Update flux 2
-  // the -rho v1 v_2 / r part is x1_mass_source_
-  auto src2 = x_ov_rD_kji * (pr + rho * v3 * v3 * sine2);
-  div[IVY] -= src2;
-
-  // Update flux 3
-  auto src3 = y_ov_rC_kji * (pr + rho * v2 * v2 * sine2);
-  div[IVZ] -= src3;
+  // The metric pressure source is p_cell * diff(area*sin(theta))/volume.
+  // Combine it with the removed face stress before rounding to flux precision.
+  auto lateral = [&](int row, int axis, int start, int stop,
+                     torch::Tensor const& base, torch::Tensor const& metric,
+                     torch::Tensor const& velocity) {
+    auto kinetic = rho * velocity * velocity * sine2;
+    if (!base.defined()) {
+      div[row] -= metric * (pr + kinetic);
+      return;
+    }
+    auto area_sine =
+        axis == 1 ? face_area2() * sine_face2_kj : face_area3() * sine_face3_kj;
+    auto cell = pr.slice(axis, start, stop);
+    auto stress = [&](int offset) {
+      auto f = base.slice(axis, start + offset, stop + offset);
+      return area_sine.slice(axis, start + offset, stop + offset) * (f - cell);
+    };
+    div[row] -= metric * kinetic;
+    div[row].slice(axis, start, stop) +=
+        (stress(1) - stress(0)) / cell_volume().slice(axis, start, stop);
+  };
+  lateral(IVY, 1, jl(), ju() + 1, pressure_base2, x_ov_rD_kji, v3);
+  lateral(IVZ, 0, kl(), ku() + 1, pressure_base3, y_ov_rC_kji, v2);
 
   return div;
 }

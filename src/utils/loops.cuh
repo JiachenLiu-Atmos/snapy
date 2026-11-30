@@ -29,8 +29,11 @@ void _left_shift(int arr[N], int k) {
   }
 }
 
-template <typename scalar_t, typename func_t>
-__global__ void reduce_kernel(int64_t numel, func_t f) {
+// The single-line launcher can use all 1024 threads. Bound register allocation
+// at compile time so even FP64 WENO5 fits at that block size.
+template <typename scalar_t, int MaxThreads = 1024, typename func_t>
+__global__ __launch_bounds__(MaxThreads) void reduce_kernel(int64_t numel,
+                                                            func_t f) {
   int x = threadIdx.x + blockIdx.x * blockDim.x;
   int y = threadIdx.y + blockIdx.y * blockDim.y;
   int z = threadIdx.z + blockIdx.z * blockDim.z;

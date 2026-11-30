@@ -40,6 +40,7 @@ setup_test(test_hydro_ref_x1_rf_wall)
 setup_test(test_uniform_module_tree)
 setup_test(test_riemann)
 if(CUDA)
+  setup_test(test_dry_flux_covariance)
   setup_test(test_weno5_cuda_line)
 endif()
 setup_test(test_backward_substitution)
@@ -517,6 +518,12 @@ snapy_add_python_test(test_stage_executor_capture TIMEOUT 300 LABELS "python;hyd
 snapy_add_python_test(test_execution_capability TIMEOUT 120 LABELS "python;hydro")
 snapy_add_python_test(test_graph_pool_recapture TIMEOUT 600 LABELS "python;hydro")
 snapy_add_python_test(test_graph_user_forcing TIMEOUT 600 LABELS "python;hydro;forcing")
+snapy_add_python_test(test_cubed_sphere_fp32_rest SCRIPT test_cubed_sphere_cell_volume.py
+                      ARGS --split-precision float32 TIMEOUT 300
+                      LABELS "python;hydro;cubed-sphere;fp32-foundations")
+snapy_add_python_test(test_jw06 TIMEOUT 300 LABELS "python;hydro;cubed-sphere;fp32-foundations")
+snapy_add_python_test(test_jw06_subdivided SCRIPT test_jw06.py ARGS --subdivide 2
+                      TIMEOUT 300 LABELS "python;hydro;cubed-sphere;fp32-foundations")
 snapy_add_python_test(test_cubed_sphere_capture TIMEOUT 900 LABELS "python;hydro")
 # a stretched x1 (explicit faces) cubed sphere captures: no host copy of the
 # x1 reference rows inside a captured segment
@@ -760,6 +767,18 @@ endif()
 # ============= #
 # Example Tests #
 # ============= #
+add_test(NAME test_double_mach
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_double_mach.py
+          $<TARGET_FILE:double_mach.${buildl}> ${CMAKE_SOURCE_DIR}/examples/double_mach.yaml)
+set_tests_properties(test_double_mach PROPERTIES TIMEOUT 120 LABELS "reference;hydro"
+                     ENVIRONMENT "OMP_NUM_THREADS=2")
+if(CUDA)
+  add_test(NAME test_double_mach_cuda
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_double_mach.py
+            $<TARGET_FILE:double_mach.${buildl}> ${CMAKE_SOURCE_DIR}/examples/double_mach.yaml --device cuda)
+  set_tests_properties(test_double_mach_cuda PROPERTIES TIMEOUT 180 LABELS "reference;hydro;cuda"
+                       SKIP_RETURN_CODE 125 ENVIRONMENT "OMP_NUM_THREADS=2")
+endif()
 set(reference_examples straka)
 if(FULL_TESTS)
   list(APPEND reference_examples shallow_xy shallow_splash)

@@ -27,9 +27,9 @@ class MeshBlockImpl;
 //! global Cartesian frame. The non-owner maps them by the panel edge (along
 //! the edge, reversed if CS_FACE_EDGES says so; every row times -1 where the
 //! two normals are opposite), takes the momentum rows into its own covariant
-//! face basis and calls reg.replace(dim, faces, peer, SeamRule::owner_copy)
-//! once per direction. Intra-panel edges are left alone (SeamOwner::self).
-//! A no-op off the cubed sphere. Messages carry tag + the receiver's side.
+//! face basis and replaces the received strip in the flux register. Intra-panel
+//! edges are left alone (SeamOwner::self). A no-op off the cubed sphere.
+//! Messages carry tag + the receiver's side.
 void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
                            int tag);
 
@@ -66,6 +66,9 @@ struct SeamRotationCache {
     std::vector<Stamp> grid;          //!< the grid tensors it read
     std::array<int64_t, 3> extent{};  //!< panel, x1 cells, cells along
     PanelRotation::FaceOperands op;
+    std::vector<Stamp> area_grid;
+    std::array<int64_t, 6> region{};
+    torch::Tensor weights;  //!< row-major strip areas for the register's batch
   };
   std::map<int, Side> sides;
   int64_t builds = 0;

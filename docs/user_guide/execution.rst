@@ -50,6 +50,12 @@ limiter off, an ideal-moist EOS, the hllc Riemann solver, rk3, one block,
 no solid mask and constant gravity. Its vertical implicit solve reads the
 block's device timestep.
 
+The stage executor supports both ``rk2`` and ``rk3``. The production
+Double Mach reflection example captures one graph per RK2 stage on CUDA
+with the default ``execution: auto``. The driver updates the moving shock
+boundary before each stage and checks step acceptance after both stages.
+Its output reports ``graph_captures`` and ``graph_replays``.
+
 CUDA graphs support
 ``const-gravity``, ``coriolis``, ``diffusion``, ``body-heat``, ``bot-heat``,
 ``top-cool``, ``relax-bot-comp``, ``relax-bot-temp``, ``relax-bot-velo``,
@@ -112,6 +118,31 @@ key component changed.
 
 ``MeshBlock.execution_report()`` counts captures, replays, eager stages and
 held graphs.
+
+Step acceptance and pressure flux
+---------------------------------
+
+``integration.redo`` defaults to ``true``. Setting it to ``false`` accepts
+each completed step without evaluating retry flags, reading them back to the
+host, or reducing them across ranks. Use the same setting on every rank.
+Accepted-step observers still run. By default ``check_redo(vars)`` refreshes
+``hydro_w`` for adaptive timesteps and diagnostics. A fixed-step caller that
+reads only conserved variables can call
+``check_redo(vars, refresh_primitives=False)`` to skip this conversion when
+redo is disabled and the run has no configured outputs. In that case
+``hydro_w`` contains the primitives at the start of the last RK stage.
+
+In mixed precision, ``dynamics.perturbation-flux: false`` makes HLLC carry
+the total pressure in its momentum flux. This skips the perturbation EOS,
+background pressure shifts at faces, and separate background gradient.
+The Cartesian shock sweeps share one FP32 copy of the primitive state.
+The Double Mach reflection example uses total pressure. In a stratified
+atmosphere, use ``perturbation-flux: true`` when the pressure differences
+that drive the flow approach the spacing between FP32 values at the
+background pressure. At 100,000 Pa that spacing is 0.0078125 Pa. Splitting
+subtracts the reference before rounding the face pressure to FP32, so the
+Riemann solver can resolve a smaller difference. Both treatments compute
+the gravity-enabled x1 hydrostatic reference in FP64 on CPU and CUDA.
 
 Benchmark
 ---------

@@ -236,15 +236,20 @@ at::TensorIterator x1_nu_iterator(torch::Tensor const& w, int dim,
 void x1_coeffs_check_rows(at::TensorIterator const& iter,
                           torch::Tensor const& c, int dim, int ncoeff,
                           char const* what) {
+  x1_coeffs_check_rows(at::native::ensure_nonempty_size(iter.output(), dim), c,
+                       ncoeff, what);
+}
+
+void x1_coeffs_check_rows(int64_t nout, torch::Tensor const& c, int ncoeff,
+                          char const* what) {
   TORCH_CHECK(c.dim() == 2 && c.size(1) == ncoeff, "[", what,
               "] expected a (nout, ", ncoeff, ") coefficient table, got ",
               c.sizes());
   TORCH_CHECK(c.is_contiguous(), "[", what,
               "] coefficient table must be contiguous");
-  int64_t nout = at::native::ensure_nonempty_size(iter.output(), dim);
   TORCH_CHECK(c.size(0) == nout, "[", what, "] coefficient table has ",
               c.size(0), " rows but the output has ", nout,
-              " faces along dimension ", dim);
+              " faces along the sweep");
 }
 
 std::pair<torch::Tensor, torch::Tensor> conv4_rows(torch::Tensor const& x1f,

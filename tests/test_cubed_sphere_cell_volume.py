@@ -8,7 +8,8 @@ Six panels in one process (Mesh API) on a shell ri <= r <= ro:
       cell_volume() is the exact radial integral (rp^3 - rm^3)/3 times the same solid angle as
       face_area1(), and that solid angle is the exact one of the gnomonic cell. The trapezoid
       0.5 (A1_i + A1_{i+1}) dr misses (b) by O((dr/r)^2);
-  (c) a discretely balanced isothermal rest state stays at rest over a short run (reported).
+  (c) a discretely balanced isothermal rest state stays at rest over a short run.
+  (d) split FP32 flux resolves a sub-ulp panel-edge pressure pulse.
 
   python test_cubed_sphere_cell_volume.py [--device cuda] [--yaml PATH]
 """
@@ -26,11 +27,16 @@ ROUNDOFF = 1e-12
 REST_TOL = 1e-6  # max |v| / c_s after the short rest run
 
 
-def build(yaml_file: str, device: str):
+def build(yaml_file: str, device: str, precision=None, *, split_flux=True):
     from snapy import Mesh, MeshOptions
 
     with open(yaml_file) as f:
         cfg = yaml.safe_load(f)
+    if precision:
+        dynamics = cfg["dynamics"]
+        dynamics.update(precision=precision, anomaly=True, **{"perturbation-flux": split_flux})
+        dynamics["equation-of-state"]["type"] = "ideal-moist"
+        dynamics["riemann-solver"]["type"] = "hllc"
     nx = cfg["geometry"]["cells"]["nx2"]
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, dir=os.getcwd()) as f:
         yaml.safe_dump(cfg, f)
@@ -98,14 +104,39 @@ def rest(cfg, mesh, blocks):
     vmax, cs = 0.0, math.sqrt(1.4 * p0 / rho0)
     for ib, block in enumerate(blocks):
         sl = block.part((0, 0, 0), False)[1:]
-        u = mesh_vars[ib]["hydro_u"]  # end-of-step state (hydro_w is a stage input)
+        u = block.total_u(mesh_vars[ib])  # accepted end-of-step state
         v = u[1:4][(slice(None),) + tuple(sl)] / u[kIDN][sl]
         vmax = max(vmax, v.abs().max().item())
     return vmax / cs
 
 
+def seam_pressure_pulse(yaml_file, device, precision, *, split_flux=True, pulse_pa=0.001):
+    """First-stage horizontal momentum after applying a pressure pulse at a panel edge."""
+    from snapy import kIDN, kIPR, kIV1
+
+    _, mesh, blocks = build(yaml_file, device, precision, split_flux=split_flux)
+    states = []
+    for block in blocks:
+        w = torch.zeros_like(dict(block.named_buffers())["hydro.D"], dtype=torch.float64)
+        w[kIDN].fill_(1.0)
+        w[kIPR].fill_(100000.0)
+        states.append({"hydro_w": w})
+    states, _ = mesh.initialize(states)
+    # For this dry gas delta(p) = delta(E)/2.5. Perturb the owned column
+    # touching the +x2 panel edge, after the static reference has been built.
+    interior = blocks[0].part((0, 0, 0), False)[1:]
+    energy = states[0]["hydro_u"][kIPR][interior]
+    energy[energy.size(0) // 2, -1, :].add_(2.5 * pulse_pa)
+    mesh.forward(states, 1.0, 0)
+    return torch.stack([
+        state["hydro_u"][kIV1 + 1:kIV1 + 3][(slice(None),) + tuple(interior)].double()
+        for state in states
+    ])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
+    ap.add_argument("--split-precision", choices=("float32", "float64"))
     ap.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     ap.add_argument(
         "--yaml",
@@ -116,7 +147,7 @@ def main(argv=None):
         print("SKIP: cuda requested but not available")
         return 125
 
-    cfg, mesh, blocks = build(args.yaml, args.device)
+    cfg, mesh, blocks = build(args.yaml, args.device, args.split_precision)
     b = cfg["geometry"]["bounds"]
     ri, ro = float(b["x1min"]), float(b["x1max"])
     exact = 4.0 * math.pi * (ro**3 - ri**3) / 3.0
@@ -126,6 +157,34 @@ def main(argv=None):
     print("(a) sum V / (4 pi (ro^3 - ri^3) / 3) - 1 = %.3e" % (total / exact - 1.0))
     print("(b) max |div(r rhat) - 3| = %.3e" % div_err)
     print("(c) rest: max |v| / c_s after %d cycles = %.3e" % (cfg["integration"]["nlim"], vmax))
+
+    if args.split_precision == "float32":
+        total_rest = rest(*build(args.yaml, args.device, "float32", split_flux=False))
+        print(f"(c) total-pressure rest: max |v| / c_s = {total_rest:.3e}")
+        assert total_rest < REST_TOL
+
+        def measure(precision, split_flux):
+            field = seam_pressure_pulse(args.yaml, args.device, precision, split_flux=split_flux)
+            quiet = seam_pressure_pulse(
+                args.yaml, args.device, precision, split_flux=split_flux, pulse_pa=0.0
+            )
+            return field, field - quiet
+
+        # Subtract each scheme's own quiet run to isolate the pulse from
+        # background imbalance. Normalize by the peak FP64 signal on all panels.
+        reference, signal = measure("float64", False)
+        peak = signal.abs().max().item()
+        assert signal[1:].abs().max().item() > 1.0e-12
+        for split_flux in (False, True):
+            field, response = measure("float32", split_flux)
+            error = (response - signal).abs().max().item() / peak
+            neighbour = response[1:].abs().max().item()
+            print(f"(d) split={split_flux}: relative pulse error {error:.3e}, "
+                  f"peak on other panels {neighbour:.3e}")
+            assert math.isfinite(error)
+            if split_flux:
+                assert error < 1.0e-3
+                assert (field - reference).abs().max().item() / peak < 1.0e-3
 
     failures = []
     if not vol_err < ROUNDOFF:
