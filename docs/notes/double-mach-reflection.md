@@ -16,6 +16,38 @@ Throughput is in millions of interior cell updates per second. Each cell update 
 
 The Snapy rates are medians of six 100-step runs after ten warm-up steps, covering all six orders of the three modes on dart10 GPU 0. The ranges were 27.90–32.97 (FP64), 48.33–59.61 (mixed) and 84.12–84.27 (FP32). The clock brackets the time loop with CUDA synchronization and excludes initialization, field diagnostics and file output. Wang reports 100-step averages on different GPUs. The ratios within each row show the precision benefit on that system. [Wang, Table 1](https://arxiv.org/html/2501.02317v2#S4.T1)
 
+### RTX 5090 production RK2 performance by revision
+
+Each revision ran the same 4096 × 1024 Double Mach case on one RTX 5090
+on dungeon3 with PLM reconstruction, HLLC, total-pressure fluxes, strict CUDA
+graph execution and redo disabled. Each value is the median of six runs with
+10 warm-up steps and 100 timed steps. One cell update includes both RK2 stages.
+
+| Revision | Change | FP64 ms/step | Mixed ms/step | FP64 million cells/s | Mixed million cells/s |
+|---|---|---:|---:|---:|---:|
+| `0fa6b05d` | PR #387 baseline before kernel fusion | 31.82 | 21.26 | 131.8 | 197.3 |
+| `2d8e2c38` | Compute both PLM face states in one kernel | 18.64 | 14.93 | 225.0 | 280.9 |
+| `af845750` | Fuse flux divergence and RK updates | 13.15 | 9.82 | 318.9 | 427.1 |
+| `dfedf883` | PLM remeasured after adding WENO-Z | 13.14 | 9.81 | 319.2 | 427.5 |
+
+From the PR #387 baseline to `dfedf883`, throughput increased **2.42× in
+FP64** and **2.17× in mixed precision**. At `dfedf883`, the mixed run
+achieved 1.34× the throughput of the FP64 run.
+Wang reported 290 million cells/s in FP64 and 1,600 million cells/s in mixed
+precision (5.52×) for Kratos on an RTX 4090. The GPU models differ.
+[Wang, Table 1](https://arxiv.org/html/2501.02317v2#S4.T1)
+
+To reproduce, copy `examples/double_mach.yaml`, set `integration.redo` to
+`false`, `integration.execution` to `cuda-graph` and
+`integration.execution-strict` to `true`. Select total pressure with
+`dynamics.perturbation-flux: false`. Run from the build's tests directory
+with `deck` set to the path of that copy.
+
+```sh
+../bin/double_mach.release "$deck" cuda mesh-fp64 1024 100 10 1024
+../bin/double_mach.release "$deck" cuda mesh-fp32 1024 100 10 1024
+```
+
 ### Production RK2 CUDA graphs
 
 Both production modes capture each RK2 stage once with the default CUDA
@@ -132,6 +164,108 @@ One warmed RK2 step on dart11 GPU 1 at 4096 × 1024 gave these Nsight Systems me
 | Device-to-device volume, MiB | 787.2 | 393.6 | 393.6 |
 
 The mixed HLLC flux kernel ran 4.72× faster and used 5.7% of the mixed kernel time. Its cell-centred primitive recovery still took 10.45 ms in FP64. The 24 extra mixed-mode copy launches narrow the primitive field once and widen each directional face flux once per strip and stage. They account for 4.30 ms, included in the 11.91 ms copy total. The arithmetic and tensor-copy rows together account for two-thirds of the mixed kernel time. These measurements identify costs in Snapy. Quantifying how much of the cross-code gap comes from kernel organization requires running both codes on the same GPU.
+
+## Production RK3 with WENO-Z
+
+This comparison uses one block, total-pressure HLLC fluxes, eager execution
+and a fixed timestep. Each cell update covers all three RK3 stages. The moving
+inflow is evaluated at stage times 0, 1 and 1/2 in units of the timestep.
+Both Snapy modes keep the conserved state and RK accumulation in FP64. The
+mixed mode uses FP32 for reconstruction and the face fluxes.
+
+Copy `examples/double_mach.yaml` and set both reconstruction types to
+`wenoz` with `shock: true` and `scale: false`. Set `integration.type: rk3`,
+`integration.execution: eager`, and `integration.redo: false`. Under
+`dynamics.equation-of-state`, set `limiter: true`, `density-floor: 1e-6`,
+`pressure-floor: 1e-3`, and `temperature-floor: 1e-8`. Use `weno5` in the
+same deck for the Jiang–Shu control. Run from the build's tests directory.
+
+```sh
+../bin/double_mach.release "$deck" cuda mesh-fp64 1024 100 10 1024
+../bin/double_mach.release "$deck" cuda mesh-fp32 1024 100 10 1024
+../bin/double_mach.release "$deck" cuda mesh-fp64 256 0 0 256 density.f64
+```
+
+Each configuration ran six times on dungeon3’s RTX 5090 at 4096 × 1024,
+with ten warm-up steps and 100 timed steps per run. The tables show medians.
+The first table was measured at revision `062bf69b`, when `weno5` still used
+the single-face kernel.
+
+| Production solver at `062bf69b` | FP64 ms/step | Mixed ms/step | FP64 MCell/s | Mixed MCell/s |
+|---|---:|---:|---:|---:|
+| Snapy WENO5-JS | 86.59 | 30.31 | 48.44 | 138.37 |
+| Snapy WENO-Z | 30.40 | 25.80 | 137.97 | 162.60 |
+| AthenaK WENO-Z | 35.57 | — | 117.91 | — |
+
+At `062bf69b`, WENO-Z improved the full Snapy step by 2.85× in FP64 and
+1.18× in mixed precision, and Snapy FP64 ran 1.17× as fast as AthenaK FP64.
+
+Revision `5136373b` moved `weno5` onto the same paired cell kernel, which
+made the Jiang–Shu control much faster. The following medians were measured
+at `5136373b` on an RTX 5090 (nvcc 12.9.86, torch 2.10.0+cu128) with the
+deck and commands above, six rotating rounds per configuration, dropping one
+run that shared the GPU with another job. The evidence is in
+[review 6107042239 of PR #392](https://github.com/chengcli/snapy/pull/392#pullrequestreview-6107042239).
+
+| Production solver at `5136373b` | FP64 ms/step | Mixed ms/step | FP64 MCell/s | Mixed MCell/s |
+|---|---:|---:|---:|---:|
+| Snapy WENO5-JS | 57.67 | 26.79 | 72.73 | 156.56 |
+| Snapy WENO-Z | 29.67 | 25.91 | 141.37 | 161.88 |
+
+At `5136373b`, WENO-Z improves the full Snapy step by 1.94× in FP64 and
+1.03× in mixed precision. The WENO-Z time itself is unchanged within 2.5%
+between the two revisions; the smaller ratio comes from the faster
+Jiang–Shu control. On an arm64 CPU
+with two threads at 256 × 64, Snapy FP64 went from 13.32 to 9.05 ms
+(1.47×) and mixed from 13.45 to 10.36 ms (1.30×). CPU medians cover
+seven alternating runs with five warm-up and 30 timed steps.
+
+The paired reconstruction kernel shares the three smoothness indicators
+between the two faces, writes the ghost faces directly and returns the
+cell value on constant stencils. On fully varying random input
+(`5 × 1 × 512 × 1024`), two CUDA reconstruction sweeps took 2.133 ms
+with Jiang–Shu and 0.933 ms with WENO-Z in FP64 (2.29×). The corresponding
+FP32 times were 0.199 and 0.052 ms (3.83×). These are CUDA event medians
+for reconstruction alone.
+
+Nsight Systems averaged the following times over eight complete RK3 steps at
+4096 × 1024, measured at revision `062bf69b`. The WENO-Z trace recorded six
+paired reconstruction launches per step, one per active direction per stage.
+The reconstruction row also includes face floors.
+
+| Profiled ms per RK3 step at `062bf69b` | Snapy JS FP64 | Snapy Z FP64 | Snapy Z mixed | AthenaK Z FP64 |
+|---|---:|---:|---:|---:|
+| Reconstruction | 59.48 | 3.39 | 1.46 | 24.65 |
+| Flux divergence, tendency and RK update | 6.66 | 6.67 | 7.38 | 3.56 |
+| Face thermodynamics and HLLC | 8.73 | 8.71 | 3.15 | 5.01 |
+| Cell thermodynamics | 10.49 | 10.50 | 12.45 | 1.79 |
+| Other GPU work | 0.89 | 0.88 | 1.18 | 0.31 |
+| Time outside recorded GPU activity | 0.17 | 0.17 | 0.18 | 0.15 |
+| Profiled wall time | 86.42 | 30.32 | 25.80 | 35.46 |
+| GPU kernel executions per step | 476 | 464 | 500 | 40 |
+
+At `5136373b`, where `weno5` also uses the paired kernel, an
+`nsys profile --trace=cuda` run at 4096 × 1024, differenced as (40-step − 20-step) / 20,
+gives 446 GPU kernel executions per step for both JS FP64 and Z FP64 and 482 for
+both mixed configurations. The JS FP64 reconstruction time falls to 30.26 ms
+per step, and the Z FP64 reconstruction plus face floors takes 2.54 ms. These
+head values come from
+[review 6107042239](https://github.com/chengcli/snapy/pull/392#pullrequestreview-6107042239);
+the other rows of the table were not re-profiled at the head.
+
+At 1024 × 256, both WENO-Z precisions reached t = 0.2 in 1,639 steps.
+The incident front was within 0.93 cell of the analytic position on both
+sampled rows. Upstream density stayed at 1.4. The relative L1 density
+difference between Snapy and AthenaK in FP64 was 1.33e-9 with WENO-Z
+and 3.31e-3 with Jiang–Shu. Snapy mixed differed from Snapy FP64 by
+7.78e-5 with WENO-Z. AthenaK used matching density and pressure floors.
+[Upstream WENO-Z implementation](https://github.com/IAS-Astrophysics/athenak/blob/c5a0d7f9155a70149931bf0be5a4ffb673f2532a/src/reconstruct/wenoz.hpp)
+
+After moving all schemes to paired cell reconstruction, the same 4096 × 1024
+WENO-Z case ran in 29.291 ms per FP64 RK3 step and 25.670 ms per mixed step.
+The previous PR tip (`3cec242c`) took 30.329 and 25.845 ms respectively.
+Each precision won six of six alternating pairs on an RTX 5090, using eager
+execution, ten warm-up steps and 100 timed steps per run.
 
 ## Accuracy at t = 0.2
 

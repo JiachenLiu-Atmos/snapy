@@ -1,7 +1,5 @@
 #include "x1_rows.hpp"
 
-#include <ATen/native/ReduceOpsUtils.h>
-
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -186,58 +184,6 @@ void x1_reset_tables(torch::nn::Module& m, torch::Tensor& cm_x1,
     cm_x1 = m.register_buffer("cm_x1", cm_x1);
     cp_x1 = m.register_buffer("cp_x1", cp_x1);
   }
-}
-
-torch::Tensor x1_coeffs_row_view(torch::Tensor const& c,
-                                 torch::Tensor const& out, int dim) {
-  TORCH_CHECK(c.dim() == 2 && c.is_contiguous(),
-              "[x1_coeffs] row view needs a contiguous 2-D table");
-  TORCH_CHECK(dim >= 0 && dim < out.dim(), "[x1_coeffs] bad dim ", dim);
-  TORCH_CHECK(c.size(0) == out.size(dim), "[x1_coeffs] table has ", c.size(0),
-              " rows but the output has ", out.size(dim), " faces along dim ",
-              dim);
-
-  auto sizes = out.sizes().vec();
-  std::vector<int64_t> strides(sizes.size(), 0);
-  strides[dim] = c.size(1);
-  return c.as_strided(sizes, strides, c.storage_offset());
-}
-
-at::TensorIterator x1_nu_iterator(torch::Tensor const& w, int dim,
-                                  torch::Tensor const& out,
-                                  torch::Tensor const& c) {
-  TORCH_CHECK(dim >= 0 && dim < out.dim(), "[x1_coeffs] bad dim ", dim);
-  TORCH_CHECK(c.scalar_type() == w.scalar_type() && c.device() == w.device(),
-              "[x1_coeffs] coefficient table is ", c.scalar_type(), " on ",
-              c.device(), " but the state is ", w.scalar_type(), " on ",
-              w.device());
-
-  std::vector<int64_t> squash_dim = {0};
-  if (w.device().is_cuda()) {
-    squash_dim.push_back(dim);
-  }
-
-  auto config = at::TensorIteratorConfig();
-  config.resize_outputs(false)
-      .check_all_same_dtype(true)
-      .declare_static_shape(out.sizes(), squash_dim)
-      .add_output(out)
-      .add_input(w);
-
-  torch::Tensor rows;
-  if (!w.device().is_cuda()) {
-    rows = x1_coeffs_row_view(c, out, dim);
-    config.add_input(rows);
-  }
-
-  return config.build();
-}
-
-void x1_coeffs_check_rows(at::TensorIterator const& iter,
-                          torch::Tensor const& c, int dim, int ncoeff,
-                          char const* what) {
-  x1_coeffs_check_rows(at::native::ensure_nonempty_size(iter.output(), dim), c,
-                       ncoeff, what);
 }
 
 void x1_coeffs_check_rows(int64_t nout, torch::Tensor const& c, int ncoeff,

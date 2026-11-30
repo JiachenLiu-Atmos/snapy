@@ -200,7 +200,7 @@ ReferenceFaces X1Reference::evaluate(X1ReferenceConfig const& cfg,
   auto dsf_lr = torch::stack({dsf, dsf});
   auto const& itype = cfg.interp;
   int nc1 = dref.size(-1);
-  if ((itype == "weno5" || itype == "cp5") && nc1 >= 6) {
+  if ((itype == "weno5" || itype == "wenoz" || itype == "cp5") && nc1 >= 6) {
     if (!dsf_lin_ || dsf_lin_key_ != X1RowsKey(pcoord->x1f, w.options())) {
       dsf_lin_key_ = X1RowsKey(pcoord->x1f, w.options());
       auto op = InterpOptionsImpl::create();

@@ -1,4 +1,4 @@
-"""Check the moving shock, the strip interface and the production RK2 control."""
+"""Check the moving shock, the strip interface and the production RK2 and RK3 controls."""
 
 import argparse
 import json
@@ -15,14 +15,22 @@ def check(binary, deck, device):
     nx = 4 * ny
     with tempfile.TemporaryDirectory() as tmp:
 
-        def evolve(mode, strip=ny, *, eager=False, redo=True, split=False):
+        def evolve(mode, strip=ny, *, eager=False, redo=True, split=False, wenoz=False):
             run_deck = deck
-            if eager or not redo or split:
+            if eager or not redo or split or wenoz:
                 config = yaml.safe_load(deck.read_text())
                 config["integration"]["redo"] = redo
                 config["dynamics"]["perturbation-flux"] = split
                 if eager:
                     config["integration"]["execution"] = "eager"
+                if wenoz:
+                    config["integration"]["type"] = "rk3"
+                    for interp in config["dynamics"]["reconstruct"].values():
+                        interp.update(type="wenoz", shock=True)
+                    config["dynamics"]["equation-of-state"].update(
+                        limiter=True,
+                        **{"density-floor": 1e-6, "pressure-floor": 1e-3, "temperature-floor": 1e-8},
+                    )
                 run_deck = Path(tmp) / "case.yaml"
                 run_deck.write_text(yaml.safe_dump(config))
             field = Path(tmp) / (mode + ".f64")
@@ -44,15 +52,19 @@ def check(binary, deck, device):
                 assert report["graph_replays"] == (2 * report["steps"] if graph else 0), report
             return np.fromfile(field, dtype=np.float64).reshape(ny, nx)
 
+        def check_shock(density):
+            # The incident shock near the top advances at 20/sqrt(3) along x.
+            assert np.isfinite(density).all() and density.min() > 0
+            for j in (ny - 5, ny - 3):
+                y = (j + 0.5) / ny
+                front = (np.flatnonzero(density[j] > (1.4 + 8) / 2)[-1] + 1) / ny
+                assert abs(front - (1 / 6 + (y + 4) / np.sqrt(3))) < 2 / ny
+            assert density[: ny // 4].max() > 14
+            np.testing.assert_allclose(density[:, -4:], 1.4, rtol=1e-8)
+
         base = evolve("fp64")
-        # The undisturbed incident shock near the top advances at 20/sqrt(3)
-        # along x. The strong reflected shock compresses gas above rho=8.
-        for j in (ny - 5, ny - 3):
-            y = (j + 0.5) / ny
-            front = (np.flatnonzero(base[j] > (1.4 + 8) / 2)[-1] + 1) / ny
-            assert abs(front - (1 / 6 + (y + 4) / np.sqrt(3))) < 2 / ny
-        assert base[: ny // 4].max() > 14
-        np.testing.assert_allclose(base[:, -4:], 1.4, rtol=1e-8)
+        check_shock(base)
+        check_shock(evolve("mesh-fp32", eager=True, redo=False, wenoz=True))
         production64 = evolve("mesh-fp64")
         np.testing.assert_allclose(production64, base, rtol=1e-10)
         mixed = evolve("mixed")

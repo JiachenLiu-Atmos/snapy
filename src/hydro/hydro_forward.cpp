@@ -336,6 +336,12 @@ torch::Tensor HydroImpl::scalar_flux_covariance(torch::Tensor const& rl,
 
 torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
                                  Variables const& other) {
+  return forward_into(dt, u, other, {});
+}
+
+torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
+                                      Variables const& other,
+                                      torch::Tensor const& out) {
   enum { DIM1 = 3, DIM2 = 2, DIM3 = 1 };
   bool has_solid = other.count("solid");
   auto start = std::chrono::high_resolution_clock::now();
@@ -1044,9 +1050,25 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   report_time("Divergence");
 
   //// ------------ (6) Calculate external forcing ------------ ////
-  auto du = torch::zeros_like(_div);
   auto interior = pmb->part({0, 0, 0}, PartOptions().exterior(false));
-  du.index(interior) = -dt * _div.index(interior);
+  torch::Tensor du;
+  if (_div.is_cuda() && buffer_matches(out, _div) &&
+      !torch::autograd::compute_requires_grad(_div, out, dt.tensor()) &&
+      !_div._fw_grad(0).defined() && !out._fw_grad(0).defined() &&
+      (!dt.on_device() || !dt.tensor()._fw_grad(0).defined())) {
+    // Sources and split graph segments consume this same storage. Reset the
+    // ghosts too, since the preceding stage may have written them.
+    du = out.zero_();
+    auto cells = du.index(interior);
+    auto div = _div.index(interior);
+    if (dt.on_device())
+      at::mul_out(cells, div, dt.tensor().neg());
+    else
+      at::mul_out(cells, div, -dt.value());
+  } else {
+    du = torch::zeros_like(_div);
+    du.index(interior) = -dt * _div.index(interior);
+  }
 
   auto temp = peos->compute("W->T", {w});
   // only a block carrying tracers needs the forcings' dry-density increment

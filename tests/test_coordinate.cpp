@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 // C/C++
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -945,6 +946,53 @@ TEST_P(DeviceTest, divergence_cast_cache_tracks_grid_edits) {
   check();
   coord->to(device, other);
   check();
+}
+
+TEST_P(DeviceTest, divergence_matches_area_weighted_faces_including_ghosts) {
+  for (std::string geometry : {"cartesian", "gnomonic-equiangle"}) {
+    SCOPED_TRACE(geometry);
+    auto options = MeshBlockOptionsImpl::from_yaml("test_coordinate.yaml");
+    auto co = options->coord();
+    co->type(geometry).nx1(8).global_nx1(8);
+    if (geometry == "cartesian") co->nx3(1).global_nx3(1);
+    options->hydro()->eos()->type("ideal-moist");
+    options->hydro()->riemann()->type("hllc");
+    if (dtype == torch::kFloat32) options->hydro()->precision("float32");
+    auto block = MeshBlock(options);
+    block->to(device, torch::kFloat64);
+    auto coord = block->pcoord;
+    auto opts = torch::device(device).dtype(dtype);
+    auto index = torch::arange(5 * co->nc3() * co->nc2() * co->nc1(), opts)
+                     .reshape({5, co->nc3(), co->nc2(), co->nc1()});
+    std::array<torch::Tensor, 3> flux{index.sin(), index.cos(),
+                                      (index * 0.25).sin()};
+    std::array<torch::Tensor, 3> area{coord->face_area1(), coord->face_area2(),
+                                      coord->face_area3()};
+    std::array<int, 3> first{coord->il(), coord->jl(), coord->kl()};
+    std::array<int, 3> last{coord->iu(), coord->ju(), coord->ku()};
+    // The horizontal-only and radial-only paths pass undefined fluxes.
+    // Each active direction updates its own slab, including transverse ghosts.
+    int directions = co->nx3() == 1 ? 3 : 7;
+    for (int mask = 1; mask <= directions; ++mask) {
+      SCOPED_TRACE(mask);
+      std::array<torch::Tensor, 3> active;
+      auto expected = torch::zeros_like(index, opts.dtype(torch::kFloat64));
+      for (int d = 0; d < 3; ++d) {
+        if ((mask & (1 << d)) == 0) continue;
+        active[d] = flux[d];
+        int axis = -1 - d;
+        auto face = [&](int offset) {
+          auto lo = first[d] + offset, hi = last[d] + offset + 1;
+          return area[d].slice(axis, lo, hi) * flux[d].slice(axis, lo, hi);
+        };
+        expected.slice(axis, first[d], last[d] + 1).add_(face(1) - face(0));
+      }
+      expected.div_(coord->cell_volume());
+      auto actual = coord->divergence(active[0], active[1], active[2]);
+      ASSERT_EQ(actual.scalar_type(), torch::kFloat64);
+      EXPECT_TRUE(torch::equal(actual, expected));
+    }
+  }
 }
 
 TEST(CoordinateProgrammatic, faces_span_the_callers_bounds_on_every_axis) {

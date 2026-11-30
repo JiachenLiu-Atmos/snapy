@@ -1,6 +1,4 @@
-// CUDA launches one thread block per reconstruction line. 1024 cells is the
-// largest line that launch can hold. 1025 is the smallest that must take
-// the tiled path. WENO5, WENO3, and polynomial degrees 3 and 5 share it.
+// Check CUDA reconstruction on rows shorter and longer than 1024 cells.
 
 #include <gtest/gtest.h>
 #include <torch/torch.h>
@@ -115,8 +113,8 @@ void expect_matches_cpu(Kind kind, torch::Tensor w, int dim) {
 
 }  // namespace
 
-// The existing compact GPU interpolation supplies an independent oracle for
-// both sides of every face, including the duplicate faces at either end.
+// Both padded faces must agree with the corresponding compact values,
+// including the duplicate faces at either end.
 TEST(recon_cuda, full_faces_match_padded_compact_interpolation) {
   if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
   for (auto dtype : {torch::kFloat32, torch::kFloat64}) {
@@ -195,6 +193,43 @@ TEST(recon_cuda, split_radial_floor_matches_wide_reference) {
   EXPECT_TRUE(torch::equal(rf, goodr.logical_not()));
 }
 
+TEST(recon_cuda, weno5_direct_loads_support_strided_inputs_and_outputs) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
+  auto options = ReconstructOptionsImpl::create();
+  options->interp()->type("weno5");
+  for (auto dtype : {torch::kFloat32, torch::kFloat64}) {
+    SCOPED_TRACE(dtype);
+    ReconstructImpl recon(options);
+    auto w = (1.5 + torch::rand({2, 3, 17, 23},
+                                torch::device(torch::kCUDA).dtype(dtype)))
+                 .transpose(2, 3);
+    recon.to(torch::kCUDA, dtype);
+    auto oracle = make_interp("weno5");
+    oracle->options->scale(options->interp()->scale());
+    oracle->to(torch::kCPU, dtype);
+    double tol = dtype == torch::kFloat32 ? 2.e-6 : 1.e-13;
+    for (int dim : {2, 3}) {
+      SCOPED_TRACE(dim);
+      auto [minus, plus] = oracle->forward(w.cpu().contiguous(), dim);
+      auto storage = torch::full_like(minus, -1., w.options())
+                         .unsqueeze(-1)
+                         .repeat({1, 1, 1, 1, 3});
+      auto left = storage.select(-1, 0), right = storage.select(-1, 2);
+      recon.pinterp1->forward(w, dim, left, right);
+      EXPECT_TRUE(torch::allclose(left.cpu(), minus, tol, tol));
+      EXPECT_TRUE(torch::allclose(right.cpu(), plus, tol, tol));
+      EXPECT_TRUE((storage.select(-1, 1) == -1.).all().item<bool>());
+      auto faces = recon.forward(w, dim);
+      int n = w.size(dim);
+      auto face = torch::arange(n, torch::kInt64).clamp(3, n - 3);
+      EXPECT_TRUE(torch::allclose(faces[IRT].cpu(),
+                                  minus.index_select(dim, face - 2), tol, tol));
+      EXPECT_TRUE(torch::allclose(faces[ILT].cpu(),
+                                  plus.index_select(dim, face - 3), tol, tol));
+    }
+  }
+}
+
 TEST(recon_cuda, line_above_1024_matches_cpu) {
   if (!snapy_cuda_test_enabled()) {
     GTEST_SKIP() << "no CUDA device";
@@ -205,7 +240,7 @@ TEST(recon_cuda, line_above_1024_matches_cpu) {
     for (int n : {32, 1024, 1025, 1030, 1280}) {
       expect_matches_cpu(kind, make_line(5, n, opts), /*dim=*/3);
     }
-    // Two lines in one tensor, so the block index has to stay the line id.
+    // Different input on each line exposes accidental reuse of a line offset.
     auto two = torch::empty({5, 1, 2, 1025}, opts);
     auto x = torch::arange(1025, opts);
     for (int v = 0; v < 5; ++v) {
@@ -215,7 +250,6 @@ TEST(recon_cuda, line_above_1024_matches_cpu) {
     expect_matches_cpu(kind, two, /*dim=*/3);
 
     // Reconstruction along dim 2, so the line stride is not 1.
-    // 32 stays on the old launch and checks the harness. 1030 is tiled.
     auto narrow = torch::empty({5, 1, 32, 4}, opts);
     auto y = torch::arange(32, opts);
     for (int v = 0; v < 5; ++v) {
@@ -292,12 +326,8 @@ constexpr ManyCase kManyCases[] = {{torch::kFloat64, torch::kInt64, 57},
 
 }  // namespace
 
-// One launch holds every variable's whole line in the default 48 KB of shared
-// memory, so 106-cell lines (100 layers and 3 ghosts a side) held at most 57
-// fp64 (115 fp32) variables and a 69-tracer scalar could not launch. Larger
-// counts are split over several launches; each variable must come out bit for
-// bit as when it is reconstructed alone, along x1 (contiguous) and along a
-// strided dimension, at the split boundary and well past it.
+// These cases crossed the old 48 KB shared-memory limit with many tracers.
+// Each variable must match its own launch on both contiguous and strided axes.
 TEST(recon_cuda, many_variables_match_one_at_a_time) {
   if (!snapy_cuda_test_enabled()) {
     GTEST_SKIP() << "no CUDA device";

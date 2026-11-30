@@ -14,6 +14,7 @@
 #include <snap/mesh/meshblock.hpp>
 #include <snap_options/coord_rows.hpp>
 
+#include "coord_dispatch.hpp"
 #include "coordinate.hpp"
 #include "gnomonic_equiangle.hpp"
 #include "spherical_polar.hpp"
@@ -467,7 +468,7 @@ torch::Tensor CoordinateImpl::x1_row_faces(std::string const& interp,
   bool radial = !plain &&
                 (t == "spherical-polar" || t == "gnomonic-equiangle") &&
                 options->nx1() > 1;
-  if (!radial || (interp != "weno5" && interp != "cp5"))
+  if (!radial || (interp != "weno5" && interp != "wenoz" && interp != "cp5"))
     return options->stretched_x1() ? x1f : torch::Tensor();
   // ghost widths mirrored in V at a wall, so mirrored ghosts keep its flux 0
   auto v = x1f.pow(3) / 3.;
@@ -624,13 +625,49 @@ torch::Tensor CoordinateImpl::x1_face_difference(
   return face_difference(flux1, area1, -1, il(), iu() + 1);
 }
 
+static bool can_fuse_divergence(torch::Tensor const& out,
+                                std::array<torch::Tensor, 3> const& flux,
+                                std::array<torch::Tensor, 3> const& area,
+                                torch::Tensor const& volume,
+                                std::array<int, 3> const& first,
+                                std::array<int, 3> const& end,
+                                torch::ScalarType flux_dtype) {
+  if (!out.is_cuda() || out.dim() != 4 || !out.is_contiguous() ||
+      out.numel() == 0 || out.numel() > std::numeric_limits<int>::max() ||
+      (flux_dtype != torch::kFloat32 && flux_dtype != torch::kFloat64) ||
+      (out.scalar_type() != flux_dtype &&
+       out.scalar_type() != torch::kFloat64) ||
+      !at::native::call_flux_divergence.is_device_supported(at::kCUDA))
+    return false;
+
+  auto raw = [](torch::Tensor const& t) {
+    return t.layout() == torch::kStrided && !t.is_neg() &&
+           !(at::GradMode::is_enabled() && t.requires_grad()) &&
+           !t._fw_grad(0).defined();
+  };
+  if (!raw(volume) || volume.dim() != 3) return false;
+  for (int d = 0; d < 3; ++d) {
+    int axis = 2 - d;
+    if (volume.size(axis) != out.size(axis + 1) && volume.size(axis) != 1)
+      return false;
+    if (!flux[d].defined()) continue;
+    if (!raw(flux[d]) || !flux[d].is_contiguous() ||
+        flux[d].sizes() != out.sizes() || flux[d].device() != out.device() ||
+        flux[d].scalar_type() != flux_dtype || first[d] < 0 ||
+        first[d] >= end[d] || end[d] >= out.size(axis + 1) || !raw(area[d]) ||
+        area[d].dim() != 3 || end[d] >= area[d].size(axis))
+      return false;
+    for (int a = 0; a < 3; ++a)
+      if (a != axis && area[d].size(a) != out.size(a + 1) &&
+          area[d].size(a) != 1)
+        return false;
+  }
+  return true;
+}
+
 torch::Tensor CoordinateImpl::divergence(torch::Tensor flux1,
                                          torch::Tensor flux2,
                                          torch::Tensor flux3) const {
-  enum { DIM1 = 3, DIM2 = 2, DIM3 = 1, DIMC = 0 };
-
-  auto vol = cell_volume();
-
   auto const& flux =
       flux1.defined() ? flux1 : (flux2.defined() ? flux2 : flux3);
   TORCH_CHECK(flux.defined(), "At least one flux tensor must be defined");
@@ -639,30 +676,26 @@ torch::Tensor CoordinateImpl::divergence(torch::Tensor flux1,
   auto dtype = pmb && pmb->policy.fp32()
                    ? pmb->policy.compute(Quantity::kHydroState)
                    : flux.scalar_type();
-  auto dflx = torch::zeros_like(flux, flux.options().dtype(dtype));
-
-  int si = il();
-  int ei = iu() + 1;
-  int sj = jl();
-  int ej = ju() + 1;
-  int sk = kl();
-  int ek = ku() + 1;
-
-  if (flux1.defined())
-    dflx.slice(DIM1, si, ei) +=
-        x1_face_difference(flux1, area1_cast_.get(face_area1(), dflx));
-
-  if (flux2.defined()) {
-    auto area = area2_cast_.get(face_area2(), dflx);
-    dflx.slice(DIM2, sj, ej) += face_difference(flux2, area, -2, sj, ej);
+  auto dflx = torch::empty_like(flux, flux.options().dtype(dtype));
+  auto volume = volume_cast_.get(cell_volume(), dflx);
+  std::array<torch::Tensor, 3> faces{flux1, flux2, flux3}, areas{};
+  if (flux1.defined()) areas[0] = area1_cast_.get(face_area1(), dflx);
+  if (flux2.defined()) areas[1] = area2_cast_.get(face_area2(), dflx);
+  if (flux3.defined()) areas[2] = area3_cast_.get(face_area3(), dflx);
+  std::array<int, 3> first{il(), jl(), kl()}, end{iu() + 1, ju() + 1, ku() + 1};
+  if (can_fuse_divergence(dflx, faces, areas, volume, first, end,
+                          flux.scalar_type())) {
+    at::native::call_flux_divergence(at::kCUDA, dflx, faces, areas, volume,
+                                     first, end);
+    return dflx;
   }
 
-  if (flux3.defined()) {
-    auto area = area3_cast_.get(face_area3(), dflx);
-    dflx.slice(DIM3, sk, ek) += face_difference(flux3, area, -3, sk, ek);
-  }
-
-  return dflx / volume_cast_.get(vol, dflx);
+  dflx.zero_();
+  for (int d = 0; d < 3; ++d)
+    if (faces[d].defined())
+      dflx.slice(3 - d, first[d], end[d]) +=
+          face_difference(faces[d], areas[d], -1 - d, first[d], end[d]);
+  return dflx / volume;
 }
 
 torch::Tensor CoordinateImpl::curl(torch::Tensor velocity) const {

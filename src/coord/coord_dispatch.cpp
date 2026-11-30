@@ -143,6 +143,8 @@ void call_cs_matrix_vec_mps(at::TensorIterator& iter) {
 
 namespace at::native {
 
+DEFINE_DISPATCH(call_flux_divergence);
+REGISTER_NO_CPU_DISPATCH(call_flux_divergence);
 DEFINE_DISPATCH(call_coord_vec_lower);
 DEFINE_DISPATCH(call_coord_vec_raise);
 DEFINE_DISPATCH(call_cs_radial_rotate);

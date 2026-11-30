@@ -294,6 +294,11 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
                                            StepDt post_dt = StepDt(0.));
 
  private:
+  friend class MeshBlockImpl;
+  //! The mesh's dedicated stage buffer can take the CUDA tendency in place.
+  torch::Tensor forward_into(StepDt dt, torch::Tensor hydro_u,
+                             Variables const& other, torch::Tensor const& out);
+
   //! Register all forcing modules
   std::vector<std::string> _register_forcings_module();
 

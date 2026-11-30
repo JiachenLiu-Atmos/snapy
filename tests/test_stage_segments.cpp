@@ -18,6 +18,7 @@
 
 #include <snap/hydro/hydro.hpp>
 #include <snap/mesh/meshblock.hpp>
+#include <snap/mesh/rk_stage.hpp>
 #include <snap/mesh/stage_executor.hpp>
 
 // tests
@@ -159,6 +160,25 @@ TEST(StageSegments, strict_names_the_eager_segment) {
 }
 
 class StageSegmentsRK : public ::testing::TestWithParam<char const*> {};
+
+TEST(StageSegments, cuda_rk3_weights_match_pyharp_in_place) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CUDA is not available";
+  auto integrator = harp::Integrator(harp::IntegratorOptionsImpl::create());
+  auto opt = torch::device(torch::kCUDA).dtype(torch::kFloat64);
+  auto index = torch::arange(4097, opt);
+  auto initial = index.cos();
+  auto expected = index.sin();
+  auto actual = expected.clone();
+  ASSERT_EQ(integrator->stages.size(), 3u);
+  for (int stage = 0; stage < 3; ++stage) {
+    auto tendency = ((stage + 0.25) * index).cos();
+    integrator->forward(stage, initial, expected, tendency, expected);
+    auto const& w = integrator->stages[stage];
+    at::native::call_rk_stage(at::kCUDA, initial, actual, tendency, w.wght0(),
+                              w.wght1(), w.wght2());
+    ASSERT_TRUE(torch::equal(actual, expected)) << "RK3 stage " << stage;
+  }
+}
 
 TEST_P(StageSegmentsRK, graph_equals_eager_and_a_new_dt_replays) {
   if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CUDA is not available";

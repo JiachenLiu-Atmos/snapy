@@ -1,10 +1,20 @@
 #pragma once
 
+#include <array>
+
 // torch
 #include <ATen/TensorIterator.h>
 #include <ATen/native/DispatchStub.h>
 
 namespace at::native {
+
+using divergence_fn = void (*)(at::Tensor &out,
+                               const std::array<at::Tensor, 3> &flux,
+                               const std::array<at::Tensor, 3> &area,
+                               const at::Tensor &volume,
+                               const std::array<int, 3> &first,
+                               const std::array<int, 3> &end);
+DECLARE_DISPATCH(divergence_fn, call_flux_divergence);
 
 using coord_vec_fn = void (*)(at::TensorIterator &iter);
 using cs_matrix_vec_fn = void (*)(at::TensorIterator &iter);

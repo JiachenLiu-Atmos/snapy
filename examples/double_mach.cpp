@@ -147,7 +147,6 @@ int run(int argc, char** argv) {
     }
     u = vars.at("hydro_u");
     u.copy_(shock.incident(shock.y, 0.));
-    TORCH_CHECK(block->pintg->stages.size() == 2, "expected RK2");
   } else {
     predictor = u.clone();
   }
@@ -160,9 +159,13 @@ int run(int argc, char** argv) {
   auto advance = [&](int i) {
     if (mesh_step) {
       block->cycle = i + 1;
-      for (int stage : {0, 1}) {
-        shock.apply(u, (i + stage) * dt);
+      double offset = 0.;
+      for (int stage = 0; stage < block->pintg->stages.size(); ++stage) {
+        shock.apply(u, (i + offset) * dt);
         block->forward(vars, dt, stage);
+        // The moving inflow follows the same RK combination as the state.
+        const auto& weights = block->pintg->stages[stage];
+        offset = weights.wght1() * offset + weights.wght2();
       }
       // The prescribed dt and endpoint diagnostics use conserved variables.
       TORCH_CHECK(block->check_redo(vars, /*refresh_primitives=*/false) == 0,
