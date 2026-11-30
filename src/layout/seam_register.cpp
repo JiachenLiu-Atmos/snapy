@@ -102,6 +102,20 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
   };
   int nvar = reg.total(sides.front().ex.dim).size(0);
   PanelRotation rot;
+  //! every row group's momentum rows as one [3, G, n, ni] view of a
+  //! contiguous [G * nvar, n, ni] payload: one rotation call per side
+  auto momentum_rows = [&](torch::Tensor const& t) {
+    int64_t g = t.size(0) / nvar;
+    return t.view({g, nvar, t.size(1), t.size(2)})
+        .narrow(1, IVX, 3)
+        .transpose(0, 1);
+  };
+  //! the cached operands with a leading group axis on the cosine (the
+  //! raise/lower iterator wants the cosine's rank to match a row's); the
+  //! metric broadcasts as it is
+  auto grouped = [](PanelRotation::FaceOperands const& op) {
+    return PanelRotation::FaceOperands{op.metric, op.cosine.unsqueeze(0)};
+  };
 
   // a side's rotation operands, built once per grid (SeamRotationCache)
   if (!pmb->seam_rotation_cache)
@@ -139,8 +153,7 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
       for (auto const& t : rows_of(s.dim)) rows.push_back(slab(t, s.side));
       auto payload = torch::cat(rows, 0);
       auto const& op = operands(s.side);
-      for (int64_t r0 = 0; r0 < payload.size(0); r0 += nvar)
-        rot.face_rows_to_cart_(payload.narrow(0, r0 + IVX, 3), panel, op);
+      rot.face_rows_to_cart_(momentum_rows(payload), panel, grouped(op));
       s.send = pmb->board_buffer({tag, s.side, 0}, payload);
       s.send.copy_(payload);
     } else if (!layout->is_local_block(s.peer)) {
@@ -172,8 +185,7 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
     else
       g = g.clone();  // a board hands over the owner's tensor
     auto const& op = operands(s.side);
-    for (int64_t r0 = 0; r0 < g.size(0); r0 += nvar)
-      rot.cart_to_face_rows_(g.narrow(0, r0 + IVX, 3), panel, op);
+    rot.cart_to_face_rows_(momentum_rows(g), panel, grouped(op));
     auto ix = strip_index(s.side);
     auto& side = cache.sides[s.side];
     auto wide = PrecisionPolicy::wide(g.device());
