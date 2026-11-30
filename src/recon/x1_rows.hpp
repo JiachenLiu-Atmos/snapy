@@ -122,6 +122,14 @@ struct X1RowsKey {
 std::pair<torch::Tensor, torch::Tensor> conv4_rows(torch::Tensor const& x1f,
                                                    int n);
 
+//! conversion order 4 at an x1 width jump (the widths' second difference above
+//! 0.1 of the cell's width; a resolved stretch keeps the 3-point L): (10, n-4)
+//! weights on cells i-2..i+2 for cells 2..n-3: rows 0-4 added to conv4_rows'
+//! L so L a = h^2/24 u''(x_i) + O(h^4) for averages a, rows 5-9 the same for
+//! point values (docs/derivations/x1-width-jump.md); undefined when no cell
+//! needs one (a uniform grid keeps the 3-point L)
+torch::Tensor conv4_corr(torch::Tensor const& x1f, int n);
+
 //! conversion order 4 at a reflecting x1 wall, (2, 4, ng, 4): owned
 //! averages to ghosts (lane-c-notes.md)
 torch::Tensor wall4_rows(torch::Tensor const& x1f, int is, int iu, int ng);

@@ -590,6 +590,8 @@ snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_conversion_order TIMEOUT 600 LABELS "python;hydro")
+# conversion-order 4: fourth order in the two cells at a 1.5x x1 width jump
+snapy_add_python_test(test_conversion_width_jump TIMEOUT 300 LABELS "python;hydro")
 snapy_add_python_test(test_balance_column_order4 TIMEOUT 60 LABELS "python;hydro")
 snapy_add_python_test(test_radial_order_x1_centroid SCRIPT test_radial_order.py
                       ARGS --x1-centroid TIMEOUT 300 LABELS "python;hydro")
