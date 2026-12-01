@@ -456,6 +456,18 @@ bool in_cut_host_step() {
 #endif
 }
 
+namespace {
+// P1: this thread is inside StageExecutor::capture's warm-ups or capture pass
+thread_local bool g_rehearsal = false;
+struct RehearsalScope {
+  bool prev;
+  RehearsalScope() : prev(g_rehearsal) { g_rehearsal = true; }
+  ~RehearsalScope() { g_rehearsal = prev; }
+};
+}  // namespace
+
+bool in_capture_rehearsal() { return g_rehearsal; }
+
 #ifdef USE_CUDA
 //! a rendezvous's seam-copy graphs, one per signature: two exchanges can
 //! share a rendezvous (the same sync options, other variables, e.g. the
@@ -479,7 +491,9 @@ void run_seam_copies(std::shared_ptr<SeamCopies>& cache,
                      std::vector<int64_t> const& signature,
                      std::function<void()> const& copies) {
 #ifdef USE_CUDA
-  if (!g_in_cut_host) {
+  // no pair (every neighbour of this exchange is on another rank): nothing
+  // to capture, and an empty graph would warn
+  if (!g_in_cut_host || signature.empty()) {
     copies();
     return;
   }
@@ -671,12 +685,11 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   // N blocks (B2): the blocks of one process capture. Their exchanges inside
   // a stage (conversion-order 4's primitive ghosts, the positivity limiters'
   // theta sync) are cuts (B3: pack and unpack captured, the rendezvous on the
-  // host between the graphs). Ranks and x1 splits are not cut yet
+  // host between the graphs). The ranks of a process group capture too (P1):
+  // the same cuts, their host step the communicator's sends and receives at
+  // a replay; a capture itself reaches no other rank (in_capture_rehearsal),
+  // so each rank captures when it must. x1 splits are not cut yet
   auto const& lo = pmb->_playout->options;
-  if (pmb->_playout->has_process_group())
-    why.push_back(
-        "more than one process: multi-rank capture is not done yet (its "
-        "exchanges run on the host between segments, P1)");
   if (lo->pz() > 1)
     why.push_back(
         "an x1 split (pz > 1): its relays inside the stage are not cut into "
@@ -974,6 +987,10 @@ void StageExecutor::capture(int block, int segment, Variables& vars, double dt,
     for (auto const& [name, t] : handles) t.copy_(saved.at(name));
   };
 
+  // P1: from here to the end of the capture pass nothing is kept, and an
+  // exchange with another rank keeps to this process (in_capture_rehearsal):
+  // the other ranks meet this one once per stage, at its replay
+  RehearsalScope rehearsal;
   // warm-up on a side stream with the step's dt, then the save list back;
   // stream order only. Warm-up is eager and builds what a first call builds
   // (a block's first stage syncs once), so a sync-debug mode the caller set

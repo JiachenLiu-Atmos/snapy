@@ -172,6 +172,25 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
   // replay)
   exchange_cut([ex, seams, tag]() { ex.seam_exchange(*seams, tag); });
 
+  // P1: in a capture's warm-up a remote owner's rows did not come
+  // (in_capture_rehearsal). The receiver then keeps its own: its rows as
+  // their owner would send them, so the unpack below puts them back
+  if (in_capture_rehearsal() && !in_segment_capture()) {
+    for (size_t k = 0; k < sides.size(); ++k) {
+      auto const& sd = sides[k];
+      auto const& s = (*seams)[k];
+      if (sd.owner || layout->is_local_block(s.peer)) continue;
+      std::vector<torch::Tensor> rows;
+      for (auto const& t : rows_of(s.dim)) rows.push_back(slab(t, s.side));
+      auto own = torch::cat(rows, 0);
+      auto const& op = operands(s.side);
+      rot.face_rows_to_cart_(momentum_rows(own), panel, grouped(op));
+      if (sd.opposite) own = -own;
+      if (s.reversed) own = own.flip(1);
+      s.recv.copy_(own);
+    }
+  }
+
   // unpack: receivers map the owner's rows into this side and replace, per
   // dim
   for (size_t k = 0; k < sides.size(); ++k) {

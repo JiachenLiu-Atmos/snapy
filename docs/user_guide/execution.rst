@@ -37,7 +37,7 @@ Numerical support is the eager columns; graph support is separate.
    :header: "Case", "eager FP64", "eager FP32", "graph FP64", "graph FP32"
 
    "Cartesian dry, 1 block", "yes", "yes", "yes (below)", "yes (below)"
-   "Cartesian, N blocks, UCX ranks", "yes", "yes", "no (G4)", "no (G4)"
+   "Cartesian, N blocks, UCX ranks", "yes", "yes", "yes (ranks, below)", "yes (ranks, below)"
    "kintera moist", "yes", "partly", "no (G2)", "no (G2)"
    "vertical implicit correction", "yes", "Cartesian ideal-moist", "yes (below)", "yes (below)"
    "cubed sphere", "yes", "no (G5)", "no (G6)", "no (G6)"
@@ -118,6 +118,32 @@ key component changed.
 
 ``MeshBlock.execution_report()`` counts captures, replays, eager stages and
 held graphs.
+
+Ranks
+-----
+
+The ranks of a process group (``torchrun``, one or more blocks per rank)
+capture their stages as one process does. This needs a communicator that
+sends CUDA tensors: ``BACKEND=ucx`` with a ``commux`` built with CUDA. A
+stage's graphs stay on the rank's device. The ghost exchange after each
+stage runs on the host between the graphs, and an exchange inside a stage
+(conversion-order 4's primitive ghosts, the cubed sphere's panel seams) cuts
+its segment in two graphs with the sends and receives between them.
+
+Each rank captures on its own, when its own graphs are missing or stale (its
+first step, a restart, ``bump_config_generation()``), and the ranks need not
+run the same execution: a rank that captures, a rank that replays and a rank
+that runs eagerly all meet at an exchange once per stage. A capture runs its
+segment five times (three warm-ups, the capture and the replay) and keeps
+only the replay's result, so in the first four an exchange with another rank
+does not reach that rank: what it would receive is replaced by the block's
+own values (its edge cells for ghosts, its own rows for a seam's fluxes).
+The replay exchanges with the other ranks as an eager stage does: each
+exchange posts its sends and receives in one host step and waits for them in
+a later one, so two exchanges can be in flight together. Blocks of the same
+process still capture together.
+
+An x1 split (``nb1 > 1``) still runs eager, in one process or several.
 
 Step acceptance and pressure flux
 ---------------------------------
