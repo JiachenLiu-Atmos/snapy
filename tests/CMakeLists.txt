@@ -42,6 +42,8 @@ setup_test(test_riemann)
 if(CUDA)
   setup_test(test_dry_flux_covariance)
   setup_test(test_weno5_cuda_line)
+  # the EOS species sums: one CUDA launch, bitwise to the per-species loop
+  setup_test(test_species_sum_cuda)
 endif()
 setup_test(test_backward_substitution)
 setup_test(test_lu_failure)
