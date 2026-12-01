@@ -118,6 +118,25 @@ TEST(EmbeddedBoundary, single_block_periodic_face_metrics) {
   EXPECT_THROW(b->prepare_embedded_boundary(), c10::Error);
 }
 
+TEST(EmbeddedBoundary, height_field_restart) {
+  auto m = mesh(1);
+  auto b = m->blocks.front();
+  auto c = b->pcoord;
+  auto h = (0.41 - 0.3 * c->x2f).expand({c->x3f.numel(), -1});
+  auto graph = EBGeometry::from_height_field(h, c->x1f, c->x2f, c->x3f);
+  b->set_embedded_boundary(graph);
+  Variables checkpoint;
+  b->write_eb_restart(checkpoint);
+  auto restored = mesh(1);
+  auto next = restored->blocks.front();
+  next->read_eb_restart(checkpoint);
+  EXPECT_TRUE(torch::equal(next->eb_geometry()->height, h));
+  EXPECT_TRUE(torch::equal(next->eb_geometry()->flags, graph.flags));
+  checkpoint.erase("eb.height");
+  next->read_eb_restart(checkpoint);
+  EXPECT_FALSE(next->eb_geometry()->height.defined());
+}
+
 TEST(EmbeddedBoundary, moving_block_reinstalls_its_geometry) {
   auto m = mesh(1);
   auto vars = initialize(m, true);

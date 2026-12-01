@@ -1023,8 +1023,10 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     auto norm = area.square().sum(0).sqrt();
     auto normal = area / torch::where(norm > 0., norm, 1.);
     auto wall = cut->wall_state();
-    if (eg)
+    if (eg) {
       for (int row : {IDN, IPR}) wall[row].mul_(eg->wall_sigma);
+      if (eg->topography) eg->topography->apply(wall, w, *cut, *eg);
+    }
     if (picorr) _eb_wall_state = wall.clone();
     auto vn = (wall.narrow(0, IVX, 3) * normal).sum(0);
     // In the normal frame the stationary slip wall has opposite normal

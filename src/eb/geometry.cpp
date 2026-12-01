@@ -111,6 +111,19 @@ EBGeometry EBGeometry::from_level_set(const Tensor& phi, const Tensor& x1f,
   return g.to(phi.device());
 }
 
+EBGeometry EBGeometry::from_height_field(const Tensor& height,
+                                         const Tensor& x1f, const Tensor& x2f,
+                                         const Tensor& x3f) {
+  TORCH_CHECK(height.is_floating_point() && height.dim() == 2 &&
+                  height.size(0) == x3f.numel() &&
+                  height.size(1) == x2f.numel(),
+              "topographic heights must have nodal shape [x3f,x2f]");
+  auto h = height.detach().to(x1f.options()).contiguous().clone();
+  auto g = from_level_set(x1f - h.unsqueeze(-1), x1f, x2f, x3f);
+  g.height = h;
+  return g;
+}
+
 EBGeometry EBGeometry::from_metrics(const Tensor& vf, const Tensor& cc,
                                     const std::array<Tensor, 3>& ff,
                                     const std::array<Tensor, 3>& fc,
@@ -212,6 +225,7 @@ EBGeometry EBGeometry::to(torch::Device device) const {
   g.wall_centroid = move(wall_centroid);
   g.flags = flags.to(device);
   g.panel = panel;
+  if (height.defined()) g.height = move(height);
   if (panel >= 0) g.background_volume = move(background_volume);
   for (int d = 0; d < 3; ++d) {
     g.face_fraction[d] = move(face_fraction[d]);

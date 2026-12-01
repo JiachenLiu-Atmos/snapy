@@ -9,7 +9,7 @@ import torch
 import yaml
 
 
-def check(directory, moving):
+def make_block(directory, nx3=1):
     cfg = {
         "reference-state": {"Tref": 250.0, "Pref": 100000.0},
         "species": [{"name": "dry", "composition": {"N": 2}, "cv_R": 2.5}],
@@ -21,9 +21,9 @@ def check(directory, moving):
                 "x2min": -2400.0,
                 "x2max": 2400.0,
                 "x3min": 0.0,
-                "x3max": 1.0,
+                "x3max": 150.0 * nx3 if nx3 > 1 else 1.0,
             },
-            "cells": {"nx1": 24, "nx2": 32, "nx3": 1, "nghost": 3},
+            "cells": {"nx1": 24, "nx2": 32, "nx3": nx3, "nghost": 3},
         },
         "forcing": {"const-gravity": {"grav1": -9.81}},
         "dynamics": {
@@ -53,12 +53,20 @@ def check(directory, moving):
     }
     path = directory / "gravity.yaml"
     path.write_text(yaml.safe_dump(cfg))
-    block = snapy.MeshBlock(snapy.MeshBlockOptions.from_yaml(str(path)))
+    return snapy.MeshBlock(snapy.MeshBlockOptions.from_yaml(str(path)))
+
+
+def check(directory, moving, height_field=False):
+    block = make_block(directory)
     coord = block.module("coord")
     z, x, y = [coord.buffer(f"x{i}f") for i in (1, 2, 3)]
-    _, xx, zz = torch.meshgrid(y, x, z, indexing="ij")
+    _, xx = torch.meshgrid(y, x, indexing="ij")
     surface = 215.0 + 137.0 * torch.cos(math.pi * xx / 2400.0)
-    eb = snapy.EmbeddedBoundaryGeometry.from_level_set(zz - surface, z, x, y)
+    geometry = snapy.EmbeddedBoundaryGeometry
+    if height_field:
+        eb = geometry.from_height_field(surface, z, x, y)
+    else:
+        eb = geometry.from_level_set(z - surface.unsqueeze(-1), z, x, y)
     block.set_embedded_boundary(eb)
     interior = block.part((0, 0, 0), False)[1:]
     alpha = eb.volume_fraction[interior]
@@ -108,7 +116,93 @@ def check(directory, moving):
     assert error[:2].abs().max() < 2.0e-12
 
 
+def check_wall_pressure(directory, curvature):
+    """Recover the wall pressure from the first-stage vertical momentum budget."""
+    block = make_block(directory)
+    z, x, y = [block.module("coord").buffer(f"x{i}f") for i in (1, 2, 3)]
+    j = x.numel() // 2
+    xm = 0.5 * (x[j] + x[j + 1])
+    # This column has a horizontal facet but a nonzero prescribed curvature.
+    # Its two minimum-height vertices give exact slab moments independently.
+    height = 37.0 + 0.5 * curvature * ((x - xm).square() - (x[j] - xm).square())
+    eb = snapy.EmbeddedBoundaryGeometry.from_height_field(
+        height.expand(y.numel(), -1), z, x, y
+    )
+    block.set_embedded_boundary(eb)
+    rd = 8.31446261815324 / block.module("hydro.eos").species_weight()
+    rt = rd * 250.0
+    wind, drho, wall_pi = 20.0, 0.03, 12.0
+    rho_wall = 1e5 * math.exp(-9.81 * 37.0 / rt) / rt + drho
+    b = -9.81 * drho - rho_wall * wind**2 * curvature
+    lo, hi = (z[:-1] - 37.0).clamp_min(0), (z[1:] - 37.0).clamp_min(0)
+    s1, s2 = (lo + hi) / 2, (lo.square() + lo * hi + hi.square()) / 3
+    base = 1e5 * torch.exp(-9.81 * eb.cell_centroid[0] / rt)
+    w = torch.zeros_like(block.buffer("hydro.D"))
+    w[snapy.kIDN] = base / rt + drho
+    w[snapy.kIV2] = wind
+    w[snapy.kIPR] = base + wall_pi + b * s1 + 0.0001 * s2
+    fields, _ = block.initialize({"hydro_w": w})
+    recovered = wall_pressure_from_budget(block, fields, z, rt, 0, j, 37.0, drho)
+    print(f"curvature={curvature:g}, recovered wall perturbation={recovered:.10f} Pa")
+    assert abs(recovered - wall_pi) < 1.0e-7
+
+
+def wall_pressure_from_budget(block, fields, z, rt, k, j, mean_height, drho=0.0):
+    i = int(torch.searchsorted(z, mean_height)) - 1
+    dt = 0.01
+    before = fields["hydro_u"][snapy.kIV1, k, j, i].item()
+    block.forward(fields, dt, 0)
+    after = fields["hydro_u"][snapy.kIV1, k, j, i].item()
+    flux = block.buffer("hydro.F1")[snapy.kIV1, k, j, i + 1].item()
+    depth = z[i + 1].item() - mean_height
+    p0top = 1e5 * math.exp(-9.81 * z[i + 1].item() / rt)
+    return depth * ((after - before) / dt + 9.81 * drho) + flux - p0top
+
+
+def check_saddle(directory):
+    """Mixed curvature with two horizontal wind components on a triangulated saddle."""
+    block = make_block(directory, nx3=8)
+    z, x, y = [block.module("coord").buffer(f"x{i}f") for i in (1, 2, 3)]
+    k, j = y.numel() // 2, x.numel() // 2
+    xm, ym = 0.5 * (x[j] + x[j + 1]), 0.5 * (y[k] + y[k + 1])
+    hxy = 1e-5
+    height = 37.0 + hxy * (x - xm) * (y - ym)[:, None]
+    eb = snapy.EmbeddedBoundaryGeometry.from_height_field(height, z, x, y)
+    block.set_embedded_boundary(eb)
+    rt = 250.0 * 8.31446261815324 / block.module("hydro.eos").species_weight()
+    base = 1e5 * torch.exp(-9.81 * eb.cell_centroid[0] / rt)
+    u, v, pi = 11.0, -7.0, 12.0
+    w = torch.zeros_like(block.buffer("hydro.D"))
+    w[snapy.kIDN], w[snapy.kIPR] = base / rt, base + pi
+    w[snapy.kIV2], w[snapy.kIV3] = u, v
+    fields, _ = block.initialize({"hydro_w": w})
+
+    # Each horizontal triangle has two equal shallow depths a and a deeper
+    # vertex a+d. The deep vertex's barycentric coordinate has moments
+    # E[lambda^k] = 2/((k+1)(k+2)).
+    i = int(torch.searchsorted(z, 37.0)) - 1
+    a = (z[i + 1] - height[k, j]).item()
+    d = (height[k, j] - height[k, j + 1]).item()
+    depth = a + d / 3
+    depth2 = a**2 + 2 * a * d / 3 + d**2 / 6
+    depth3 = a**3 + a**2 * d + a * d**2 / 2 + d**3 / 10
+    dz = (z[i + 2] - z[i + 1]).item()
+    m1, n1 = depth2 / (2 * depth), depth3 / (3 * depth)
+    m2, n2 = depth + dz / 2, depth2 + dz * depth + dz**2 / 3
+    length = (n2 * m1 - n1 * m2) / (n2 - n1)
+    mean_height = z[i + 1].item() - depth
+    rho = 1e5 * math.exp(-9.81 * mean_height / rt) / rt
+    expected = pi + length * rho * 2 * u * v * hxy
+    recovered = wall_pressure_from_budget(block, fields, z, rt, k, j, mean_height)
+    print(f"saddle wall perturbation={recovered:.10f} Pa, expected={expected:.10f} Pa")
+    assert abs(recovered - expected) < 1e-7
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         for moving in (False, True):
             check(Path(directory), moving)
+            check(Path(directory), moving, height_field=True)
+        for curvature in (0.0, 0.00002):
+            check_wall_pressure(Path(directory), curvature)
+        check_saddle(Path(directory))

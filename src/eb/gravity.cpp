@@ -12,19 +12,22 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
   auto eos = b.phydro->peos;
   auto th = eos->options->thermo();
   g = b.phydro->options->grav()->grav1();
-  const double rt = eos->gas_constant_dry() * th->Tref(), p0 = th->Pref();
+  rt = eos->gas_constant_dry() * th->Tref();
+  pref = th->Pref();
+  if (eb.height.defined())
+    topography = std::make_shared<HeightGraphPressure>(b);
   double z0 = c->options->global_x1min();
   phi = -g * (eb.cell_centroid[0] - z0);
   sigma = (-phi / rt).exp();
-  rho0 = (p0 / rt) * sigma;
-  energy0 = (p0 / (eos->options->gammad() - 1.)) * sigma;
+  rho0 = (pref / rt) * sigma;
+  energy0 = (pref / (eos->options->gammad() - 1.)) * sigma;
   wall_sigma = (g * (eb.wall_centroid[0] - z0) / rt).exp();
   auto volume = c->cell_volume().reshape_as(phi);
   auto inv =
       torch::where(volume > 0., 1. / torch::where(volume > 0., volume, 1.), 0.);
   // The discrete surface integral of reference pressure must cancel the
   // corresponding Riemann and wall fluxes, including on inclined cut cells.
-  force0 = p0 * wall_sigma * eb.wall_area_vector;
+  force0 = pref * wall_sigma * eb.wall_area_vector;
   std::array<Tensor, 3> areas{c->face_area1(), c->face_area2(),
                               c->face_area3()};
   for (int d = 0; d < 3; ++d) {
@@ -34,7 +37,7 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
     face_sigma[d] = scale.narrow(ax, 0, n);
     if (n == 1) continue;
     auto lo = areas[d].narrow(ax, 0, n), hi = areas[d].narrow(ax, 1, n);
-    force0[d].add_(p0 * (hi * scale.narrow(ax, 1, n) - lo * face_sigma[d]));
+    force0[d].add_(pref * (hi * scale.narrow(ax, 1, n) - lo * face_sigma[d]));
     // A shared mass flux carries potential energy at the open-face centroid.
     // Subtracting phi_cell times its mass tendency gives the gas-energy work.
     work_low[d] = inv * lo * (phi - pf.narrow(ax, 0, n));

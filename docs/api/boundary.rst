@@ -36,6 +36,16 @@ extrude the level set through both vertices of the inactive axis.
    geometry = snapy.EmbeddedBoundaryGeometry.from_level_set(phi, x, y, z)
    block.set_embedded_boundary(geometry)
 
+For Cartesian terrain beneath a height graph, use
+``from_height_field(height, x1f, x2f, x3f)``. Here x1 is vertical and
+``height[k, j]`` is the elevation at horizontal vertex ``(x2f[j], x3f[k])``.
+With dry vertical gravity, the solver reconstructs the pressure perturbation
+at the wall from two fluid-volume averages and the normal momentum equation.
+The wall acceleration includes the local terrain curvature and horizontal
+wind. Where the upper fluid stencil is unavailable or the reconstructed
+state is inadmissible, the solver uses its limited wall reconstruction.
+Restart files preserve the height graph.
+
 Alternatively, use ``from_metrics`` with the fluid volume fraction, fluid
 centroid, three staggered face fractions and centroids, outward wall area
 vector, wall centroid, and the three coordinate face arrays. Centroids are in
@@ -79,8 +89,11 @@ schemes 1 and 9, HLLC or LMARS wall pressure, and a single block through the
 resolved vertical direction with reflecting ends. See the column and wall
 settings in :doc:`../user_guide/configuration`. Mapped embedded boundaries
 require explicit transport. Both use total-state dynamics with the
-ideal-gas, ideal-moist, or moist-mixture EOS. Nonzero gravity and diffusion
-require wall-specific energy or diffusive fluxes and are rejected at setup. Assign
+ideal-gas, ideal-moist, or moist-mixture EOS. Experimental vertical gravity is available for explicit Cartesian FP64 dry
+ideal-gas dynamics with a positive isothermal reference state, second-order
+conversion, and both flux covariance options disabled. It requires a resolved,
+nonperiodic vertical direction and zero passive scalars. Embedded diffusive
+fluxes remain unsupported. Assign
 geometry to every block of a decomposed mesh, including blocks containing
 only fluid. Restarts store geometry and resume the accepted state. Input
 decks and checkpoints containing the former Boolean solid mask must be

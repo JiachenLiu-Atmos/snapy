@@ -45,6 +45,13 @@ struct EBGeometry {
                                    const torch::Tensor& x2f,
                                    const torch::Tensor& x3f);
 
+  // Optional nodal heights [x3f,x2f] for a solid x1 <= height(x2,x3).
+  torch::Tensor height;
+  static EBGeometry from_height_field(const torch::Tensor& height,
+                                      const torch::Tensor& x1f,
+                                      const torch::Tensor& x2f,
+                                      const torch::Tensor& x3f);
+
   // Physical centroids and outward wall area vectors. Each geometric face
   // has one shared entry, including the two ends of a coordinate axis.
   static EBGeometry from_metrics(

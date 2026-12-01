@@ -65,6 +65,10 @@ class EmbeddedBoundaryGeometry:
     wall_centroid: torch.Tensor
     flags: torch.Tensor
     @staticmethod
+    def from_height_field(height: torch.Tensor, x1f: torch.Tensor, x2f: torch.Tensor, x3f: torch.Tensor) -> "EmbeddedBoundaryGeometry":
+        """Solid below nodal x1 heights with shape [len(x3f), len(x2f)]."""
+        ...
+    @staticmethod
     def from_level_set(phi: torch.Tensor, x1f: torch.Tensor, x2f: torch.Tensor, x3f: torch.Tensor) -> "EmbeddedBoundaryGeometry": ...
     @staticmethod
     def from_metrics(volume_fraction: torch.Tensor, cell_centroid: torch.Tensor,

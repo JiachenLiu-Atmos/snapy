@@ -28,6 +28,7 @@ class CutCellReconstruction {
                         bool velocity = false);
   torch::Tensor faces(torch::Tensor const& regular, int dim, int width) const;
   torch::Tensor wall_state() const;
+  torch::Tensor wall_gradient(int row, const torch::Tensor& cells) const;
   torch::Tensor irregular_faces(int dim, int width) const;
 
  private:

@@ -390,6 +390,15 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
                                          g.wall_area_vector, g.wall_centroid,
                                          c->x1f, c->x2f, c->x3f))
           .to(c->x1f.device()));
+  if (g.height.defined()) {
+    TORCH_CHECK(!sphere && g.height.dim() == 2 &&
+                    g.height.size(0) == c->x3f.numel() &&
+                    g.height.size(1) == c->x2f.numel() &&
+                    g.height.is_floating_point() &&
+                    g.height.isfinite().all().item<bool>(),
+                "invalid Cartesian topographic heights");
+    next->height = g.height.to(c->x1f.options()).clone();
+  }
   for (int d = 0; d < 3; ++d) {
     if (disabled[d] || next->volume_fraction.size(-1 - d) == 1) {
       auto af = next->face_fraction[d];
@@ -453,6 +462,7 @@ void MeshBlockImpl::write_eb_restart(Variables& data) const {
   if (g.panel >= 0) data["eb.panel"] = torch::tensor(g.panel, torch::kInt64);
   data["eb.cell_centroid"] = g.cell_centroid.cpu();
   data["eb.wall_area_vector"] = g.wall_area_vector.cpu();
+  if (g.height.defined()) data["eb.height"] = g.height.cpu();
   data["eb.wall_centroid"] = g.wall_centroid.cpu();
   for (int d = 0; d < 3; ++d) {
     auto i = std::to_string(d + 1);
@@ -473,6 +483,7 @@ void MeshBlockImpl::read_eb_restart(Variables const& data) {
   }
   EBGeometry g;
   if (data.count("eb.panel")) g.panel = data.at("eb.panel").item<int>();
+  if (data.count("eb.height")) g.height = data.at("eb.height");
   g.volume_fraction = data.at("eb.volume_fraction");
   g.cell_centroid = data.at("eb.cell_centroid");
   g.wall_area_vector = data.at("eb.wall_area_vector");

@@ -49,6 +49,9 @@ void bind_bc(py::module& m) {
       .def_readonly("background_face_area",
                     &snap::EBGeometry::background_face_area)
       .def_readonly("face_area_vector", &snap::EBGeometry::face_area_vector)
+      .def_static("from_height_field", &snap::EBGeometry::from_height_field,
+                  py::arg("height"), py::arg("x1f"), py::arg("x2f"),
+                  py::arg("x3f"))
       .def_static("from_level_set", &snap::EBGeometry::from_level_set,
                   py::arg("phi"), py::arg("x1f"), py::arg("x2f"),
                   py::arg("x3f"))

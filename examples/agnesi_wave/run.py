@@ -43,9 +43,9 @@ def main():
     block = snapy.MeshBlock(opts)
     coord = block.module("coord")
     z, x, y = [coord.buffer(f"x{i}f") for i in (1, 2, 3)]
-    _, xx, zz = torch.meshgrid(y, x, z, indexing="ij")
-    terrain = snapy.EmbeddedBoundaryGeometry.from_level_set(
-        zz - args.height / (1.0 + (xx / 10000.0) ** 2), z, x, y
+    _, xx = torch.meshgrid(y, x, indexing="ij")
+    terrain = snapy.EmbeddedBoundaryGeometry.from_height_field(
+        args.height / (1.0 + (xx / 10000.0) ** 2), z, x, y
     )
     block.set_embedded_boundary(terrain)
     interior = block.part((0, 0, 0), False)[1:]

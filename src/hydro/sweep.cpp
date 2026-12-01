@@ -162,6 +162,14 @@ torch::Tensor CutCellReconstruction::irregular_faces(int dim, int width) const {
   return use;
 }
 
+torch::Tensor CutCellReconstruction::wall_gradient(
+    int row, const torch::Tensor& cells) const {
+  // Every active Cartesian wall cell belongs to the sorted reconstruction
+  // stencil.
+  return _gradient[row].index_select(
+      1, torch::searchsorted(_stencil->cells, cells));
+}
+
 torch::Tensor CutCellReconstruction::wall_state() const {
   return _mapped ? _mapped->wall() : evaluate(_geometry.wall_centroid);
 }
