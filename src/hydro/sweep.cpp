@@ -22,6 +22,7 @@ namespace snap {
 struct CutCellStencil {
   torch::Tensor cells, positions;
   std::vector<torch::Tensor> neighbours, coefficients;
+  std::vector<torch::Tensor> face_offsets;
   int width;
 
   CutCellStencil(EBGeometry const& g, torch::Tensor const& state, int w)
@@ -39,11 +40,18 @@ struct CutCellStencil {
     auto ids = torch::arange(irregular.numel(), cells.options())
                    .reshape(irregular.sizes());
     auto matrix = torch::zeros({cells.numel(), 3, 3}, x.options());
+    auto add_face = [&](torch::Tensor const& centroid,
+                        torch::Tensor const& active) {
+      auto dx = centroid.flatten(1).index_select(1, cells) - positions;
+      auto mask = active.flatten().index_select(0, cells);
+      face_offsets.push_back(torch::where(mask, dx, 0.).to(state.options()));
+    };
     for (int d = 0; d < 3; ++d) {
       int axis = 2 - d, n = irregular.size(axis);
       if (n == 1) continue;
       for (int step : {-1, 1}) {
         auto open = g.face_fraction[d].narrow(axis, step > 0, n) > 0.;
+        add_face(g.face_centroid[d].narrow(axis + 1, step > 0, n), open);
         open.select(axis, step > 0 ? n - 1 : 0).fill_(false);
         auto neighbour = torch::where(open, ids.roll(-step, axis), ids)
                              .flatten()
@@ -56,6 +64,7 @@ struct CutCellStencil {
         neighbours.push_back(neighbour);
       }
     }
+    add_face(g.wall_centroid, g.flags.eq(1));
     // A missing direction (including a degenerate axis) has zero slope.
     auto inverse = torch::linalg_pinv(matrix, 1.e-12, true);
     for (auto& c : coefficients)
@@ -87,6 +96,22 @@ CutCellReconstruction::CutCellReconstruction(EBGeometry const& geometry,
     _gradient.add_((neighbour - _packed).unsqueeze(1) *
                    cached->coefficients[i]);
   }
+  // Limit the gradient once per cell and component (Barth-Jespersen).
+  // Clipping faces separately lets an outgoing face export high-pressure
+  // gas even when the donor is at a local pressure minimum.
+  auto rise = torch::zeros_like(_packed), fall = torch::zeros_like(_packed);
+  for (auto const& dx : cached->face_offsets) {
+    auto delta = (_gradient * dx).sum(1);
+    rise = torch::maximum(rise, delta);
+    fall = torch::maximum(fall, -delta);
+  }
+  auto limit = [](torch::Tensor const& peak, torch::Tensor const& room) {
+    auto exceeds = peak > room;
+    return torch::where(exceeds, room / torch::where(exceeds, peak, 1.), 1.);
+  };
+  auto factor = torch::minimum(limit(rise, _upper - _packed),
+                               limit(fall, _packed - _lower));
+  _gradient.mul_(factor.unsqueeze(1));
 }
 
 torch::Tensor CutCellReconstruction::evaluate(
