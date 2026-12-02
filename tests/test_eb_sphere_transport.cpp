@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdlib>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <snap/coord/cubed_sphere_utils.hpp>
 #include <snap/eb/geometry.hpp>
 #include <snap/eb/sphere_transport.hpp>
@@ -9,29 +13,52 @@
 namespace {
 using namespace snap;
 
+// Nodal level set phi(r, unit direction); phi > 0 is fluid.
+using SphereLevel = std::function<double(double, const Vec3&)>;
+double plane_level(double, const Vec3& unit) {
+  return unit.x - unit.y + 0.12 * unit.z - 0.075;
+}
+
+torch::Tensor nodal_phi(const CoordinateImpl& c, int panel,
+                        const SphereLevel& level) {
+  auto phi = torch::empty({c.x3f.numel(), c.x2f.numel(), c.x1f.numel()},
+                          torch::kFloat64);
+  auto values = phi.accessor<double, 3>();
+  for (int k = 0; k < phi.size(0); ++k)
+    for (int j = 0; j < phi.size(1); ++j) {
+      auto unit = cs_ab_to_xyz(CS_FACE_NAMES[panel], c.x2f[j].item<double>(),
+                               c.x3f[k].item<double>());
+      for (int i = 0; i < phi.size(2); ++i)
+        values[k][j][i] = level(c.x1f[i].item<double>(), unit);
+    }
+  return phi;
+}
+// A low ridge peaked at the cube corner (1,1,1)/sqrt(3). Its base sits vf/3
+// below the first radial face, so bottom-layer cut cells and their side
+// faces are open by only ~vf.
+SphereLevel ridge(double vf, double amp) {
+  return [vf, amp](double r, const Vec3& x) {
+    const double s = std::sqrt(1. / 3);
+    double d2 = (x.x - s) * (x.x - s) + (x.y - s) * (x.y - s) +
+                (x.z - s) * (x.z - s);
+    return r - (10.3333 - vf / 3 + amp / 3 * std::exp(-d2 / (0.283 * 0.283)));
+  };
+}
+
 struct SphereRun {
   Mesh m;
   MeshVariables vars;
   std::vector<torch::Tensor> initial, initial_tracer;
   explicit SphereRun(int split, bool quiet, bool one_layer = false,
-                     bool moving = false)
+                     bool moving = false, SphereLevel level = plane_level)
       : m(make(split, one_layer)) {
     for (auto& block : m->blocks) {
       auto c = block->pcoord;
       auto l = block->get_layout();
       int p = std::get<2>(l->loc_of(l->options->rank()));
-      auto phi = torch::empty({c->x3f.numel(), c->x2f.numel(), c->x1f.numel()},
-                              torch::kFloat64);
-      auto values = phi.accessor<double, 3>();
-      for (int k = 0; k < phi.size(0); ++k)
-        for (int j = 0; j < phi.size(1); ++j) {
-          auto unit = cs_ab_to_xyz(CS_FACE_NAMES[p], c->x2f[j].item<double>(),
-                                   c->x3f[k].item<double>());
-          for (int i = 0; i < phi.size(2); ++i)
-            values[k][j][i] = unit.x - unit.y + 0.12 * unit.z - 0.075;
-        }
-      auto g = EBGeometry::from_cubed_sphere_level_set(phi, c->x1f, c->x2f,
-                                                       c->x3f, p);
+      auto g = EBGeometry::from_cubed_sphere_level_set(nodal_phi(*c, p, level),
+                                                       c->x1f, c->x2f, c->x3f,
+                                                       p);
       block->set_embedded_boundary(g);
       auto w = torch::zeros_like(block->phydro->named_buffers()["D"]);
       w[IDN].fill_(1.);
@@ -210,6 +237,72 @@ TEST(SphereEmbeddedTransport,
                                 1e-10, 1e-10));
   }
 }
+// The ridge leaves ~1e-3 fluid slivers whose side faces carry round-off of
+// order eps times the full face area, not the clipped area (snapy #376 F3b).
+TEST(SphereEmbeddedTransport, near_degenerate_ridge_accepts_face_metrics) {
+  for (auto [vf, amp] : {std::pair{1e-3, 0.3}, std::pair{2e-3, 0.001}}) {
+    SCOPED_TRACE("vf=" + std::to_string(vf) + " amp=" + std::to_string(amp));
+    std::unique_ptr<SphereRun> run;
+    ASSERT_NO_THROW(run = std::make_unique<SphereRun>(1, false, false, false,
+                                                      ridge(vf, amp)));
+    double sliver = 1.;
+    for (auto& b : run->m->blocks) {
+      auto f = b->eb_geometry()->volume_fraction;
+      auto cut = f.masked_select(f > 0);
+      sliver = std::min(sliver, cut.min().item<double>());
+    }
+    EXPECT_LT(sliver, 1e-2);  // the deck really is near-degenerate
+    auto dt = run->m->max_time_step(run->vars);
+    for (int step = 0; step < 3; ++step) run->advance(dt);
+    EXPECT_TRUE(torch::allclose(run->budgets(false), run->budgets(true),
+                                1e-12, 1e-12));
+  }
+}
+
+// The unperturbed sliver geometry is accepted, but the same face vector
+// rotated by 1000x the full-face tolerance (length kept) is still rejected.
+TEST(SphereEmbeddedTransport, rotated_sliver_face_vector_is_rejected) {
+  auto mesh = SphereRun::make(1, false);
+  auto b = mesh->blocks.front();
+  auto l = b->get_layout();
+  int p = std::get<2>(l->loc_of(l->options->rank()));
+  auto c = b->pcoord;
+  auto g = EBGeometry::from_cubed_sphere_level_set(
+      nodal_phi(*c, p, ridge(1e-3, 0.3)), c->x1f, c->x2f, c->x3f, p);
+  auto f = g.face_fraction[1].reshape(-1);
+  auto j = torch::where(f > 0, f, 2.).argmin().item<int64_t>();
+  double fj = f[j].item<double>(),
+         full = g.background_face_area[1].reshape(-1)[j].item<double>();
+  ASSERT_GT(fj, 0.);
+  ASSERT_LT(fj, 1e-2);
+  auto accept = [&](const std::array<torch::Tensor, 3>& face) {
+    return EBGeometry::from_cubed_sphere_metrics(
+        g.volume_fraction, g.cell_centroid, g.face_fraction, g.face_centroid,
+        face, g.wall_area_vector, g.wall_centroid, c->x1f, c->x2f, c->x3f, p);
+  };
+  ASSERT_NO_THROW(accept(g.face_area_vector));
+  auto av = g.face_area_vector[1].clone();
+  auto v = av.view({3, -1}).select(1, j);
+  auto e = torch::zeros({3}, v.options());
+  e[v.abs().argmin()] = 1.;
+  auto perp = torch::linalg_cross(v, e);
+  perp /= perp.norm();
+  double vn = v.norm().item<double>(),
+         delta = 1e3 * 256 * std::numeric_limits<double>::epsilon() * full / vn;
+  v.copy_(std::cos(delta) * v + std::sin(delta) * vn * perp);
+  auto face = g.face_area_vector;
+  face[1] = av;
+  try {
+    accept(face);
+    ADD_FAILURE() << "accepted a rotated face vector (f=" << fj << ")";
+  } catch (const c10::Error& err) {
+    EXPECT_NE(std::string(err.what()).find(
+                  "face vector inconsistent with face metric"),
+              std::string::npos)
+        << err.what();
+  }
+}
+
 TEST(SphereEmbeddedTransport, owner_graph_agrees_after_panel_subdivision) {
   const char* reference = std::getenv("SNAPY_SPHERE_REFERENCE");
   const char* world = std::getenv("WORLD_SIZE");
