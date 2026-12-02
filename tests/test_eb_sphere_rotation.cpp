@@ -137,8 +137,8 @@ TEST(SphereEmbeddedTransport,
   RotatedRun reference(kIdentity), about_z(kRotZ), about_x(kRotX);
   for (auto* run : {&reference, &about_z, &about_x}) run->advance(0.03);
   auto ref = reference.owned();
-  for (auto [name, run, r] : {std::tuple{"z", &about_z, kRotZ},
-                              std::tuple{"x", &about_x, kRotX}}) {
+  for (auto [name, run, r] :
+       {std::tuple{"z", &about_z, kRotZ}, std::tuple{"x", &about_x, kRotX}}) {
     int cut = 0;
     double worst = mismatch(ref, run->owned(), r, cut);
     EXPECT_EQ(cut, 210) << name;

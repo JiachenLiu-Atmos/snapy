@@ -94,8 +94,8 @@ struct SlopedFloor {
       auto b = m->blocks[i];
       auto active = b->part({0, 0, 0}, PartOptions().exterior(false));
       auto fluid = b->eb_geometry()->volume_fraction.gt(0.).unsqueeze(0);
-      auto mom = (vars[i].at("hydro_u").narrow(0, IVX, 3).abs() * fluid)
-                     .index(active);
+      auto mom =
+          (vars[i].at("hydro_u").narrow(0, IVX, 3).abs() * fluid).index(active);
       mx = std::max(mx, mom.max().item<double>());
     }
     return mx;
