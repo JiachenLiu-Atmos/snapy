@@ -19,13 +19,22 @@ namespace snap {
 // polyhedra. Store only fluid cells whose reconstructed states can replace a
 // regular face stencil. For a closed face the neighbour index is the cell
 // itself, which also excludes that neighbour from the local extrema.
+//
+// The fit measures centroid offsets in units of the cell widths. On a
+// stretched grid (dx2 = 16 dx1, say) the fluid centroid of an x1 neighbour
+// can sit a small fraction of dx2 away along x2. Weighted by the physical
+// distance, that neighbour would then set the x2 slope by itself, and the
+// slope extrapolated across the cell to an open x2 face made a mode of the
+// cells beside a mirror face grow from round-off. On a uniform grid the
+// scaling leaves the fit unchanged.
 struct CutCellStencil {
   torch::Tensor cells, positions;
   std::vector<torch::Tensor> neighbours, coefficients;
   std::vector<torch::Tensor> face_offsets;
   int width;
 
-  CutCellStencil(EBGeometry const& g, torch::Tensor const& state, int w)
+  CutCellStencil(EBGeometry const& g, torch::Tensor const& state, int w,
+                 std::array<torch::Tensor, 3> const& cell_width)
       : width(w) {
     auto irregular = g.flags.ne(0);
     auto affected = irregular.clone();
@@ -39,6 +48,22 @@ struct CutCellStencil {
     positions = x.index_select(1, cells);
     auto ids = torch::arange(irregular.numel(), cells.options())
                    .reshape(irregular.sizes());
+    // [3, cells]: the width of each stored cell along x1, x2, x3
+    auto h = torch::ones_like(positions);
+    for (int d = 0; d < 3; ++d) {
+      int axis = 2 - d;
+      if (irregular.size(axis) == 1 || !cell_width[d].defined()) continue;
+      TORCH_CHECK(cell_width[d].numel() == irregular.size(axis),
+                  "cut-cell widths do not match the geometry along x", d + 1);
+      std::vector<int64_t> shape(3, 1);
+      shape[axis] = -1;
+      h[d] = cell_width[d]
+                 .to(x.options())
+                 .view(shape)
+                 .expand(irregular.sizes())
+                 .reshape(-1)
+                 .index_select(0, cells);
+    }
     auto matrix = torch::zeros({cells.numel(), 3, 3}, x.options());
     auto add_face = [&](torch::Tensor const& centroid,
                         torch::Tensor const& active) {
@@ -56,7 +81,7 @@ struct CutCellStencil {
         auto neighbour = torch::where(open, ids.roll(-step, axis), ids)
                              .flatten()
                              .index_select(0, cells);
-        auto dx = (x.index_select(1, neighbour) - positions).t();
+        auto dx = ((x.index_select(1, neighbour) - positions) / h).t();
         auto dist2 = dx.square().sum(1, true);
         auto weighted = dx / torch::where(dist2 > 0., dist2, 1.);
         matrix.add_(weighted.unsqueeze(-1) * dx.unsqueeze(-2));
@@ -67,14 +92,15 @@ struct CutCellStencil {
     add_face(g.wall_centroid, g.flags.eq(1));
     // A missing direction (including a degenerate axis) has zero slope.
     auto inverse = torch::linalg_pinv(matrix, 1.e-12, true);
+    // Back from slopes per cell width to slopes per unit length.
     for (auto& c : coefficients)
-      c = torch::matmul(inverse, c).squeeze(-1).t().to(state.options());
+      c = (torch::matmul(inverse, c).squeeze(-1).t() / h).to(state.options());
   }
 };
 
-CutCellReconstruction::CutCellReconstruction(EBGeometry const& geometry,
-                                             torch::Tensor const& state,
-                                             int width)
+CutCellReconstruction::CutCellReconstruction(
+    EBGeometry const& geometry, torch::Tensor const& state, int width,
+    std::array<torch::Tensor, 3> const& cell_width)
     : _geometry(geometry), _state(state) {
   auto& cached = geometry.reconstruction_stencil;
   // EBGeometry::to and set_embedded_boundary install fresh geometry objects.
@@ -82,7 +108,8 @@ CutCellReconstruction::CutCellReconstruction(EBGeometry const& geometry,
       cached->cells.device() != state.device() ||
       (!cached->coefficients.empty() &&
        cached->coefficients.front().scalar_type() != state.scalar_type()))
-    cached = std::make_shared<CutCellStencil>(geometry, state, width);
+    cached =
+        std::make_shared<CutCellStencil>(geometry, state, width, cell_width);
   _stencil = cached;
   auto flat = state.flatten(1);
   _packed = flat.index_select(1, cached->cells);
