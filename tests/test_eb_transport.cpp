@@ -288,3 +288,54 @@ TEST(EmbeddedBoundary, oblique_wall_meets_reflecting_box_faces) {
   EXPECT_LE(oblique.momentum3, tol) << "30 degree wall, minimum cut vf 1e-2";
   EXPECT_LE(oblique.mass, tol) << "30 degree wall, minimum cut vf 1e-2";
 }
+
+namespace {
+// The reflecting box of test_eb_transport.yaml stretched to x2max = 16
+// (dx2 = 16 dx1), at rest (rho = p = 1, tracer 0.2), with the tilted slab
+// 0.39 < x1 + 0.14 x2 < 0.62 as solid. The slab meets the reflecting x1-inner
+// and x2-inner faces. Returns the largest momentum component over owned fluid
+// cells after `steps` RK3 steps at the CFL time step.
+double stretched_slab_rest_momentum(std::string const &solver, int steps) {
+  auto b = MeshBlockOptionsImpl::from_yaml("test_eb_transport.yaml");
+  b->hydro()->riemann()->type(solver);
+  b->coord()->x2max(16.).global_x2max(16.);
+  auto opts = MeshOptionsImpl::create();
+  opts->block(b);
+  auto m = Mesh(opts);
+  auto block = m->blocks[0];
+  auto c = block->pcoord;
+  auto nodes = torch::meshgrid({c->x3f, c->x2f, c->x1f}, "ij");
+  auto s = nodes[2] + 0.14 * nodes[1];
+  block->set_embedded_boundary(EBGeometry::from_level_set(
+      (s - 0.39) * (s - 0.62), c->x1f, c->x2f, c->x3f));
+  auto w = torch::zeros({5, c->x3v.size(0), c->x2v.size(0), c->x1v.size(0)},
+                        c->x1v.options());
+  w[IDN].fill_(1.);
+  w[IPR].fill_(1.);
+  MeshVariables v{{{"hydro_w", w},
+                   {"scalar_r", torch::full_like(w.narrow(0, 0, 1), 0.2)}}};
+  m->initialize(v);
+  double dt = m->max_time_step(v);
+  for (int n = 0; n < steps; ++n)
+    for (size_t stage = 0; stage < block->pintg->stages.size(); ++stage)
+      m->forward(v, dt, stage);
+  auto interior = block->part({0, 0, 0}, PartOptions().exterior(false));
+  auto fluid = block->eb_geometry()->volume_fraction.gt(0.).unsqueeze(0);
+  auto momentum = v[0].at("hydro_u").narrow(0, IVX, 3).abs() * fluid;
+  return momentum.index(interior).max().item<double>();
+}
+}  // namespace
+
+// A rest state must stay at rest. Where the slab meets the reflecting x2-inner
+// face, the mirrored ghost cells make the first fluid row see its own mirror
+// image across an open face. On these 1/16 x 1 cells the cut-cell slopes there
+// grew a momentum mode from round-off at 1.15 per unit time (1e-11 after 600
+// steps, t = 9.5). The same slab on 8e31ead9, without mirrored ghosts, stays at
+// 2e-15 (hllc) and 6e-15 (lmars) over those steps; 1e-13 separates both by an
+// order of magnitude or more.
+TEST(EmbeddedBoundary, stretched_slab_at_reflecting_face_stays_at_rest) {
+  constexpr int steps = 600;
+  constexpr double tol = 1.e-13;
+  for (auto solver : {"hllc", "lmars"})
+    EXPECT_LE(stretched_slab_rest_momentum(solver, steps), tol) << solver;
+}
