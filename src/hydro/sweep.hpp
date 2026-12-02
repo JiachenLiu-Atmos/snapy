@@ -1,6 +1,7 @@
 #pragma once
 
 // C/C++
+#include <array>
 #include <functional>
 #include <map>
 #include <string>
@@ -21,10 +22,14 @@ class SphereReconstruction;
 
 // Linear reconstruction on physically connected volume centroids. Only faces
 // whose ordinary stencil intersects the embedded wall use this reconstruction.
+// `cell_width` holds the cell widths along x1, x2, x3 (dx1f, dx2f, dx3f); the
+// least-squares fit measures centroid offsets in these units.
 class CutCellReconstruction {
  public:
   CutCellReconstruction(EBGeometry const& geometry, torch::Tensor const& state,
-                        int width, const MeshBlockImpl* sphere_block = nullptr,
+                        int width,
+                        std::array<torch::Tensor, 3> const& cell_width,
+                        const MeshBlockImpl* sphere_block = nullptr,
                         bool velocity = false);
   torch::Tensor faces(torch::Tensor const& regular, int dim, int width) const;
   torch::Tensor wall_state() const;
