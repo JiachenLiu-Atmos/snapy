@@ -27,7 +27,8 @@ constexpr int kNx1 = 16, kNghost = 3;
 constexpr double kX1min = 0., kX1max = 16.;
 enum { DIM1 = 3, DIM2 = 2 };
 std::string deck(std::string const& cells_extra,
-                 std::string const& geom_extra = "") {
+                 std::string const& geom_extra = "",
+                 char const* scheme = "weno5") {
   char buf[2048];
   std::snprintf(buf, sizeof(buf), R"(
 geometry:
@@ -40,14 +41,14 @@ geometry:
     gammad: 1.4
     weight: 8.31446
   reconstruct:
-    vertical: {type: weno5, scale: false, shock: false}
-    horizontal: {type: weno5, scale: false, shock: false}
+    vertical: {type: %s, scale: false, shock: false}
+    horizontal: {type: %s, scale: false, shock: false}
   riemann-solver:
     type: lmars
 scalar:
   nvar: 1
   names: [tracer]
-  reconstruct: {type: weno5, shock: false}
+  reconstruct: {type: %s, shock: false}
 integration:
   type: rk3
   cfl: 0.4
@@ -61,7 +62,7 @@ boundary-condition:
     x3-outer: periodic
 )",
                 kX1min, kX1max, kNx1, kNghost, cells_extra.c_str(),
-                geom_extra.c_str());
+                geom_extra.c_str(), scheme, scheme, scheme);
   return buf;
 }
 Mesh make_mesh(std::string const& config) {
@@ -91,12 +92,13 @@ std::string face_list(double q) {
 }
 using Tables = std::pair<torch::Tensor, torch::Tensor>;
 Tables installed(Interp const& p) {
-  bool rows = p->scheme == Scheme::weno5 || p->scheme == Scheme::cp5;
-  EXPECT_TRUE(rows) << "a weno5 deck holds weno5 + cp5";
+  bool rows = p->scheme == Scheme::weno5 || p->scheme == Scheme::wenoz ||
+              p->scheme == Scheme::cp5;
+  EXPECT_TRUE(rows) << "unexpected fifth-order interpolation scheme";
   return rows ? Tables{p->cm_x1, p->cp_x1} : Tables{};
 }
 Tables from_faces(Interp const& p, torch::Tensor const& x1f) {
-  return p->scheme == Scheme::weno5 ? weno5_x1_coeffs(x1f) : cp5_x1_coeffs(x1f);
+  return p->scheme == Scheme::cp5 ? cp5_x1_coeffs(x1f) : weno5_x1_coeffs(x1f);
 }
 void expect_faces_installed(ReconstructImpl const& recon,
                             torch::Tensor const& x1f) {
@@ -162,9 +164,9 @@ TEST(DeckX1Wiring, face_list_deck_installs_the_block_faces_on_recon1) {
   check_stretched(deck("", face_list(1.05)));
 }
 
-// a weno5 deck on a spherical-polar x1 in [1, 2] with nx1 cells
-Mesh spherical_mesh(int nx1) {
-  auto config = deck("");
+// A spherical-polar x1 in [1, 2] with nx1 cells.
+Mesh spherical_mesh(int nx1, char const* scheme = "weno5") {
+  auto config = deck("", "", scheme);
   for (auto [from, to] : {std::pair<std::string, std::string>{
                               "type: cartesian", "type: spherical-polar"},
                           {"x1min: 0, x1max: 16", "x1min: 1, x1max: 2"},
@@ -190,16 +192,21 @@ torch::Tensor r3_table(torch::Tensor const& r, int ng) {
 // test_deck_x1_wiring_x1_centroid); hydro's are too without it, and with it
 // hydro reconstructs plain means and holds none
 TEST(DeckX1Wiring, spherical_scalar_x1_faces_keep_the_r3_table) {
-  auto mesh = spherical_mesh(16);
-  auto pmb = mesh->blocks.front();
-  ASSERT_EQ(pmb->pcoord->options->type(), "spherical-polar");
-  auto v = r3_table(pmb->pcoord->x1f, pmb->pcoord->options->nghost());
-  expect_faces_installed(*scalar_x1(pmb->pscalar), v);
-  if (x1_centroid_exact_enabled())
-    expect_no_faces(*pmb->phydro->precon1, "hydro x1 on plain means");
-  else
-    expect_faces_installed(*pmb->phydro->precon1, v);
-  expect_forward_runs(pmb);
+  for (auto scheme : {"weno5", "wenoz"}) {
+    SCOPED_TRACE(scheme);
+    auto mesh = spherical_mesh(16, scheme);
+    auto pmb = mesh->blocks.front();
+    ASSERT_EQ(pmb->pcoord->options->type(), "spherical-polar");
+    EXPECT_EQ(pmb->phydro->precon1->pinterp1->scheme, parse_scheme(scheme));
+    EXPECT_EQ(pmb->phydro->precon1->pinterp2->scheme, Scheme::cp5);
+    auto v = r3_table(pmb->pcoord->x1f, pmb->pcoord->options->nghost());
+    expect_faces_installed(*scalar_x1(pmb->pscalar), v);
+    if (x1_centroid_exact_enabled())
+      expect_no_faces(*pmb->phydro->precon1, "hydro x1 on plain means");
+    else
+      expect_faces_installed(*pmb->phydro->precon1, v);
+    expect_forward_runs(pmb);
+  }
 }
 
 // Jiheng's probe: cells holding the r^2 dr averages of e^r on a

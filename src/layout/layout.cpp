@@ -694,6 +694,20 @@ void LayoutImpl::exchange_remote(MeshBlockImpl const* pmb,
               "[Layout:exchange_remote] remote communication requires an "
               "initialized process group");
 
+  // P1: a capture's warm-ups and capture pass reach no other rank (it meets
+  // this one once per stage, at the replay): the ghosts they fill are thrown
+  // away, so they take this block's own packed cells, which are valid states
+  if (in_capture_rehearsal()) {
+    // only inside a cut: a captured local copy would never reach the rank
+    refuse_in_segment_capture("an exchange with another rank");
+    for (auto const& op : remote_ops) {
+      auto const& sends = pmb->send_bufs[op.buffer_id];
+      auto const& recvs = pmb->recv_bufs[op.buffer_id];
+      for (size_t n = 0; n < sends.size(); ++n) recvs[n].copy_(sends[n]);
+    }
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(g_process_comm_mutex);
   bool coalescing = comm->supports_coalescing();
   if (coalescing) {

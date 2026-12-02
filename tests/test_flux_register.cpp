@@ -103,6 +103,86 @@ TEST(RegisterMonitor, census_counts_minima_and_retry_flags) {
             std::numeric_limits<double>::infinity());
 }
 
+TEST(RegisterMonitor, strided_masks_use_one_pending_count_per_post) {
+  RegisterRequest req;
+  req.counters = {"a", "b"};
+  RegisterMonitor monitor;
+  monitor.reset(req);
+  auto mask = torch::zeros({128, 4}, torch::kBool);
+  mask.select(1, 1).fill_(true);
+  monitor.count("b", mask.slice(1, 1, 3));
+  monitor.count("a", torch::tensor({1.9, -0.8, 2.9}));
+  monitor.count("b", torch::empty({0}, torch::kBool));
+  EXPECT_LT(monitor.count_storage().numel(), mask.size(0));
+  mask.zero_();
+  EXPECT_EQ(monitor.counters.sum().item<int64_t>(), 0);
+  monitor.flush_counts();
+  EXPECT_TRUE(
+      torch::equal(monitor.counters, torch::tensor({3, 128}, torch::kInt64)));
+
+  monitor.count("b", torch::ones({16, 64}, torch::kBool));
+  monitor.rollback();
+  monitor.flush_counts();
+  EXPECT_EQ(monitor.counters.sum().item<int64_t>(), 0);
+}
+
+TEST(RegisterMonitor, cuda_counts_strided_and_broadcast_masks) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
+  RegisterRequest req;
+  req.counters = {"hits"};
+  RegisterMonitor monitor;
+  monitor.reset(req);
+  monitor.counters = monitor.counters.cuda();
+  auto opts = monitor.counters.options();
+  auto m =
+      torch::arange(1025 * 129, opts).reshape({1025, 129}).remainder(3) == 0;
+  auto strided = m.transpose(0, 1).slice(1, 1, 1022, 2);
+  auto broadcast = m.select(0, 0).expand({4097, 129});
+  monitor.count("hits", strided);
+  monitor.count("hits", broadcast);
+  monitor.count("hits", m.narrow(0, 0, 0));
+  monitor.flush_counts();
+  EXPECT_EQ(monitor.counters.item<int64_t>(),
+            strided.cpu().sum().item<int64_t>() +
+                broadcast.cpu().sum().item<int64_t>());
+}
+
+TEST(RegisterMonitor, cuda_mask_partials_flush_and_rollback) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
+  RegisterRequest req;
+  req.counters = {"a", "b"};
+  RegisterMonitor mon;
+  mon.reset(req);
+  mon.counters = mon.counters.cuda();
+  auto opts = mon.counters.options();
+  // Cross the partial-size boundary, the grid cap and a nonzero storage offset.
+  for (int n : {1024, 1025, 300001, 2048}) {
+    auto x = torch::arange(n + 1, opts).remainder(7).eq(0).slice(0, 1);
+    mon.count("a", x);
+    mon.count("b", torch::ones_like(x));
+    mon.count("a", x.slice(0, 0, n, 2));
+    auto expected = x.sum() + x.slice(0, 0, n, 2).sum();
+    x.zero_();  // counts belong to the post, not the flush
+    mon.flush_counts();
+    EXPECT_EQ(mon.counters[0].item<int64_t>(), expected.item<int64_t>());
+    EXPECT_EQ(mon.counters[1].item<int64_t>(), n);
+    mon.count("b", torch::ones_like(x));
+    mon.rollback();
+    mon.flush_counts();
+    EXPECT_EQ(mon.counters.sum().item<int64_t>(), 0);
+  }
+  auto face = torch::arange(35 * 41, opts).remainder(5).eq(0).view({35, 41});
+  auto sliced = face.narrow(1, 2, 37).transpose(0, 1);
+  auto broadcast = sliced.unsqueeze(0).expand({3, -1, -1});
+  mon.count("a", sliced);
+  mon.count("b", broadcast);
+  mon.flush_counts();
+  EXPECT_EQ(mon.counters[0].item<int64_t>(),
+            sliced.cpu().sum().item<int64_t>());
+  EXPECT_EQ(mon.counters[1].item<int64_t>(),
+            3 * mon.counters[0].item<int64_t>());
+}
+
 TEST(FluxRegister, hydro_fluxes_are_the_stage_totals) {
   Variables vars;
   auto block = bubble(vars);
@@ -255,9 +335,10 @@ struct Seam {
   MeshBlock block;
   int nvar;
   Seam() : block(bubble(vars)), nvar(block->phydro->peos->nvar()) {}
-  FluxRegister make(RegisterRequest const& req, int seed) {
+  FluxRegister make(RegisterRequest const& req, int seed,
+                    std::string const& precision = "float64") {
     FluxRegister reg;
-    reg.reset(block->pcoord.get(), PrecisionPolicy("float64"), nvar, req);
+    reg.reset(block->pcoord.get(), PrecisionPolicy(precision), nvar, req);
     torch::manual_seed(seed);
     for (int d : {1, 2}) reg.total(d).copy_(torch::randn_like(reg.total(d)));
     for (auto& [key, part] : reg.parts()) part.copy_(torch::randn_like(part));
@@ -387,6 +468,42 @@ TEST(FluxRegister, replace_owner_copy_takes_the_peer_on_the_mask) {
   EXPECT_THROW(
       plain.replace(2, faces, plain.total(2).clone(), SeamRule::owner_copy),
       c10::Error);
+}
+
+// Two opposite, noncontiguous panel strips. Both totals and kept components
+// must match the dense mask, and only the total contributes to the budget.
+TEST(FluxRegister, panel_strips_match_the_dense_owner_copy) {
+  using at::indexing::Slice;
+  Seam s;
+  RegisterRequest req;
+  req.keep = {"riemann.central@2"};
+  auto dense = s.make(req, 3, "float32"), sparse = s.make(req, 3, "float32"),
+       owner = s.make(req, 7, "float32");
+  auto batch = std::make_shared<WallBatch>();
+  sparse.set_wall_batch(batch);
+  auto t = dense.total(2);
+  auto peer = s.peer(owner, 2);
+  auto mask = torch::zeros(t.sizes().slice(1), torch::kBool);
+  s.stage(dense);
+  s.stage(sparse);
+  auto area = s.area(2, dense).unsqueeze(0).expand_as(t);
+  for (int plane : {3, 30}) {
+    std::vector<at::indexing::TensorIndex> ix{Slice(), Slice(), plane,
+                                              Slice(3, 32)};
+    mask.unsqueeze(0).index(ix).fill_(true);
+    sparse.replace_panel_strip(2, ix, peer.index(ix),
+                               area.index(ix).contiguous().reshape({-1}));
+  }
+  dense.replace(2, mask, peer, SeamRule::owner_copy);
+  EXPECT_TRUE(torch::equal(sparse.total(2), dense.total(2)));
+  EXPECT_TRUE(torch::equal(sparse.kept(2, "riemann.central"),
+                           dense.kept(2, "riemann.central")));
+  batch->flush();
+  sparse.end_stage(1.);
+  dense.end_stage(1.);
+  EXPECT_LE(rel(sparse.monitor().amounts("reconcile.panel"),
+                dense.monitor().amounts("reconcile.panel")),
+            1.e-14);
 }
 
 TEST(FluxRegister, apply_prescribed_writes_the_value_and_books_the_change) {

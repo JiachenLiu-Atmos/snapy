@@ -40,7 +40,10 @@ setup_test(test_hydro_ref_x1_rf_wall)
 setup_test(test_uniform_module_tree)
 setup_test(test_riemann)
 if(CUDA)
+  setup_test(test_dry_flux_covariance)
   setup_test(test_weno5_cuda_line)
+  # the EOS species sums: one CUDA launch, bitwise to the per-species loop
+  setup_test(test_species_sum_cuda)
 endif()
 setup_test(test_backward_substitution)
 setup_test(test_lu_failure)
@@ -424,6 +427,7 @@ snapy_add_python_test(test_implicit_advection_cfl TIMEOUT 60 LABELS "python;hydr
 # FaceFloor counts on the FP32 split path (V3 C5)
 snapy_add_python_test(test_fp32_face_floor_counts TIMEOUT 300
                       LABELS "python;hydro;fp32-foundations")
+snapy_add_python_test(test_face_event_counts TIMEOUT 300 LABELS "python;hydro")
 snapy_add_python_test(test_axial_momentum_flux_form TIMEOUT 1200
                       LABELS "python;cubed-sphere;hydro;conservation")
 snapy_add_python_test(test_implicit_gravity_tall_column TIMEOUT 120 LABELS "python;hydro;implicit;gravity")
@@ -537,6 +541,12 @@ snapy_add_python_test(test_stage_executor_capture TIMEOUT 300 LABELS "python;hyd
 snapy_add_python_test(test_execution_capability TIMEOUT 120 LABELS "python;hydro")
 snapy_add_python_test(test_graph_pool_recapture TIMEOUT 600 LABELS "python;hydro")
 snapy_add_python_test(test_graph_user_forcing TIMEOUT 600 LABELS "python;hydro;forcing")
+snapy_add_python_test(test_cubed_sphere_fp32_rest SCRIPT test_cubed_sphere_cell_volume.py
+                      ARGS --split-precision float32 TIMEOUT 300
+                      LABELS "python;hydro;cubed-sphere;fp32-foundations")
+snapy_add_python_test(test_jw06 TIMEOUT 300 LABELS "python;hydro;cubed-sphere;fp32-foundations")
+snapy_add_python_test(test_jw06_subdivided SCRIPT test_jw06.py ARGS --subdivide 2
+                      TIMEOUT 300 LABELS "python;hydro;cubed-sphere;fp32-foundations")
 snapy_add_python_test(test_cubed_sphere_capture TIMEOUT 900 LABELS "python;hydro")
 # a stretched x1 (explicit faces) cubed sphere captures: no host copy of the
 # x1 reference rows inside a captured segment
@@ -571,6 +581,9 @@ snapy_add_python_test(test_implicit_register_x1_off TIMEOUT 600 LABELS "python;h
 snapy_add_python_test(test_graph_positivity_meters_match_eager TIMEOUT 600 LABELS "python;hydro;eos")
 # a Mesh of many blocks captures: no two concurrent captures share a stream
 snapy_add_python_test(test_graph_mesh_many_blocks TIMEOUT 600 LABELS "python;hydro")
+# P1: two ranks under torchrun capture together and equal eager ranks bitwise
+snapy_add_python_test(test_rank_capture TIMEOUT 3600 LABELS "python;hydro;parallel")
+set_tests_properties(test_rank_capture_python PROPERTIES PROCESSORS 2)
 snapy_add_python_test(test_mesh_block_job_failure TIMEOUT 600 LABELS "python;hydro")
 snapy_add_python_test(test_mesh_restep_after_failure TIMEOUT 1200 LABELS "python;hydro")
 # the graph tests end with tests/cuda_build.py's SKIP_RETURN_CODE when the build
@@ -586,6 +599,7 @@ set_tests_properties(
   test_graph_implicit_python test_graph_stretched_x1_python
   test_graph_positivity_meters_match_eager_python
   test_graph_mesh_many_blocks_python
+  test_rank_capture_python
   test_mesh_block_job_failure_python
   test_mesh_restep_after_failure_python
   test_implicit_register_x1_off_python
@@ -602,6 +616,8 @@ snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_conversion_order TIMEOUT 600 LABELS "python;hydro")
+# conversion-order 4: fourth order in the two cells at a 1.5x x1 width jump
+snapy_add_python_test(test_conversion_width_jump TIMEOUT 300 LABELS "python;hydro")
 snapy_add_python_test(test_balance_column_order4 TIMEOUT 60 LABELS "python;hydro")
 snapy_add_python_test(test_radial_order_x1_centroid SCRIPT test_radial_order.py
                       ARGS --x1-centroid TIMEOUT 300 LABELS "python;hydro")
@@ -780,6 +796,18 @@ endif()
 # ============= #
 # Example Tests #
 # ============= #
+add_test(NAME test_double_mach
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_double_mach.py
+          $<TARGET_FILE:double_mach.${buildl}> ${CMAKE_SOURCE_DIR}/examples/double_mach.yaml)
+set_tests_properties(test_double_mach PROPERTIES TIMEOUT 120 LABELS "reference;hydro"
+                     ENVIRONMENT "OMP_NUM_THREADS=2")
+if(CUDA)
+  add_test(NAME test_double_mach_cuda
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_double_mach.py
+            $<TARGET_FILE:double_mach.${buildl}> ${CMAKE_SOURCE_DIR}/examples/double_mach.yaml --device cuda)
+  set_tests_properties(test_double_mach_cuda PROPERTIES TIMEOUT 180 LABELS "reference;hydro;cuda"
+                       SKIP_RETURN_CODE 125 ENVIRONMENT "OMP_NUM_THREADS=2")
+endif()
 set(reference_examples straka)
 if(FULL_TESTS)
   list(APPEND reference_examples shallow_xy shallow_splash)

@@ -133,6 +133,7 @@ if (CUDA AND CUDAToolkit_FOUND)
       riemann/*.cu
       sedimentation/*.cu
       implicit/*.cu
+      mesh/*.cu
       utils/*.cu
       layout/*.cu
       )

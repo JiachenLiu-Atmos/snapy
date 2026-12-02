@@ -43,6 +43,8 @@ class Conversion {
   //! L a = h^2/24 q'' on cells 1..nc1-2, zero on the two end cells; reads the
   //! end cells as they are
   torch::Tensor lap(torch::Tensor const& a) const;
+  //! the point-value operator on the width-jump cells (conv4_corr rows 5-9)
+  torch::Tensor lap_point(torch::Tensor const& a) const;
 
   //! averages: the total cell averages, ghosts filled; w: W(u) in, the
   //! converted primitives out (ghosts included, for the caller to refill).
@@ -63,6 +65,8 @@ class Conversion {
   bool walls_[2] = {false, false};
   //! {kp, km} of L; the wall ghost weights; the rows with a positivity guard
   torch::Tensor kp_, km_, E_, pos_;
+  //! conv4_corr's five-cell weights; undefined on a grid without width jumps
+  torch::Tensor kc_, kpt_, jump_;
   //! W(u) of the last forward, ghosts included
   mutable torch::Tensor wu_, fallback_;
 };

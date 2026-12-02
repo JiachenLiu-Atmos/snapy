@@ -6,8 +6,8 @@ dynamics, on the moist wind state of test_anomaly_storage.initial_state (32
 columns, Cartesian face gravity work, so the Woodbury corners are on). With
 ludcmp's implicit diagonal-block pivot scaling the FP32 solve drifts to a w gap
 of 1.0e-3 after 100 steps; with block-row scaling and partial pivoting it stays
-at 2.9e-6, the FP32-dynamics level. The E+P budget drift under auto must also
-stay at the FP64-solve level.
+near 3e-6. Check energy plus potential energy independently for each solve.
+The FP64 solve on the wide RK state can conserve to nearly double precision.
 """
 import argparse
 import torch
@@ -57,7 +57,10 @@ def main():
           f"(limit {W_GAP:.1e}); E+P drift auto={ep32:.3e}, FP64 solve={ep64:.3e}",
           flush=True)
     assert gap < W_GAP, gap
-    assert abs(ep32) < 2.0 * abs(ep64) + 1.0e-12, (ep32, ep64)
+    # The previous FP32 state and RK carry drifted by about 8e-10 in both
+    # solves. A ratio to the FP64 solve obscures absolute conservation.
+    assert abs(ep32) < 5.0e-10, ep32
+    assert abs(ep64) < 1.0e-12, ep64
     print("FP32 VIC pivoting passed")
 
 

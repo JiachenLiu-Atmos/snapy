@@ -75,9 +75,9 @@ Tensor extend(MeshBlockImpl const& block, Tensor t, std::array<int, 3> blocks,
 // not mirror images and mass, with its tangential momentum, crosses the face.
 // Replace the ghost layers beside each reflecting physical face by the mirror
 // of the owned layers. The face on the boundary itself is unchanged.
-EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
-                                    MeshBlockOptionsImpl const &options,
-                                    Coordinate const &coord) {
+EBGeometry mirror_reflecting_ghosts(EBGeometry const& in,
+                                    MeshBlockOptionsImpl const& options,
+                                    Coordinate const& coord) {
   EBGeometry g;
   g.volume_fraction = in.volume_fraction.clone();
   g.cell_centroid = in.cell_centroid.clone();
@@ -88,7 +88,7 @@ EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
     g.face_centroid[d] = in.face_centroid[d].clone();
   }
   int ng = coord->options->nghost();
-  auto const &bf = options.bfuncs();
+  auto const& bf = options.bfuncs();
   std::array<Tensor, 3> xf{coord->x1f, coord->x2f, coord->x3f};
   for (int d = 0; d < 3; ++d) {
     int ax = -1 - d;
@@ -103,10 +103,10 @@ EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
       int64_t ghost_face = side ? n - ng + 1 : 0,
               owned_face = side ? n - 2 * ng : ng + 1;
       double xb = xf[d][side ? n - ng : ng].item<double>();
-      auto copy = [&](Tensor &t, int64_t to, int64_t from) {
+      auto copy = [&](Tensor& t, int64_t to, int64_t from) {
         t.narrow(ax, to, ng).copy_(t.narrow(ax, from, ng).flip(ax));
       };
-      auto reflect = [&](Tensor const &x, int64_t to) {
+      auto reflect = [&](Tensor const& x, int64_t to) {
         auto s = x.narrow(ax, to, ng);
         s.copy_(2. * xb - s);
       };
@@ -118,8 +118,8 @@ EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
       copy(g.wall_area_vector, ghost, owned);
       g.wall_area_vector[d].narrow(ax, ghost, ng).neg_();
       for (int e = 0; e < 3; ++e) {
-        auto &ff = g.face_fraction[e];
-        auto &fc = g.face_centroid[e];
+        auto& ff = g.face_fraction[e];
+        auto& fc = g.face_centroid[e];
         if (e == d) {
           copy(ff, ghost_face, owned_face);
           // The normal coordinate of a face centroid is the face itself.

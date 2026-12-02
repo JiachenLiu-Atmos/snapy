@@ -1,13 +1,18 @@
+// torch
+#include <torch/csrc/autograd/functions/utils.h>
+
 // snap
 #include <snap/snap.h>
 
 #include <snap/coord/coordinate.hpp>
 #include <snap/hydro/flux_register.hpp>
+#include <snap/hydro/hydro.hpp>
 #include <snap/hydro/sweep.hpp>
 #include <snap/hydro/x1_mass_covariance.hpp>
 #include <snap/mesh/precision_policy.hpp>
 
 #include "conversion.hpp"
+#include "recon_dispatch.hpp"
 #include "reconstruct.hpp"
 #include "x1_reference.hpp"
 
@@ -28,15 +33,28 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
       conv4->fill_walls(a, c, pos, r, {}, conv4_trips);
   };
 
-  auto pressure = wx1[IPR].clone();
-  auto density = wx1[IDN].clone();
-
-  if (split)
-    wx1[IPR].copy_((pressure0 - ref.cell0) + (pressure_delta - ref.cell_delta));
-  else
-    wx1[IPR] -= pref;
-  if (policy->fp32()) wx1[IPR] -= ref.gauge;
-  wx1[IDN] -= dref;
+  // The ordinary FP32 reconstruction owns a narrow working state. Form the
+  // two cancellation-sensitive differences before narrowing either row.
+  bool narrow_input = split && policy->fp32() && !covariance && !wall4[0] &&
+                      !wall4[1] && wx1.scalar_type() == torch::kFloat64;
+  auto density = narrow_input ? wx1[IDN] : wx1[IDN].clone();
+  torch::Tensor pressure;
+  if (narrow_input) {
+    wx1 = wx1.to(torch::kFloat32);
+    wx1[IPR].copy_(
+        ((pressure0 - ref.cell0) + (pressure_delta - ref.cell_delta)) -
+        ref.gauge);
+    wx1[IDN].copy_(density - dref);
+  } else {
+    pressure = wx1[IPR].clone();
+    if (split)
+      wx1[IPR].copy_((pressure0 - ref.cell0) +
+                     (pressure_delta - ref.cell_delta));
+    else
+      wx1[IPR] -= pref;
+    if (split && policy->fp32()) wx1[IPR] -= ref.gauge;
+    wx1[IDN] -= dref;
+  }
 
   // Even-parity ghost perturbations at the walls: p'(is-m) =
   // p'(is+m-1), rho' likewise. Only apply this at physical x1 walls.
@@ -99,16 +117,59 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
       /*floor=*/false);
   post_face_floors(recon, monitor);
 
-  wx1[IPR].copy_(pressure);
-  wx1[IDN].copy_(density);
+  if (!narrow_input) {
+    wx1[IPR].copy_(pressure);
+    wx1[IDN].copy_(density);
+  }
   if (velocity.defined()) wx1[IVX].copy_(velocity);
   // Restore full face pressure/density; floor any nonlinear-WENO overshoot
   // that would go non-positive (the references are tiny near the top) back
   // to the reference. At rest the perturbation is ~0 so the floor never
   // fires and well-balancing is preserved.
+  if (split && policy->fp32() && wtmp.is_cuda() &&
+      wtmp.scalar_type() == torch::kFloat32 &&
+      density.scalar_type() == torch::kFloat64 &&
+      psf_lo.scalar_type() == torch::kFloat64 &&
+      dsf.scalar_type() == torch::kFloat64 &&
+      ref.face_delta.scalar_type() == torch::kFloat64 &&
+      ref.gauge.scalar_type() == torch::kFloat64 && !wall4[0] && !wall4[1] &&
+      !torch::autograd::compute_requires_grad(wtmp, density, psf_lo,
+                                              ref.face_delta, ref.gauge, dsf)) {
+    // Retain the FP64 reference and floor comparison. Round each final value
+    // into its FP32 face row while writing both masks for the register.
+    auto masks =
+        torch::empty({2, 2, density.size(0), density.size(1), density.size(2)},
+                     wtmp.options().dtype(torch::kBool));
+    auto n = density.size(-1);
+    auto below = torch::cat(
+        {density.narrow(-1, 0, 1), density.narrow(-1, 0, n - 1)}, -1);
+    for (int s : {ILT, IRT}) {
+      auto iter = at::TensorIteratorConfig()
+                      .resize_outputs(false)
+                      .check_all_same_dtype(false)
+                      .add_owned_output(wtmp[s][IPR])
+                      .add_owned_output(wtmp[s][IDN])
+                      .add_owned_output(masks[0][s])
+                      .add_owned_output(masks[1][s])
+                      .add_input(psf_lo)
+                      .add_input(ref.face_delta)
+                      .add_input(ref.gauge)
+                      .add_owned_input(dsf[s])
+                      .add_input(s == ILT ? below : density)
+                      .build();
+      at::native::call_restore_split_face(wtmp.device().type(), iter);
+    }
+    auto counted = masks.narrow(-1, is, iu + 2 - is);
+    // Each counter covers both sides of a face and the same active x1 range.
+    if (recon.phydro->options->face_event_counts()) {
+      monitor.count("face_floor.p", counted[0]);
+      monitor.count("face_floor.rho", counted[1]);
+    }
+    return wtmp;
+  }
   auto pl = wtmp[ILT][IPR] + psf_lo;
   auto pr = wtmp[IRT][IPR] + psf_lo;
-  if (policy->fp32()) {
+  if (split && policy->fp32()) {
     pl += ref.gauge;
     pr += ref.gauge;
   }
@@ -118,8 +179,11 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
     return ok.narrow(-1, is, iu + 2 - is).logical_not();
   };
   auto okl = pl > 0., okr = pr > 0.;
-  monitor.count("face_floor.p", fallback(okl));
-  monitor.count("face_floor.p", fallback(okr));
+  bool counts = recon.phydro->options->face_event_counts();
+  if (counts) {
+    monitor.count("face_floor.p", fallback(okl));
+    monitor.count("face_floor.p", fallback(okr));
+  }
   if (split) {
     wtmp[ILT][IPR].copy_(torch::where(
         okl, wtmp[ILT][IPR] + ref.face_delta,
@@ -135,8 +199,10 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
   auto dl = wtmp[ILT][IDN] + dsf[ILT];
   auto dr = wtmp[IRT][IDN] + dsf[IRT];
   auto dkl = dl > 0., dkr = dr > 0.;
-  monitor.count("face_floor.rho", fallback(dkl));
-  monitor.count("face_floor.rho", fallback(dkr));
+  if (counts) {
+    monitor.count("face_floor.rho", fallback(dkl));
+    monitor.count("face_floor.rho", fallback(dkr));
+  }
   // positivity fallback: the adjacent cell's density, shifted with edge
   // replication, not torch::roll (lane-c-notes.md)
   auto n1 = density.size(-1);

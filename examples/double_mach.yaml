@@ -1,0 +1,24 @@
+# Uniform Cartesian ideal gas for the Woodward-Colella double Mach reflection.
+# The driver sets the grid size and fills the moving shock and partial wall.
+reference-state: {Tref: 0., Pref: 1.}
+species:
+  - name: dry
+    composition: {N: 2}
+    cv_R: 2.5
+geometry:
+  type: cartesian
+  bounds: {x1min: 0., x1max: 4., x2min: 0., x2max: 1., x3min: 0., x3max: 1.}
+  cells: {nx1: 256, nx2: 64, nx3: 1, nghost: 3}
+distribute: {layout: slab, nb2: 1, nb3: 1, verbose: false}
+dynamics:
+  # This gravity-free shock uses total pressure in the face flux.
+  perturbation-flux: false
+  flux-covariance: false
+  equation-of-state: {type: ideal-gas, gammad: 1.4, limiter: false}
+  reconstruct:
+    vertical: {type: plm, scale: false, shock: true}
+    horizontal: {type: plm, scale: false, shock: true}
+  riemann-solver: {type: hllc}
+boundary-condition:
+  external: {x1-inner: extrapolation, x1-outer: extrapolation, x2-inner: extrapolation, x2-outer: extrapolation}
+integration: {type: rk2, implicit-scheme: 0, ncycle_out: 0, redo: true}

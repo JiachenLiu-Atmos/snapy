@@ -24,6 +24,15 @@ Conversion::Conversion(torch::Tensor const& x1f, int is, int iu, int ng,
   auto k = conv4_rows(x1f, x1f.size(0) - 1);
   kp_ = k.first.to(options);
   km_ = k.second.to(options);
+  auto g = conv4_corr(x1f, x1f.size(0) - 1);
+  if (g.defined()) {
+    kc_ = g.narrow(0, 0, 5).to(options);
+    kpt_ = g.narrow(0, 5, 5).to(options);
+    // the cells it corrects: their back conversion takes the point operator
+    auto j = torch::zeros({x1f.size(0) - 1}, torch::kBool);
+    j.narrow(0, 2, g.size(1)).copy_(g.narrow(0, 0, 5).abs().sum(0) > 0.);
+    jump_ = j.to(options.device());
+  }
   if (!any_wall()) return;
   E_ = wall4_rows(x1f, is, iu, ng).to(options);
   pos_ = torch::zeros({nvar, 1, 1, 1}, options.dtype(torch::kBool));
@@ -57,6 +66,19 @@ torch::Tensor Conversion::lap(torch::Tensor const& a) const {
   auto out = torch::zeros_like(a);
   auto am = a.narrow(-1, 0, n), a0 = a.narrow(-1, 1, n);
   out.narrow(-1, 1, n) = kp_ * (a.narrow(-1, 2, n) - a0) - km_ * (a0 - am);
+  if (kc_.defined()) {  // width jumps: the five-cell correction (conv4_corr)
+    auto o = out.narrow(-1, 2, n - 2);
+    for (int j = 0; j < 5; ++j) o += kc_[j] * a.narrow(-1, j, n - 2);
+  }
+  return out;
+}
+
+// h^2/24 u'' from point values, on the cells conv4_corr flags (zero elsewhere)
+torch::Tensor Conversion::lap_point(torch::Tensor const& a) const {
+  int n = kp_.size(0);
+  auto out = torch::zeros_like(a);
+  auto o = out.narrow(-1, 2, n - 2);
+  for (int j = 0; j < 5; ++j) o += kpt_[j] * a.narrow(-1, j, n - 2);
   return out;
 }
 
@@ -107,7 +129,9 @@ void Conversion::forward(torch::Tensor averages, torch::Tensor const& w,
                       : eos.vapor_failures().zero_();
   }
   good &= ok(w, true);
-  w.add_(lap(w0));
+  // at a width jump the back conversion is the point operator on W(u - L u)
+  w.add_(jump_.defined() ? torch::where(jump_, lap_point(w), lap(w0))
+                         : lap(w0));
   w.copy_(torch::where(good, w, w0));
   fallback_ = good.logical_not();
   if (trips.defined()) trips.add_(fallback_.sum());

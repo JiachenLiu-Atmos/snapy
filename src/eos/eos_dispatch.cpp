@@ -67,15 +67,22 @@ int call_fix_vapor_cpu(at::TensorIterator& iter, bool /*count*/,
   return all_err.load();
 }
 
+// CPU and MPS keep the per-species loop (species_sum.hpp): never reached
+void species_sum_cpu(at::TensorIterator&, int, int64_t, int64_t, int64_t) {
+  TORCH_CHECK(false, "species_sum_stub is CUDA only");
+}
+
 }  // namespace snap
 
 namespace at::native {
 
 DEFINE_DISPATCH(ideal_gas_cons2prim);
 DEFINE_DISPATCH(call_fix_vapor);
+DEFINE_DISPATCH(species_sum_stub);
 
 REGISTER_ALL_CPU_DISPATCH(ideal_gas_cons2prim, &snap::ideal_gas_cons2prim_cpu);
 REGISTER_ALL_CPU_DISPATCH(call_fix_vapor, &snap::call_fix_vapor_cpu);
+REGISTER_ALL_CPU_DISPATCH(species_sum_stub, &snap::species_sum_cpu);
 
 REGISTER_MPS_DISPATCH(ideal_gas_cons2prim,
                       &snap::OnHost<&snap::ideal_gas_cons2prim_cpu>::run);

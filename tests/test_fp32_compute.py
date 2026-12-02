@@ -14,19 +14,17 @@ def case(scheme, steps, sediment=True):
     if sediment:
         w[6].fill_(0.001)
     bv, _ = block.initialize({"hydro_w": w})
-    assert bv["hydro_u"].dtype == torch.float32
+    assert bv["hydro_u"].dtype == torch.float64
     assert bv["hydro_w"].dtype == torch.float64
     before = interior(block, block.total_u(bv)).clone()
     for step in range(steps):
         # A small heat source stays representable in anomaly space.
         bv["hydro_u"][kIPR, :, :, 15:18] += 1.0e-4
         run_steps(block, bv, 1, dt=0.01)
-        assert bv["hydro_u"].dtype == torch.float32
+        assert bv["hydro_u"].dtype == torch.float64
         if step == 0 or (step + 1) % 100 == 0:
             buffers = dict(block.named_buffers())
             for name in (
-                "u0",
-                "hydro.D",
                 "hydro.F1",
                 "hydro.F2",
                 "hydro.F3",
@@ -36,6 +34,8 @@ def case(scheme, steps, sediment=True):
             ):
                 assert buffers[name].dtype == torch.float32, (name, buffers[name].dtype)
             for name in (
+                "u0",
+                "hydro.D",
                 "coord.x1f",
                 "coord.dx1f",
                 "hydro.ref.u0",
@@ -47,7 +47,7 @@ def case(scheme, steps, sediment=True):
                 assert buffers["hydro.icorr.a"].dtype == torch.float32
                 assert buffers["hydro.icorr.fp64_fallbacks"].item() == 0
             # Every nonempty FP64 buffer must belong to a declared boundary:
-            # immutable masters, total face pressure, or small diagnostics.
+            # conserved accumulation, reference fields or diagnostics.
             prefixes = (
                 "coord.",
                 "hydro.ref.",
@@ -59,6 +59,10 @@ def case(scheme, steps, sediment=True):
                 "hydro.sed.const_vsed",
             )
             diagnostics = {
+                "u0",
+                "s0",
+                "hydro.D",
+                "scalar.D",
                 "hydro.P1",
                 "hydro.monitor_minima",
                 "hydro.positivity_min",

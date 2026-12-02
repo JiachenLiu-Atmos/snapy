@@ -102,6 +102,7 @@ HydroOptions HydroOptionsImpl::clone() const {
   op->anomaly() = anomaly();
   op->flux_covariance() = flux_covariance();
   op->x1_mass_covariance() = x1_mass_covariance();
+  op->face_event_counts() = face_event_counts();
   op->perturbation_flux() = perturbation_flux();
   op->level_set_velocity() = level_set_velocity();
   op->precision() = precision();

@@ -100,8 +100,8 @@ TEST(StateStore, AdoptKeepsTheAddressAndTheCallersHandle) {
 TEST(StateStore, BackupRestoreAndReallocate) {
   StateStore s;
   s.reset(PrecisionPolicy("float32"), 5, 1, 2, 3, 4);
-  EXPECT_EQ(s.u0().dtype(), torch::kFloat32);
-  EXPECT_EQ(s.hydro_u().dtype(), torch::kFloat32);
+  EXPECT_EQ(s.u0().dtype(), kF64);
+  EXPECT_EQ(s.hydro_u().dtype(), kF64);
   s.hydro_u().uniform_();
   s.scalar_s().uniform_();
   auto u = s.hydro_u().clone(), q = s.scalar_s().clone();

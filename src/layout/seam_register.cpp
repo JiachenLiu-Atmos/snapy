@@ -11,9 +11,11 @@
 #include <snap/snap.h>
 
 #include <snap/coord/coord_rotation.hpp>
+#include <snap/coord/gnomonic_equiangle.hpp>
 #include <snap/hydro/flux_register.hpp>
 #include <snap/mesh/exchange_cut.hpp>
 #include <snap/mesh/meshblock.hpp>
+#include <snap/mesh/precision_policy.hpp>
 
 #include "cubed_sphere_constants.h"
 #include "cubed_sphere_layout.hpp"
@@ -69,9 +71,16 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
                          : c->ku() + 1;
   };
   //! [rows, n, ni] view of a [rows, nc3, nc2, nc1] tensor on side s
+  auto strip_index = [&](int s) {
+    using at::indexing::Slice;
+    std::vector<at::indexing::TensorIndex> ix{Slice(), Slice(ng, ng + along(s)),
+                                              Slice(ng, ng + along(s)),
+                                              Slice(is, is + ni)};
+    ix[s < 2 ? 2 : 1] = plane(s);
+    return ix;
+  };
   auto slab = [&](torch::Tensor const& t, int s) {
-    auto p = s < 2 ? t.select(2, plane(s)) : t.select(1, plane(s));
-    return p.narrow(1, ng, along(s)).narrow(2, is, ni);
+    return t.index(strip_index(s));
   };
   //! the face points (alpha, beta) and face metric cosine, each [n, 1]
   auto points = [&](int s) {
@@ -93,6 +102,20 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
   };
   int nvar = reg.total(sides.front().ex.dim).size(0);
   PanelRotation rot;
+  //! every row group's momentum rows as one [3, G, n, ni] view of a
+  //! contiguous [G * nvar, n, ni] payload: one rotation call per side
+  auto momentum_rows = [&](torch::Tensor const& t) {
+    int64_t g = t.size(0) / nvar;
+    return t.view({g, nvar, t.size(1), t.size(2)})
+        .narrow(1, IVX, 3)
+        .transpose(0, 1);
+  };
+  //! the cached operands with a leading group axis on the cosine (the
+  //! raise/lower iterator wants the cosine's rank to match a row's); the
+  //! metric broadcasts as it is
+  auto grouped = [](PanelRotation::FaceOperands const& op) {
+    return PanelRotation::FaceOperands{op.metric, op.cosine.unsqueeze(0)};
+  };
 
   // a side's rotation operands, built once per grid (SeamRotationCache)
   if (!pmb->seam_rotation_cache)
@@ -121,31 +144,24 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
   // pack: owners' rows, one message per side in Cartesian momentum, into
   // the block's fixed board buffers (V3 B3: a captured segment's graphs
   // write them before the cut and the peer's graphs read them after it);
-  // receivers' own values elsewhere and, for a remote owner, a fixed
-  // receive buffer
+  // remote receivers use a fixed strip-sized receive buffer
   auto seams = std::make_shared<std::vector<Exchange::SeamSide>>();
-  std::array<torch::Tensor, 3> peer, faces;
   for (auto const& sd : sides) {
     auto s = sd.ex;
-    int d = s.dim - 1;
     if (sd.owner) {
       std::vector<torch::Tensor> rows;
       for (auto const& t : rows_of(s.dim)) rows.push_back(slab(t, s.side));
       auto payload = torch::cat(rows, 0);
       auto const& op = operands(s.side);
-      for (int64_t r0 = 0; r0 < payload.size(0); r0 += nvar)
-        rot.face_rows_to_cart_(payload.narrow(0, r0 + IVX, 3), panel, op);
+      rot.face_rows_to_cart_(momentum_rows(payload), panel, grouped(op));
       s.send = pmb->board_buffer({tag, s.side, 0}, payload);
       s.send.copy_(payload);
-    } else {
-      if (!peer[d].defined()) {
-        peer[d] = torch::cat(rows_of(s.dim), 0);  // own values elsewhere
-        faces[d] = torch::zeros(reg.total(s.dim).sizes().slice(1),
-                                reg.total(s.dim).options().dtype(torch::kBool));
-      }
-      if (!layout->is_local_block(s.peer))
-        s.recv = pmb->board_buffer({tag, s.side, 1},
-                                   slab(peer[d], s.side).contiguous());
+    } else if (!layout->is_local_block(s.peer)) {
+      auto shape = std::vector<int64_t>{
+          nvar * (1 + static_cast<int64_t>(reg.kept_parts(s.dim).size())),
+          along(s.side), ni};
+      auto like = torch::empty(shape, reg.total(s.dim).options());
+      s.recv = pmb->board_buffer({tag, s.side, 1}, like);
     }
     seams->push_back(s);
   }
@@ -156,14 +172,31 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
   // replay)
   exchange_cut([ex, seams, tag]() { ex.seam_exchange(*seams, tag); });
 
+  // P1: in a capture's warm-up a remote owner's rows did not come
+  // (in_capture_rehearsal). The receiver then keeps its own: its rows as
+  // their owner would send them, so the unpack below puts them back
+  if (in_capture_rehearsal() && !in_segment_capture()) {
+    for (size_t k = 0; k < sides.size(); ++k) {
+      auto const& sd = sides[k];
+      auto const& s = (*seams)[k];
+      if (sd.owner || layout->is_local_block(s.peer)) continue;
+      std::vector<torch::Tensor> rows;
+      for (auto const& t : rows_of(s.dim)) rows.push_back(slab(t, s.side));
+      auto own = torch::cat(rows, 0);
+      auto const& op = operands(s.side);
+      rot.face_rows_to_cart_(momentum_rows(own), panel, grouped(op));
+      if (sd.opposite) own = -own;
+      if (s.reversed) own = own.flip(1);
+      s.recv.copy_(own);
+    }
+  }
+
   // unpack: receivers map the owner's rows into this side and replace, per
   // dim
   for (size_t k = 0; k < sides.size(); ++k) {
     auto const& sd = sides[k];
     if (sd.owner) continue;
     auto const& s = (*seams)[k];
-    int d = s.dim - 1;
-    auto like = slab(peer[d], s.side);
     auto g = s.recv;
     if (s.reversed) g = g.flip(1);
     if (sd.opposite)
@@ -171,14 +204,35 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
     else
       g = g.clone();  // a board hands over the owner's tensor
     auto const& op = operands(s.side);
-    for (int64_t r0 = 0; r0 < g.size(0); r0 += nvar)
-      rot.cart_to_face_rows_(g.narrow(0, r0 + IVX, 3), panel, op);
-    like.copy_(g);
-    slab(faces[d].unsqueeze(0), s.side).fill_(true);
+    rot.cart_to_face_rows_(momentum_rows(g), panel, grouped(op));
+    auto ix = strip_index(s.side);
+    auto& side = cache.sides[s.side];
+    auto wide = PrecisionPolicy::wide(g.device());
+    // The batch reuses its weights by tensor identity. Refresh them when the
+    // area operands, strip bounds, device or register row count change.
+    using Stamp = SeamRotationCache::Stamp;
+    std::vector<Stamp> area_grid{Stamp(c->x1v), Stamp(c->dx1f)};
+    if (auto* gn = dynamic_cast<GnomonicEquiangleImpl*>(c.get()))
+      area_grid.emplace_back(s.dim == 2 ? gn->dx3f_ang_face2_kj
+                                        : gn->dx2f_ang_face3_kj);
+    auto shape = std::array<int64_t, 3>{nvar, along(s.side), ni};
+    std::array<int64_t, 6> region{plane(s.side), ng, along(s.side), is, ni,
+                                  nvar};
+    if (!side.weights.defined() || side.region != region ||
+        side.area_grid != area_grid || side.weights.device() != g.device() ||
+        side.weights.scalar_type() != wide) {
+      auto area = s.dim == 2 ? c->face_area2() : c->face_area3();
+      side.weights = area.unsqueeze(0)
+                         .index(ix)
+                         .to(g.device(), wide)
+                         .expand(shape)
+                         .contiguous()
+                         .reshape({-1});
+      side.area_grid = std::move(area_grid);
+      side.region = region;
+    }
+    reg.replace_panel_strip(s.dim, ix, g, side.weights);
   }
-  for (int d = 1; d < 3; ++d)
-    if (peer[d].defined())
-      reg.replace(d + 1, faces[d], peer[d], SeamRule::owner_copy);
 }
 
 void supply_prescribed(FluxRegister& reg, MeshBlockImpl const* pmb,

@@ -13,11 +13,7 @@
 
 using namespace snap;
 
-// The retry word has the six causes apply_redo names (floor, clamp, limiter,
-// nan, saturation, vic-solve), and every one of them has a slot in the flag
-// tensor that local_redo_flag_tensor builds. A cause bit no slot can set is
-// dead: read_redo_flags must not grow one for a slot that is never stacked.
-TEST(redo_causes, every_cause_bit_has_a_flag_slot) {
+static MeshBlock make_block(Variables& vars) {
   auto node = YAML::Load(R"(
 geometry:
   type: cartesian
@@ -48,8 +44,15 @@ boundary-condition:
       torch::kFloat64);
   w[IDN].fill_(1.);
   w[IPR].fill_(1.e5);
-  Variables vars{{"hydro_w", w}};
+  vars["hydro_w"] = w;
   block->initialize(vars);
+  return block;
+}
+
+// Every cause apply_redo names has a slot in the device flag tensor.
+TEST(redo_causes, every_cause_bit_has_a_flag_slot) {
+  Variables vars;
+  auto block = make_block(vars);
 
   auto flags = block->local_redo_flag_tensor(vars);
   ASSERT_EQ(flags.dim(), 1);
@@ -78,4 +81,23 @@ boundary-condition:
   // and every bit is reachable from some slot
   for (size_t b = 0; b < hit.size(); ++b)
     EXPECT_GT(hit[b], 0) << "cause bit " << b << " has no slot";
+}
+
+TEST(redo_causes, unchecked_acceptance_refreshes_primitives_on_request) {
+  Variables vars;
+  auto block = make_block(vars);
+  ASSERT_TRUE(block->options->redo());
+  block->options->redo(false);
+  auto u = vars.at("hydro_u");
+  auto w = vars.at("hydro_w");
+  auto previous = w.clone();
+  u[IDN].fill_(block->phydro->peos->options->density_floor());
+  auto stored = u.clone();
+  EXPECT_EQ(block->check_redo(vars, false), 0);
+  EXPECT_TRUE(torch::equal(w, previous));
+  EXPECT_EQ(block->check_redo(vars), 0);
+  EXPECT_TRUE(
+      torch::equal(w, block->phydro->peos->compute("U->W", {u.clone()})));
+  EXPECT_FALSE(torch::equal(w, previous));
+  EXPECT_TRUE(torch::equal(u, stored));
 }

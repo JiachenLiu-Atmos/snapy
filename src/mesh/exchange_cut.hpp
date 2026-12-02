@@ -44,6 +44,18 @@ void refuse_in_segment_capture(char const* what);
 //! true while a cut's host step runs, at its capture or at a replay
 bool in_cut_host_step();
 
+//! P1: true on a thread inside StageExecutor::capture, through the warm-ups
+//! and the capture pass of a segment. Their results are thrown away (the
+//! warm-ups' are restored, the capture pass runs no kernel), and only the
+//! replay that follows is the stage. An exchange with another rank must not
+//! reach that rank there: it meets this one at the communicator once per
+//! stage, whether it replays, runs eagerly or captures, and nothing tells it
+//! that this rank is capturing. So in a rehearsal the exchange keeps to this
+//! process and fills its receive buffers with values of its own (its send
+//! buffers, which hold valid states). The same-process rendezvous is not
+//! concerned: a Mesh's blocks capture together (align_captures)
+bool in_capture_rehearsal();
+
 //! V3 B3: a rendezvous's same-process seam copies as a CUDA graph. Inside a
 //! cut's host step, `copies` (device copies between fixed buffers, nothing
 //! else) is captured once into `cache` and replayed while `signature` (the

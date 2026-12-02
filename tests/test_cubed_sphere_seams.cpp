@@ -34,13 +34,17 @@ using namespace snap;
 constexpr int N = 16;
 
 //! six N x N panels, one block each, all in this process
-Mesh make_sphere() {
+Mesh make_sphere(std::string dynamics =
+                     "{equation-of-state: {type: ideal-gas, gammad: "
+                     "1.4}}") {
   std::string path = "test_cubed_sphere_seams.yaml";
   std::ofstream(path)
       << "reference-state: {Tref: 300., Pref: 1.e5}\n"
          "species: [{name: dry, composition: {O: 0.42, N: 1.56, Ar: 0.01}, "
          "cv_R: 2.5}]\n"
-         "dynamics: {equation-of-state: {type: ideal-gas, gammad: 1.4}}\n"
+         "dynamics: "
+      << dynamics
+      << "\n"
          "distribute: {layout: cubed-sphere, nb2: 1, nb3: 1, "
          "blocks_per_process: 6}\n"
          "geometry:\n"
@@ -139,10 +143,19 @@ void fill_sphere(Mesh mesh, MeshVariables& vars) {
   }
 }
 
+//! the FP32 split dynamics: FP32 residuals about the FP64 reference state
+constexpr char kFP32Split[] =
+    "{precision: float32, anomaly: true, perturbation-flux: true, "
+    "equation-of-state: {type: ideal-moist, limiter: false}, "
+    "riemann-solver: {type: hllc}}";
+
 //! one stage of the six-panel sphere
-Mesh stepped_sphere() {
-  auto mesh = make_sphere();
-  mesh->to(torch::kCPU, torch::kFloat64);
+Mesh stepped_sphere(bool fp32 = false) {
+  auto mesh = fp32 ? make_sphere(kFP32Split) : make_sphere();
+  if (fp32)
+    mesh->to(torch::Device(torch::kCPU));
+  else
+    mesh->to(torch::kCPU, torch::kFloat64);
   MeshVariables vars(mesh->blocks.size());
   fill_sphere(mesh, vars);
   mesh->initialize(vars);
@@ -188,8 +201,8 @@ SideSlab side_slab(MeshBlock blk, int s) {
 // for bit once mapped by the edge (reverse, normal sign); momentum rows agree
 // after the rotation from one panel's covariant face basis to the other's
 // (S.rst: 1e-14 relative, a hypothesis; checked here at 1e-13).
-TEST(CubedSphereSeams, panel_seam_fluxes_are_single_valued_after_a_stage) {
-  auto mesh = stepped_sphere();
+//! the largest momentum mismatch, relative to the largest momentum flux
+double expect_single_valued_panel_seams(Mesh mesh) {
   std::array<MeshBlock, 6> by_face;
   for (auto& blk : mesh->blocks) {
     auto lay = blk->get_layout();
@@ -216,7 +229,7 @@ TEST(CubedSphereSeams, panel_seam_fluxes_are_single_valued_after_a_stage) {
       }
       // peer momentum: its covariant face rows -> contravariant -> Cartesian
       // at its face points -> this panel's contravariant -> covariant
-      auto m = peer.rows.narrow(0, IVX, 3).clone();
+      auto m = peer.rows.narrow(0, IVX, 3).to(torch::kFloat64).clone();
       coord_vec_raise_(m, peer.cosine.contiguous());
       cs_contra_to_cart_(m, peer.alpha, peer.beta, e.nface);
       if (e.rev) m = m.flip(1);
@@ -233,7 +246,23 @@ TEST(CubedSphereSeams, panel_seam_fluxes_are_single_valued_after_a_stage) {
       static_cast<long>(scalar_differ), static_cast<long>(scalar_total),
       scalar_rel, mom_err / mom_scale);
   EXPECT_EQ(scalar_differ, 0);
-  EXPECT_LE(mom_err / mom_scale, 1e-13);
+  return mom_err / mom_scale;
+}
+
+TEST(CubedSphereSeams, panel_seam_fluxes_are_single_valued_after_a_stage) {
+  EXPECT_LE(expect_single_valued_panel_seams(stepped_sphere()), 1e-13);
+}
+
+// The FP32 split path sends the owner's FP32 face rows across each seam as a
+// strip (FluxRegister::replace_panel_strip). Mass and energy must still be
+// single valued bit for bit; the FP32 momentum rows agree to FP32 rounding of
+// the rotation.
+TEST(CubedSphereSeams, fp32_panel_seam_fluxes_are_single_valued_after_a_stage) {
+  auto mesh = stepped_sphere(true);
+  ASSERT_EQ(
+      mesh->blocks.front()->phydro->flux_register().total(2).scalar_type(),
+      torch::kFloat32);
+  EXPECT_LE(expect_single_valued_panel_seams(mesh), 1e-6);
 }
 
 // S step (4), boundary.prescribed (S.rst rev 2.5 section 4): the mass and

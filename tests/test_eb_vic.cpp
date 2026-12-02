@@ -162,3 +162,46 @@ TEST(EmbeddedVIC, moist_constituents_and_tracer) {
     }
   }
 }
+
+// A rest state must stay at rest. Linfeng's oblique slab (F5 on #375): the
+// reflecting box of test_eb_transport.yaml on 128 x 8 cells (dx2 = 16 dx1),
+// with 0.3415 < x1 + 0.14 x2 < 0.5715 solid, run with scheme 9 at half the
+// code's own time-step limit (vertical acoustic Courant 0.15). On these
+// anisotropic cells the cut-cell least-squares slopes, weighted by physical
+// distance, let x1 neighbours set the x2 slope, and a momentum mode grew from
+// round-off: 2.1e-3 after 1000 steps on aa7c5b1a here (4e-11 on Linfeng's
+// Linux build). Offsets in cell widths keep it at 1.2e-15.
+TEST(EmbeddedVIC, oblique_slab_on_anisotropic_cells_stays_at_rest) {
+  constexpr int steps = 1000;
+  constexpr double tol = 1.e-12;
+  auto op = MeshBlockOptionsImpl::from_yaml("test_eb_transport.yaml");
+  op->coord()->nx1(128).global_nx1(128).nx2(8).global_nx2(8);
+  op->hydro()->icorr(ImplicitOptionsImpl::create());
+  op->hydro()->icorr()->scheme(9);
+  MeshBlock b(op);
+  auto c = b->pcoord;
+  auto nodes = torch::meshgrid({c->x3f, c->x2f, c->x1f}, "ij");
+  auto s = nodes[2] + .14 * nodes[1];
+  auto g = EBGeometry::from_level_set((s - .3415) * (s - .3415 - .23), c->x1f,
+                                      c->x2f, c->x3f);
+  b->set_embedded_boundary(g);
+  auto w = torch::zeros({5, c->x3v.size(0), c->x2v.size(0), c->x1v.size(0)},
+                        c->x1v.options());
+  w[IDN].fill_(1.);
+  w[IPR].fill_(1.);
+  Variables vars{{"hydro_w", w},
+                 {"scalar_r", torch::full_like(w.narrow(0, 0, 1), .2)}};
+  b->initialize(vars);
+  double dt = .5 * b->max_time_step(vars);
+  for (int n = 0; n < steps; ++n) {
+    for (size_t k = 0; k < b->pintg->stages.size(); ++k)
+      b->forward(vars, dt, k);
+    b->check_redo(vars);
+  }
+  auto u = vars.at("hydro_u");
+  ASSERT_TRUE(u.isfinite().all().item<bool>());
+  auto inside = b->part({0, 0, 0}, PartOptions().exterior(false));
+  auto fluid = g.volume_fraction.gt(0.).unsqueeze(0);
+  auto momentum = u.narrow(0, IVX, 3).abs() * fluid;
+  EXPECT_LE(momentum.index(inside).max().item<double>(), tol);
+}

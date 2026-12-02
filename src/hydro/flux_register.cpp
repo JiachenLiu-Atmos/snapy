@@ -1,8 +1,12 @@
 // C/C++
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <numeric>
+
+// torch
+#include <ATen/native/CanUse32BitIndexMath.h>
 
 // harp
 #include <harp/integrator/integrator.hpp>
@@ -14,6 +18,7 @@
 #include <snap/mesh/precision_policy.hpp>
 
 #include "flux_register.hpp"
+#include "hydro_dispatch.hpp"
 
 namespace snap {
 
@@ -75,9 +80,22 @@ int RegisterMonitor::retry_index(std::string const& name) const {
 void RegisterMonitor::count(std::string const& name, torch::Tensor const& n) {
   int i = counter_index(name);
   if (n.dim() > 0) {  // a mask or a vector: its slot of the stage's buffer
-    auto flat = n.reshape({-1});
-    pend_slot_(_pend_cursor, i, flat.numel(), flat);
-    _pend_buf.narrow(0, 1 + _pend_off[_pend_cursor], flat.numel()).copy_(flat);
+    bool cuda_mask =
+        n.is_cuda() && n.scalar_type() == torch::kBool && n.numel() > 0;
+    // The cell and face masks have at most four axes, including the face side.
+    // The stage's prefix sum combines the partials in their existing segment.
+    int64_t slots = 1;
+    if (cuda_mask && n.numel() > 1024 && n.dim() <= 4 &&
+        at::native::canUse32BitIndexMath(n))
+      slots = std::min<int64_t>(256, 1 + (n.numel() - 1) / 1024);
+    pend_slot_(_pend_cursor, i, slots, n);
+    auto offset = 1 + _pend_off[_pend_cursor];
+    auto slot =
+        slots == 1 ? _pend_buf[offset] : _pend_buf.narrow(0, offset, slots);
+    if (cuda_mask)
+      at::native::call_count_mask(n.device().type(), n, slot);
+    else
+      torch::sum_out(slot, n, at::IntArrayRef{}, false, torch::kInt64);
     ++_pend_cursor;
     return;
   }
@@ -140,8 +158,8 @@ void RegisterMonitor::flush_counts() {
   if (!_pend_buf.defined()) return;
   // V3 S4: the segment sums without atomics. The slots lie behind one zero
   // element and are summed as integers by one cumulative sum over the
-  // buffer, so a segment's count is cs[end] - cs[start] (exact: the
-  // additions are integer); the ends of each counter's segments are gathered
+  // compact buffer of posted totals. A segment's exact integer count is
+  // cs[end] - cs[start]. The ends of each counter's segments are gathered
   // densely (zero-padded to the largest number of segments per counter: the
   // pad points at the zero element) and summed along the segment axis; then
   // one add into the counters and one zero of the buffer, so a slot no
@@ -601,6 +619,37 @@ void FluxRegister::overwrite_(int dim, std::string const& name,
                       _monitor.amount_index(name), t.size(0));
   else
     _monitor.book(name, (delta * w.view(delta.sizes())).sum({1, 2, 3}));
+}
+
+void FluxRegister::replace_panel_strip(
+    int dim, at::ArrayRef<at::indexing::TensorIndex> strip,
+    torch::Tensor const& peer, torch::Tensor const& weights) {
+  auto own = slot(dim, "reconcile.panel").index(strip);
+  auto const& kept = _kept[dim - 1];
+  int64_t nvar = own.size(0);
+  TORCH_CHECK(
+      peer.dim() == 3 && own.dim() == 3 &&
+          peer.sizes().slice(1) == own.sizes().slice(1) &&
+          peer.size(0) == nvar * static_cast<int64_t>(1 + kept.size()) &&
+          peer.scalar_type() == own.scalar_type() &&
+          peer.device() == own.device() && weights.device() == own.device() &&
+          weights.scalar_type() == PrecisionPolicy::wide(own.device()) &&
+          weights.dim() == 1 && weights.numel() == own.numel(),
+      "[FluxRegister] incompatible panel strip, peer rows or weights");
+  auto after = peer.narrow(0, 0, nvar);
+  auto delta = after.to(weights.scalar_type()) - own.to(weights.scalar_type());
+  own.copy_(after);
+  for (size_t k = 0; k < kept.size(); ++k)
+    _parts.at(kept[k] + "@" + std::to_string(dim))
+        .index(strip)
+        .copy_(peer.narrow(0, nvar * (k + 1), nvar));
+  _written[dim - 1] = true;
+  if (_wall_batch)
+    _wall_batch->push(delta.reshape({-1}), weights, &_monitor,
+                      _monitor.amount_index("reconcile.panel"), nvar);
+  else
+    _monitor.book("reconcile.panel",
+                  (delta * weights.view(own.sizes())).sum({1, 2}));
 }
 
 void FluxRegister::replace(int dim, torch::Tensor const& faces,

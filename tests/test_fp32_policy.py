@@ -28,19 +28,20 @@ def main():
     rounded = initial_state(block)["hydro_w"].float()
     bv, _ = block.initialize({"hydro_w": rounded})
     assert bv["hydro_w"].dtype == torch.float64
-    assert bv["hydro_u"].dtype == torch.float32
+    assert bv["hydro_u"].dtype == torch.float64
     run_steps(block, bv, 1, dt=0.01)
-    for order, stretched, outflow in (
-        (2, False, False),
-        (4, False, False),
-        (2, True, False),
-        (4, True, False),
-        (2, False, True),
+    for split, order, stretched, outflow in (
+        (True, 2, False, False),
+        (True, 4, False, False),
+        (True, 2, True, False),
+        (True, 4, True, False),
+        (True, 2, False, True),
+        (False, 2, False, False),  # total-pressure faces with vertical gravity
     ):
         states = []
         for precision in ("float32", "float64"):
             block = make(
-                True, order=order, precision=precision, stretched=stretched, outflow=outflow
+                split, order=order, precision=precision, stretched=stretched, outflow=outflow
             )
             bv = init(block)
             run_steps(block, bv, 10, dt=0.05)
@@ -48,7 +49,7 @@ def main():
         scale = states[1].abs().amax((1, 2, 3), keepdim=True).clamp_min(1.0)
         error = ((states[0] - states[1]).abs() / scale).max().item()
         print(
-            f"order={order}, stretched={stretched}, outflow={outflow}: error={error:.3e}",
+            f"split={split}, order={order}, stretched={stretched}, outflow={outflow}: error={error:.3e}",
             flush=True,
         )
         assert error < 2.0e-5
@@ -63,7 +64,7 @@ def main():
         noise = interior(block, bv["hydro_u"])[kIV1].abs().max().item()
         print(f"rest scheme={scheme}: momentum={noise:.3e}", flush=True)
         assert noise < 2.0e-8
-        # Retry restores the exact FP32 input, including the dtype.
+        # Retry restores the exact mixed-mode input, including the dtype.
         saved = bv["hydro_u"].clone()
         for stage in range(len(block.intg.stages)):
             block.forward(bv, 0.05, stage)
@@ -72,27 +73,28 @@ def main():
                 assert torch.equal(interior(block, expected), interior(block, saved))
         bv["hydro_u"][kIPR, 3, 3, 10] = float("nan")
         assert block.check_redo(bv) == 1
-        assert bv["hydro_u"].dtype == torch.float32
+        assert bv["hydro_u"].dtype == torch.float64
         assert torch.equal(bv["hydro_u"], expected)
     cwd = os.getcwd()
-    with tempfile.TemporaryDirectory() as tmp:
-        os.chdir(tmp)
-        try:
-            outputs = [{"type": "restart", "dt": 1.0e9}]
-            block = make(True, precision="float32", scheme=9, outputs=outputs)
-            bv = init(block)
-            run_steps(block, bv, 3, dt=0.05)
-            block.make_outputs(bv, 0.15, True)
-            (path,) = glob.glob("*.final.restart")
-            run_steps(block, bv, 3, dt=0.05)
-            resume = make(True, precision="float32", scheme=9, outputs=outputs)
-            rv, _ = resume.initialize_from_restart(path)
-            assert rv["hydro_u"].dtype == torch.float32
-            run_steps(resume, rv, 3, dt=0.05)
-            assert torch.equal(bv["hydro_u"], rv["hydro_u"])
-            print("FP32 restart: bit-identical", flush=True)
-        finally:
-            os.chdir(cwd)
+    for split in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                outputs = [{"type": "restart", "dt": 1.0e9}]
+                block = make(split, precision="float32", scheme=9, outputs=outputs)
+                bv = init(block)
+                run_steps(block, bv, 3, dt=0.05)
+                block.make_outputs(bv, 0.15, True)
+                (path,) = glob.glob("*.final.restart")
+                run_steps(block, bv, 3, dt=0.05)
+                resume = make(split, precision="float32", scheme=9, outputs=outputs)
+                rv, _ = resume.initialize_from_restart(path)
+                assert rv["hydro_u"].dtype == rv["hydro_w"].dtype == torch.float64
+                run_steps(resume, rv, 3, dt=0.05)
+                assert torch.equal(bv["hydro_u"], rv["hydro_u"])
+                print(f"FP32 restart split={split}: bit-identical", flush=True)
+            finally:
+                os.chdir(cwd)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,7 @@
 #pragma once
 
-#include <ATen/TensorIterator.h>
 #include <torch/torch.h>
 
-#include <snap/utils/tensor_cast_cache.hpp>
 #include <utility>
 
 #include "recon_point.h"
@@ -47,51 +45,8 @@ void x1_set_coeffs(Self& self, torch::Tensor const& x1f, Builder build) {
   self.cp_x1_cast = {};
 }
 
-inline at::TensorIterator x1_uniform_iterator(torch::Tensor const& w, int dim,
-                                              torch::Tensor const& out) {
-  std::vector<int64_t> squash_dim = {0};
-  if (w.device().is_cuda()) squash_dim.push_back(dim);
-  return at::TensorIteratorConfig()
-      .resize_outputs(false)
-      .check_all_same_dtype(true)
-      .declare_static_shape(out.sizes(), squash_dim)
-      .add_output(out)
-      .add_input(w)
-      .build();
-}
-
-torch::Tensor x1_coeffs_row_view(torch::Tensor const& c,
-                                 torch::Tensor const& out, int dim);
-
-at::TensorIterator x1_nu_iterator(torch::Tensor const& w, int dim,
-                                  torch::Tensor const& out,
-                                  torch::Tensor const& c);
-
-void x1_coeffs_check_rows(at::TensorIterator const& iter,
-                          torch::Tensor const& c, int dim, int ncoeff,
+void x1_coeffs_check_rows(int64_t nout, torch::Tensor const& c, int ncoeff,
                           char const* what);
-
-template <typename Call>
-void x1_forward_nu(torch::Tensor const& w, int dim, torch::Tensor const& out,
-                   torch::Tensor const& src, TensorCastCache& cache,
-                   char const* what, Call call) {
-  TORCH_CHECK(dim == out.dim() - 1, "[", what,
-              "] route A covers the x1 dimension only, so a module holding "
-              "per-face x1 coefficients must be given the last dimension of "
-              "a (nvar, nc3, nc2, nc1) state; got dim ",
-              dim, " of a ", out.dim(), "-dimensional output (note Sec. 4.7)");
-
-  TORCH_CHECK(out.size(dim) == src.size(0), "[", what,
-              "] per-face x1 coefficients are installed but dimension ", dim,
-              " has ", out.size(dim), " outputs while the table has ",
-              src.size(0),
-              " rows; route A covers the x1 dimension only, so `recon23` must "
-              "not be given a face vector (note Sec. 4.7)");
-
-  auto c = cache.get(src, w);
-  auto iter = x1_nu_iterator(w, dim, out, c);
-  call(iter, c);
-}
 
 //! the one cache key of the x1 weights: x1f (storage and version) and the
 //! consumer's device and dtype. A consumer rebuilds when its key changes
@@ -119,6 +74,14 @@ struct X1RowsKey {
 //! over cells i-1, i, i+1 are a, as {kp, km} on cells 1..n-2 of n = nc1
 std::pair<torch::Tensor, torch::Tensor> conv4_rows(torch::Tensor const& x1f,
                                                    int n);
+
+//! conversion order 4 at an x1 width jump (the widths' second difference above
+//! 0.1 of the cell's width; a resolved stretch keeps the 3-point L): (10, n-4)
+//! weights on cells i-2..i+2 for cells 2..n-3: rows 0-4 added to conv4_rows'
+//! L so L a = h^2/24 u''(x_i) + O(h^4) for averages a, rows 5-9 the same for
+//! point values (docs/derivations/x1-width-jump.md); undefined when no cell
+//! needs one (a uniform grid keeps the 3-point L)
+torch::Tensor conv4_corr(torch::Tensor const& x1f, int n);
 
 //! conversion order 4 at a reflecting x1 wall, (2, 4, ng, 4): owned
 //! averages to ghosts (lane-c-notes.md)
