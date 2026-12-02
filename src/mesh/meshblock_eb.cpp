@@ -18,15 +18,15 @@ constexpr int halo = 6;
 constexpr int first_centroid = 14;
 constexpr int valid_cell = 32;
 
-Tensor box(Tensor t, Bounds const &lo, Bounds const &hi) {
+Tensor box(Tensor t, Bounds const& lo, Bounds const& hi) {
   for (int d = 0; d < 3; ++d) t = t.slice(-1 - d, lo[d], hi[d]);
   return t;
 }
 
 // Exchange successive layers, including previously received transverse
 // layers. This also handles a block narrower than the stencil and corners.
-Tensor extend(MeshBlockImpl const &block, Tensor t, std::array<int, 3> blocks,
-              bool geometry, std::array<double, 3> const &periods) {
+Tensor extend(MeshBlockImpl const& block, Tensor t, std::array<int, 3> blocks,
+              bool geometry, std::array<double, 3> const& periods) {
   Exchange ex(&block);
   auto layout = block.get_layout();
   auto [x2, x3, x1] = layout->loc_of(layout->options->rank());
@@ -72,9 +72,9 @@ Tensor extend(MeshBlockImpl const &block, Tensor t, std::array<int, 3> blocks,
 // not mirror images and mass, with its tangential momentum, crosses the face.
 // Replace the ghost layers beside each reflecting physical face by the mirror
 // of the owned layers. The face on the boundary itself is unchanged.
-EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
-                                    MeshBlockOptionsImpl const &options,
-                                    Coordinate const &coord) {
+EBGeometry mirror_reflecting_ghosts(EBGeometry const& in,
+                                    MeshBlockOptionsImpl const& options,
+                                    Coordinate const& coord) {
   EBGeometry g;
   g.volume_fraction = in.volume_fraction.clone();
   g.cell_centroid = in.cell_centroid.clone();
@@ -85,7 +85,7 @@ EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
     g.face_centroid[d] = in.face_centroid[d].clone();
   }
   int ng = coord->options->nghost();
-  auto const &bf = options.bfuncs();
+  auto const& bf = options.bfuncs();
   std::array<Tensor, 3> xf{coord->x1f, coord->x2f, coord->x3f};
   for (int d = 0; d < 3; ++d) {
     int ax = -1 - d;
@@ -100,10 +100,10 @@ EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
       int64_t ghost_face = side ? n - ng + 1 : 0,
               owned_face = side ? n - 2 * ng : ng + 1;
       double xb = xf[d][side ? n - ng : ng].item<double>();
-      auto copy = [&](Tensor &t, int64_t to, int64_t from) {
+      auto copy = [&](Tensor& t, int64_t to, int64_t from) {
         t.narrow(ax, to, ng).copy_(t.narrow(ax, from, ng).flip(ax));
       };
-      auto reflect = [&](Tensor const &x, int64_t to) {
+      auto reflect = [&](Tensor const& x, int64_t to) {
         auto s = x.narrow(ax, to, ng);
         s.copy_(2. * xb - s);
       };
@@ -115,8 +115,8 @@ EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
       copy(g.wall_area_vector, ghost, owned);
       g.wall_area_vector[d].narrow(ax, ghost, ng).neg_();
       for (int e = 0; e < 3; ++e) {
-        auto &ff = g.face_fraction[e];
-        auto &fc = g.face_centroid[e];
+        auto& ff = g.face_fraction[e];
+        auto& fc = g.face_centroid[e];
         if (e == d) {
           copy(ff, ghost_face, owned_face);
           // The normal coordinate of a face centroid is the face itself.
@@ -139,10 +139,10 @@ EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
 
 class EmbeddedBoundaryUpdate {
  public:
-  explicit EmbeddedBoundaryUpdate(MeshBlockImpl const &block) {
-    auto const &eb = *block.eb_geometry();
+  explicit EmbeddedBoundaryUpdate(MeshBlockImpl const& block) {
+    auto const& eb = *block.eb_geometry();
     auto c = block.pcoord;
-    auto const &l = *block.options->layout();
+    auto const& l = *block.options->layout();
     blocks_ = {l.pz(), l.px(), l.py()};
     std::array<bool, 3> periodic{
         l.periodic_z() || Exchange(&block).kind(0) == FaceKind::periodic,
@@ -250,7 +250,7 @@ class EmbeddedBoundaryUpdate {
     op_ = std::make_unique<WeightedStateRedistribution>(
         g, data[1], periodic, periods_, inner_lo_, inner_hi_);
   }
-  Tensor apply(MeshBlockImpl const &block, Tensor state) const {
+  Tensor apply(MeshBlockImpl const& block, Tensor state) const {
     auto owned = box(state, lo_, hi_);
     auto full = extend(block, owned, blocks_, false, periods_);
     Tensor bad;
@@ -268,16 +268,29 @@ class EmbeddedBoundaryUpdate {
   std::unique_ptr<WeightedStateRedistribution> op_;
 };
 
-void MeshBlockImpl::set_embedded_boundary(EBGeometry const &g) {
+void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
   TORCH_CHECK(options->coord()->type() == "cartesian" &&
-                  !phydro->options->icorr() &&
                   !phydro->options->perturbation_flux() && !phydro->anomaly(),
-              "embedded boundaries require explicit Cartesian dynamics with "
+              "embedded boundaries require Cartesian dynamics with "
               "total-state storage");
   auto type = phydro->peos->options->type();
   TORCH_CHECK(
       type == "ideal-gas" || type == "ideal-moist" || type == "moist-mixture",
       "unsupported embedded-boundary EOS: ", type);
+  if (phydro->options->icorr()) {
+    auto scheme = phydro->options->icorr()->scheme();
+    TORCH_CHECK(scheme == 1 || scheme == 9,
+                "embedded-boundary VIC supports x1 schemes 1 and 9");
+    auto solver = phydro->options->riemann()->type();
+    TORCH_CHECK(solver == "hllc" || solver == "lmars",
+                "embedded-boundary VIC supports HLLC or LMARS wall pressure");
+    TORCH_CHECK(options->coord()->nx1() > 1 && options->layout()->pz() == 1 &&
+                    !phydro->options->disable_flux_x1() &&
+                    Exchange(this).kind(0) == FaceKind::wall &&
+                    Exchange(this).kind(1) == FaceKind::wall,
+                "embedded-boundary VIC requires one resolved x1 column with "
+                "reflecting endpoints");
+  }
   auto gravity = phydro->options->grav();
   TORCH_CHECK(!gravity || (gravity->grav1() == 0 && gravity->grav2() == 0 &&
                            gravity->grav3() == 0),
@@ -312,8 +325,8 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const &g) {
   auto sub = part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
   owned.index(sub).copy_(next->volume_fraction.index(sub) > 0);
   auto indices = owned.flatten().nonzero().flatten();
-  auto const &eos = phydro->peos->options;
-  auto const &th = eos->thermo();
+  auto const& eos = phydro->peos->options;
+  auto const& th = eos->thermo();
   double temp = std::max(th ? th->Tref() : 300., 2 * eos->temperature_floor());
   double rd = kintera::constants::Rgas / eos->weight();
   double rho = std::max({(th ? th->Pref() : 1.e5) / (rd * temp),
@@ -352,9 +365,9 @@ Tensor MeshBlockImpl::redistribute(Tensor hydro, Tensor scalar) {
   return bad;
 }
 
-void MeshBlockImpl::write_eb_restart(Variables &data) const {
+void MeshBlockImpl::write_eb_restart(Variables& data) const {
   if (!_eb) return;
-  auto const &g = *_eb;
+  auto const& g = *_eb;
   data["eb.volume_fraction"] = g.volume_fraction.cpu();
   data["eb.cell_centroid"] = g.cell_centroid.cpu();
   data["eb.wall_area_vector"] = g.wall_area_vector.cpu();
@@ -366,7 +379,7 @@ void MeshBlockImpl::write_eb_restart(Variables &data) const {
   }
 }
 
-void MeshBlockImpl::read_eb_restart(Variables const &data) {
+void MeshBlockImpl::read_eb_restart(Variables const& data) {
   TORCH_CHECK(!data.count("solid"),
               "restart contains retired solid mask; initialize with embedded "
               "boundary geometry");
