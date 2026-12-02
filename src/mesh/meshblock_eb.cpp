@@ -3,6 +3,7 @@
 #include <kintera/constants.h>
 
 #include <kintera/thermo/thermo.hpp>
+#include <snap/bc/bc_func.hpp>
 #include <snap/eb/redistribution.hpp>
 #include <snap/eos/equation_of_state.hpp>
 #include <snap/mesh/meshblock.hpp>
@@ -62,6 +63,77 @@ Tensor extend(MeshBlockImpl const& block, Tensor t, std::array<int, 3> blocks,
     }
   }
   return t;
+}
+
+// A reflecting boundary function fills the ghost states with the mirror image
+// of the owned cells (bc_func.cpp). The cut-cell reconstruction of the face
+// states on a reflecting face reads the ghost geometry too, so the ghost
+// geometry must be the same mirror image; otherwise the two face states are
+// not mirror images and mass, with its tangential momentum, crosses the face.
+// Replace the ghost layers beside each reflecting physical face by the mirror
+// of the owned layers. The face on the boundary itself is unchanged.
+EBGeometry mirror_reflecting_ghosts(EBGeometry const &in,
+                                    MeshBlockOptionsImpl const &options,
+                                    Coordinate const &coord) {
+  EBGeometry g;
+  g.volume_fraction = in.volume_fraction.clone();
+  g.cell_centroid = in.cell_centroid.clone();
+  g.wall_area_vector = in.wall_area_vector.clone();
+  g.wall_centroid = in.wall_centroid.clone();
+  for (int d = 0; d < 3; ++d) {
+    g.face_fraction[d] = in.face_fraction[d].clone();
+    g.face_centroid[d] = in.face_centroid[d].clone();
+  }
+  int ng = coord->options->nghost();
+  auto const &bf = options.bfuncs();
+  std::array<Tensor, 3> xf{coord->x1f, coord->x2f, coord->x3f};
+  for (int d = 0; d < 3; ++d) {
+    int ax = -1 - d;
+    int64_t n = g.volume_fraction.size(ax);
+    if (n == 1 || n < 2 * ng) continue;
+    for (int side = 0; side < 2; ++side) {
+      size_t f = 2 * d + side;
+      if (f >= bf.size() || !bf[f] || !is_reflecting(bf[f])) continue;
+      // cells (and faces normal to another axis): ghost layer k <- owned k
+      int64_t ghost = side ? n - ng : 0, owned = side ? n - 2 * ng : ng;
+      // faces normal to x(d+1): skip the boundary face itself
+      int64_t ghost_face = side ? n - ng + 1 : 0,
+              owned_face = side ? n - 2 * ng : ng + 1;
+      double xb = xf[d][side ? n - ng : ng].item<double>();
+      auto copy = [&](Tensor &t, int64_t to, int64_t from) {
+        t.narrow(ax, to, ng).copy_(t.narrow(ax, from, ng).flip(ax));
+      };
+      auto reflect = [&](Tensor const &x, int64_t to) {
+        auto s = x.narrow(ax, to, ng);
+        s.copy_(2. * xb - s);
+      };
+      copy(g.volume_fraction, ghost, owned);
+      copy(g.cell_centroid, ghost, owned);
+      reflect(g.cell_centroid[d], ghost);
+      copy(g.wall_centroid, ghost, owned);
+      reflect(g.wall_centroid[d], ghost);
+      copy(g.wall_area_vector, ghost, owned);
+      g.wall_area_vector[d].narrow(ax, ghost, ng).neg_();
+      for (int e = 0; e < 3; ++e) {
+        auto &ff = g.face_fraction[e];
+        auto &fc = g.face_centroid[e];
+        if (e == d) {
+          copy(ff, ghost_face, owned_face);
+          // The normal coordinate of a face centroid is the face itself.
+          for (int comp = 0; comp < 3; ++comp)
+            if (comp != d) {
+              auto component = fc[comp];
+              copy(component, ghost_face, owned_face);
+            }
+        } else {
+          copy(ff, ghost, owned);
+          copy(fc, ghost, owned);
+          reflect(fc[d], ghost);
+        }
+      }
+    }
+  }
+  return g;
 }
 }  // namespace
 
@@ -230,10 +302,13 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
   TORCH_CHECK(!options->execution_strict(),
               "embedded boundaries require eager stage execution");
   auto c = pcoord;
+  auto mirrored = mirror_reflecting_ghosts(g, *options, c);
   auto next = std::make_shared<EBGeometry>(
       EBGeometry::from_metrics(
-          g.volume_fraction, g.cell_centroid, g.face_fraction, g.face_centroid,
-          g.wall_area_vector, g.wall_centroid, c->x1f, c->x2f, c->x3f)
+          mirrored.volume_fraction, mirrored.cell_centroid,
+          mirrored.face_fraction, mirrored.face_centroid,
+          mirrored.wall_area_vector, mirrored.wall_centroid, c->x1f, c->x2f,
+          c->x3f)
           .to(c->x1f.device()));
   std::array<bool, 3> disabled{phydro->options->disable_flux_x1(),
                                phydro->options->disable_flux_x2(),
