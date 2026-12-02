@@ -29,8 +29,7 @@
 
 namespace snap {
 
-static void refresh_accepted_primitives(HydroImpl &hydro,
-                                        Variables const &vars,
+static void refresh_accepted_primitives(HydroImpl &hydro, Variables const &vars,
                                         EBGeometry const *eb,
                                         torch::Tensor const &neutral_u) {
   // The EOS may limit its input in place. The accepted conserved state is
