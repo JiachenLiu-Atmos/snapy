@@ -243,8 +243,8 @@ Drift reflecting_box_drift(LevelSet const &phi, int steps) {
   auto b = m->blocks[0];
   auto c = b->pcoord;
   auto nodes = torch::meshgrid({c->x3f, c->x2f, c->x1f}, "ij");
-  b->set_embedded_boundary(EBGeometry::from_level_set(
-      phi(nodes[2], nodes[1]), c->x1f, c->x2f, c->x3f));
+  b->set_embedded_boundary(EBGeometry::from_level_set(phi(nodes[2], nodes[1]),
+                                                      c->x1f, c->x2f, c->x3f));
   auto x = c->x1v.view({1, 1, -1}), y = c->x2v.view({1, -1, 1});
   auto bump = torch::exp(-((x - 0.45).square() + (y - 0.5).square()) / 0.02);
   auto w = torch::zeros({5, c->x3v.size(0), c->x2v.size(0), c->x1v.size(0)},
@@ -345,8 +345,8 @@ double stretched_slab_rest_momentum(std::string const &solver, int steps) {
                         c->x1v.options());
   w[IDN].fill_(1.);
   w[IPR].fill_(1.);
-  MeshVariables v{{{"hydro_w", w},
-                   {"scalar_r", torch::full_like(w.narrow(0, 0, 1), 0.2)}}};
+  MeshVariables v{
+      {{"hydro_w", w}, {"scalar_r", torch::full_like(w.narrow(0, 0, 1), 0.2)}}};
   m->initialize(v);
   double dt = m->max_time_step(v);
   for (int n = 0; n < steps; ++n)

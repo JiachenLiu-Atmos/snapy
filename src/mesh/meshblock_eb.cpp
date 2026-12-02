@@ -304,11 +304,10 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
   auto c = pcoord;
   auto mirrored = mirror_reflecting_ghosts(g, *options, c);
   auto next = std::make_shared<EBGeometry>(
-      EBGeometry::from_metrics(
-          mirrored.volume_fraction, mirrored.cell_centroid,
-          mirrored.face_fraction, mirrored.face_centroid,
-          mirrored.wall_area_vector, mirrored.wall_centroid, c->x1f, c->x2f,
-          c->x3f)
+      EBGeometry::from_metrics(mirrored.volume_fraction, mirrored.cell_centroid,
+                               mirrored.face_fraction, mirrored.face_centroid,
+                               mirrored.wall_area_vector,
+                               mirrored.wall_centroid, c->x1f, c->x2f, c->x3f)
           .to(c->x1f.device()));
   std::array<bool, 3> disabled{phydro->options->disable_flux_x1(),
                                phydro->options->disable_flux_x2(),
