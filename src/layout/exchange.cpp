@@ -176,6 +176,11 @@ void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag) const {
   int me = layout->options->rank();
   // a same-process peer goes through a board, a remote one through the
   // process group; a periodic wrap to this block reads its own other face
+  // P1: a capture's warm-ups and capture pass reach no other rank
+  // (in_capture_rehearsal): nothing is sent to one, and what it would send
+  // is this side's own slab, or zeros where the side sends none (a caller
+  // that needs better fills the buffer itself, as reconcile_panel_seams)
+  bool rehearsal = in_capture_rehearsal();
   std::vector<CommWorkPtr> sends;
   std::vector<std::vector<torch::Tensor>> sbufs;
   sbufs.reserve(sides.size());
@@ -184,6 +189,9 @@ void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag) const {
     int t = tag + s.peer_side;
     if (layout->is_local_block(s.peer)) {
       layout->post_to_local_block(s.peer, s.send, t);
+    } else if (rehearsal) {
+      // only inside a cut: a captured local copy would never reach the rank
+      refuse_in_segment_capture("a seam exchange with another rank");
     } else {
       sbufs.push_back({s.send.contiguous()});
       sends.push_back(layout->send_to_block(sbufs.back(), s.peer, t));
@@ -206,6 +214,14 @@ void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag) const {
       s.recv = layout->take_from_local_block(s.peer, tag + s.side);
     } else {
       if (!s.recv.defined()) s.recv = torch::empty_like(s.send);
+      if (rehearsal) {
+        refuse_in_segment_capture("a seam exchange with another rank");
+        if (s.send.defined() && s.send.sizes() == s.recv.sizes())
+          s.recv.copy_(s.send);
+        else
+          s.recv.zero_();
+        continue;
+      }
       std::vector<torch::Tensor> rbuf = {s.recv};
       layout->recv_from_block(rbuf, s.peer, tag + s.side)->wait();
     }

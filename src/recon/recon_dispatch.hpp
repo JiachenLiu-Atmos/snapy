@@ -6,13 +6,23 @@
 
 namespace at::native {
 
-// One stub for every stencil scheme (snap::Scheme cp3, weno3, cp5, weno5).
-// rows is the scheme's uniform table (row_stride 0), or a per-face x1 table
-// of row_stride coefficients per face (cp5, weno5); then the CPU iterator
-// carries the row view as its second input (snap::x1_nu_iterator).
-using recon_fn = void (*)(at::TensorIterator &iter, at::Tensor rows, int dim,
-                          int scheme, bool scale, int64_t row_stride);
+// Reconstruct both faces of each cell into compact or ghost-padded output.
+using recon_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim,
+                                int scheme, bool scale, const at::Tensor &cm,
+                                const at::Tensor &cp, bool per_face,
+                                bool compact, bool nonnegative);
+DECLARE_DISPATCH(recon_faces_fn, call_recon_faces);
 
-DECLARE_DISPATCH(recon_fn, call_recon);
+// Apply enabled hydro face floors and record one boolean per face and active
+// floor.
+using face_floors_fn = void (*)(at::Tensor &faces, at::Tensor &masks,
+                                bool floor_thermo, double density,
+                                double pressure);
+DECLARE_DISPATCH(face_floors_fn, call_face_floors);
+
+// FP32 radial pressure and density with their FP64 references. The two bool
+// outputs record the same nonpositive-total fallbacks as the face update.
+using restore_face_fn = void (*)(at::TensorIterator &);
+DECLARE_DISPATCH(restore_face_fn, call_restore_split_face);
 
 }  // namespace at::native

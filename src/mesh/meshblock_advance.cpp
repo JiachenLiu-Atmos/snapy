@@ -10,6 +10,10 @@
 #include <limits>
 #include <vector>
 
+// torch
+#include <torch/csrc/autograd/VariableTypeUtils.h>
+#include <torch/csrc/autograd/functions/utils.h>
+
 // snap
 #include <snap/chemistry/chemistry_source.hpp>
 #include <snap/coord/coord_utils.hpp>
@@ -26,7 +30,13 @@
 
 #include "meshblock.hpp"
 #include "meshblock_internal.hpp"
+#include "rk_stage.hpp"
 #include "stage_executor.hpp"
+
+namespace at::native {
+DEFINE_DISPATCH(call_rk_stage);
+REGISTER_NO_CPU_DISPATCH(call_rk_stage);
+}  // namespace at::native
 
 namespace snap {
 
@@ -196,8 +206,8 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
 
   // -------- (3) launch all jobs --------
   // (3.A) hydro forward
-  keep_stage_tendency("stage.du", _stage_du,
-                      phydro->forward(dt, hydro_u, vars));
+  auto du = phydro->forward_into(dt, hydro_u, vars, _stage_du);
+  if (!du.is_same(_stage_du)) keep_stage_tendency("stage.du", _stage_du, du);
 
   // (3.B) scalar forward
   if (pscalar->nvar() > 0) {
@@ -345,7 +355,27 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   freg.end_stage(dt);
 
   // -------- (4) multi-stage averaging --------
-  pintg->forward(stage, _state.u0(), hydro_u, fut_hydro_du, hydro_u);
+  auto combine = [&](torch::Tensor const &initial, torch::Tensor &state,
+                     torch::Tensor const &tendency) {
+    if (state.is_cuda() && state.scalar_type() == torch::kFloat64 &&
+        initial.options().type_equal(state.options()) &&
+        tendency.options().type_equal(state.options()) &&
+        initial.device() == state.device() &&
+        tendency.device() == state.device() && !state.is_neg() &&
+        !initial.is_neg() && !tendency.is_neg() &&
+        !torch::autograd::compute_requires_grad(initial, state, tendency) &&
+        !initial._fw_grad(0).defined() && !state._fw_grad(0).defined() &&
+        !tendency._fw_grad(0).defined() &&
+        at::native::call_rk_stage.is_device_supported(at::kCUDA)) {
+      auto const &weight = pintg->stages.at(stage);
+      at::native::call_rk_stage(at::kCUDA, initial, state, tendency,
+                                weight.wght0(), weight.wght1(), weight.wght2());
+      torch::autograd::increment_version(state);
+    } else {
+      pintg->forward(stage, initial, state, tendency, state);
+    }
+  };
+  combine(_state.u0(), hydro_u, fut_hydro_du);
   if (stage + 1 == static_cast<int>(pintg->stages.size()))
     for (auto& s : phydro->sources.splits()) s->finish_split(hydro_u, dt, freg);
   // The RK combination and external sources never evolve covered storage.
@@ -357,7 +387,7 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
     phydro->peos->apply_conserved_limiter_(hydro_u, /*whole_column=*/true);
 
   if (pscalar->nvar() > 0) {
-    pintg->forward(stage, _state.s0(), scalar_s, fut_scalar_ds, scalar_s);
+    combine(_state.s0(), scalar_s, fut_scalar_ds);
     if (_eb) scalar_s.copy_(torch::where(covered, _state.s0(), scalar_s));
     set_scalar_primitive(vars, scalar_s, hydro_u, *phydro);
   }

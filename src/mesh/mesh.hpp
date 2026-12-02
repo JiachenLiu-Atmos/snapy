@@ -83,6 +83,7 @@ class MeshImpl : public torch::nn::Cloneable<MeshImpl> {
   void print_cycle_info(MeshVariables const& vars, double time,
                         double dt) const;
   int check_redo(MeshVariables& vars);
+  int check_redo(MeshVariables& vars, bool refresh_primitives);
   void set_cycle(int cycle);
   int finalize(MeshVariables const& vars, double time);
 

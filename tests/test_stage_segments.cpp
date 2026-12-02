@@ -18,6 +18,7 @@
 
 #include <snap/hydro/hydro.hpp>
 #include <snap/mesh/meshblock.hpp>
+#include <snap/mesh/rk_stage.hpp>
 #include <snap/mesh/stage_executor.hpp>
 
 // tests
@@ -34,7 +35,7 @@ using namespace snap;
 // equals eager bitwise.
 namespace {
 
-std::string deck(char const* execution, bool strict) {
+std::string deck(char const* execution, bool strict, char const* integrator) {
   char buf[2048];
   std::snprintf(buf, sizeof(buf), R"(
 reference-state: {Tref: 0., Pref: 1.e5}
@@ -66,7 +67,7 @@ boundary-condition:
     x3-inner: reflecting
     x3-outer: reflecting
 integration:
-  type: rk3
+  type: %s
   cfl: 0.9
   implicit-scheme: 0
   nlim: 1
@@ -76,17 +77,17 @@ integration:
 forcing:
   const-gravity: {grav1: -9.8}
 )",
-                execution, strict ? "true" : "false");
+                integrator, execution, strict ? "true" : "false");
   return buf;
 }
 
 MeshBlock make_block(torch::Device device, char const* execution, bool strict,
-                     Variables& vars) {
+                     Variables& vars, char const* integrator = "rk3") {
   char fname[] = "/tmp/test-stage-segments-XXXXXX";
   int fd = mkstemp(fname);
   EXPECT_NE(fd, -1);
   if (fd != -1) close(fd);
-  std::ofstream(fname) << deck(execution, strict);
+  std::ofstream(fname) << deck(execution, strict, integrator);
   auto block = MeshBlock(MeshBlockOptionsImpl::from_yaml(fname));
   std::remove(fname);
   block->to(device);
@@ -158,12 +159,33 @@ TEST(StageSegments, strict_names_the_eager_segment) {
   }
 }
 
-TEST(StageSegments, graph_equals_eager_and_a_new_dt_replays) {
+class StageSegmentsRK : public ::testing::TestWithParam<char const*> {};
+
+TEST(StageSegments, cuda_rk3_weights_match_pyharp_in_place) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CUDA is not available";
+  auto integrator = harp::Integrator(harp::IntegratorOptionsImpl::create());
+  auto opt = torch::device(torch::kCUDA).dtype(torch::kFloat64);
+  auto index = torch::arange(4097, opt);
+  auto initial = index.cos();
+  auto expected = index.sin();
+  auto actual = expected.clone();
+  ASSERT_EQ(integrator->stages.size(), 3u);
+  for (int stage = 0; stage < 3; ++stage) {
+    auto tendency = ((stage + 0.25) * index).cos();
+    integrator->forward(stage, initial, expected, tendency, expected);
+    auto const& w = integrator->stages[stage];
+    at::native::call_rk_stage(at::kCUDA, initial, actual, tendency, w.wght0(),
+                              w.wght1(), w.wght2());
+    ASSERT_TRUE(torch::equal(actual, expected)) << "RK3 stage " << stage;
+  }
+}
+
+TEST_P(StageSegmentsRK, graph_equals_eager_and_a_new_dt_replays) {
   if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CUDA is not available";
   torch::Device cuda(torch::kCUDA, 0);
   Variables gvars, evars;
-  auto graph = make_block(cuda, "cuda-graph", true, gvars);
-  auto eager = make_block(cuda, "eager", false, evars);
+  auto graph = make_block(cuda, "cuda-graph", true, gvars, GetParam());
+  auto eager = make_block(cuda, "eager", false, evars, GetParam());
   auto c = graph->execution_capability(gvars);
   ASSERT_TRUE(c.eager_reasons.empty())
       << "the host-exchange segment is no reason for eager";
@@ -198,3 +220,6 @@ TEST(StageSegments, graph_equals_eager_and_a_new_dt_replays) {
   EXPECT_EQ(r.at("host"), 6 * nstage) << "one exchange per stage, on the host";
   EXPECT_EQ(r.at("pools"), 1) << "the block's graphs share one memory pool";
 }
+
+INSTANTIATE_TEST_SUITE_P(Integrators, StageSegmentsRK,
+                         ::testing::Values("rk2", "rk3"));

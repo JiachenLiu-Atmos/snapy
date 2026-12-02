@@ -29,6 +29,20 @@
 
 namespace snap {
 
+static void refresh_accepted_primitives(HydroImpl &hydro,
+                                        Variables const &vars,
+                                        EBGeometry const *eb,
+                                        torch::Tensor const &neutral_u) {
+  // The EOS may limit its input in place. The accepted conserved state is
+  // also the RK input for the next step. Covered cells see the neutral state.
+  DeferVaporCheck defer(hydro.peos.get());
+  auto const &hydro_u = vars.at("hydro_u");
+  auto checked = eb ? torch::where(eb->flags.eq(2),
+                                   neutral_u.to(hydro_u.options()), hydro_u)
+                    : hydro_u.clone();
+  hydro.peos->forward(checked, vars.at("hydro_w"));
+}
+
 int MeshBlockImpl::apply_redo(Variables &vars, int causes) {
   // V3 I-5: the VIC's failed columns (cause bit 5), logged on a redo only
   if ((causes & 32) && phydro->picorr)
@@ -99,14 +113,7 @@ torch::Tensor MeshBlockImpl::local_redo_flag_tensor(Variables const &vars) {
   // Retain the checked primitives for output and the next timestep.
   // A rejected step restores both fields in apply_redo.
   auto const &hydro_w = vars.at("hydro_w");
-  {
-    DeferVaporCheck defer(phydro->peos.get());
-    auto checked =
-        _eb ? torch::where(_eb->flags.eq(2),
-                           _eb_neutral_u.to(hydro_u.options()), hydro_u)
-            : hydro_u.clone();
-    phydro->peos->forward(checked, hydro_w);
-  }
+  refresh_accepted_primitives(*phydro, vars, _eb.get(), _eb_neutral_u);
   auto w = hydro_w.index(interior);
   auto const &eos = phydro->peos->options;
   // negated so a NaN, which fails every comparison, counts as a hit
@@ -216,6 +223,17 @@ int MeshBlockImpl::decide_retry(std::vector<MeshBlockImpl *> const &blocks,
 }
 
 int MeshBlockImpl::check_redo(Variables &vars) {
+  return check_redo(vars, true);
+}
+
+int MeshBlockImpl::accept_unchecked(Variables &vars, bool refresh_primitives) {
+  if (refresh_primitives || !output_types.empty())
+    refresh_accepted_primitives(*phydro, vars, _eb.get(), _eb_neutral_u);
+  return apply_redo(vars, 0);
+}
+
+int MeshBlockImpl::check_redo(Variables &vars, bool refresh_primitives) {
+  if (!options->redo()) return accept_unchecked(vars, refresh_primitives);
   return apply_redo(vars, decide_retry({this}, {&vars}));
 }
 

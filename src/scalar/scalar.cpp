@@ -67,10 +67,8 @@ void ScalarImpl::reset() {
   auto nc2 = pcoord->options->nc2();
   auto nc3 = pcoord->options->nc3();
 
-  // R-4's coordinate reset, so boundary.prescribed books with the face areas
-  // (S step 4); the scalar fluxes stay float64, as before
-  freg.reset(pcoord.get(), PrecisionPolicy("float64"), nvar(),
-             RegisterRequest());
+  // Tracer face fluxes use the same precision as their carrier mass flux.
+  freg.reset(pcoord.get(), pmb->policy, nvar(), RegisterRequest());
   _flux1 = register_buffer("F1", freg.totals()[0]);
   _flux2 = register_buffer("F2", freg.totals()[1]);
   _flux3 = register_buffer("F3", freg.totals()[2]);
@@ -98,18 +96,20 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
   auto ph = pmb->phydro;
   // the TOTAL dry density (anomaly storage adds the reference)
   auto rho = ph->dry_density(other.at("hydro_u")).to(u.options()).unsqueeze(0);
+  auto face_u = ph->fp32() ? pmb->policy.cast(Quantity::kFlux, u) : u;
+  auto face_rho = rho.to(face_u.scalar_type());
   // r = q_face / rho_face; q / rho of cell averages is second order (S177)
   std::optional<CutCellReconstruction> cut;
   if (auto eb = pmb->eb_geometry())
     cut.emplace(
-        *eb, u / rho,
+        *eb, face_u / face_rho,
         std::max(precon1->pinterp1->stencils(), precon->pinterp1->stencils()) /
                 2 +
             1);
   auto face_r = [&](int dim) {
     auto recon = dim == DIM1 ? precon1 : precon;
-    auto rf = recon->forward(rho, dim), r = u / rho;  // donor r if rf <= 0
-    auto lr = torch::where(rf > 0., recon->forward(u, dim) / rf,
+    auto rf = recon->forward(face_rho, dim), r = face_u / face_rho;
+    auto lr = torch::where(rf > 0., recon->forward(face_u, dim) / rf,
                            torch::stack({r.roll(1, dim), r}));
     return cut ? cut->faces(lr, dim, recon->pinterp1->stencils() / 2 + 1) : lr;
   };
@@ -127,7 +127,7 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
   torch::Tensor rlr[3], mass[3] = {row(1), row(2), row(3)};
   if (_flux1.defined()) {
     rlr[0] = face_r(DIM1);
-    put(_flux1, priemann->forward(rlr[0][ILT], rlr[0][IRT], DIM1, mass[0]));
+    _flux1.copy_(priemann->forward(rlr[0][ILT], rlr[0][IRT], DIM1, mass[0]));
   }
 
   // cubed sphere: DIRECTION-SUFFIXED keys, as the hydro's, resolve the L/R
@@ -159,14 +159,16 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
     if (!flux[d]->defined()) continue;
     auto dcov = ph->scalar_flux_covariance(rlr[d][ILT], rlr[d][IRT], 3 - d);
     if (!dcov.defined()) {
-      put(*flux[d],
+      flux[d]->copy_(
           priemann->forward(rlr[d][ILT], rlr[d][IRT], 3 - d, mass[d]));
       continue;
     }
     cov = true;
     auto vel = mass[d] - ph->flux_covariance_dry(3 - d);
-    put(*flux[d],
-        priemann->forward(rlr[d][ILT], rlr[d][IRT], 3 - d, vel) + dcov);
+    // The covariance can include wide geometry. Round the completed face
+    // flux into its register before either neighbouring cell consumes it.
+    flux[d]->copy_(priemann->forward(rlr[d][ILT], rlr[d][IRT], 3 - d, vel) +
+                   dcov);
   }
 
   supply_prescribed(freg, pmb, {});

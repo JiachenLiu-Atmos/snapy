@@ -485,13 +485,21 @@ void MeshImpl::print_cycle_info(MeshVariables const& vars, double time,
                    std::numeric_limits<double>::max_digits10 - 3, " energy=");
 }
 
-int MeshImpl::check_redo(MeshVariables& vars) {
+int MeshImpl::check_redo(MeshVariables& vars) { return check_redo(vars, true); }
+
+int MeshImpl::check_redo(MeshVariables& vars, bool refresh_primitives) {
   TORCH_CHECK(vars.size() == blocks.size(),
               "Mesh::check_redo expects one Variables map per local MeshBlock");
 
   auto sig = snap::SignalHandler::GetInstance();
   if (!blocks.empty() && sig->CheckSignalFlags(blocks.front().get())) {
     return -1;
+  }
+
+  if (!options->block()->redo()) {
+    for (size_t i = 0; i < blocks.size(); ++i)
+      blocks[i]->accept_unchecked(vars[i], refresh_primitives);
+    return 0;
   }
 
   std::vector<MeshBlockImpl*> impls;

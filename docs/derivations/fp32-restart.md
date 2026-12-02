@@ -25,12 +25,14 @@ They cannot provide the new grid identity check. Perturbation fluxes require
 the original density/energy and species backgrounds even for legacy files;
 current composition must not be substituted for initial composition.
 
-With perturbation fluxes enabled, the destination `dynamics/precision` selects
-the stored hydro and scalar dtype. FP32-to-FP64 resume promotes exact stored
-anomalies; FP64-to-FP32 resume rounds anomalies once. Geometry, backgrounds,
-total primitives and characteristic-outflow references remain FP64. Same-dtype
-continuation is exact with unchanged physics/configuration and arithmetic;
-cross-dtype evolution is compared numerically. Legacy
+With perturbation fluxes enabled, both dynamics precision settings now store
+FP64 hydro and scalar state on CPU and CUDA and write metadata `[1, 64]`.
+The loader promotes the saved values from earlier FP32 checkpoints exactly.
+It uses the stored anomaly directly, including when it is smaller than an
+ulp of the total. Geometry, backgrounds, total primitives and
+characteristic-outflow references use FP64. Continuing a new checkpoint with
+the same arithmetic reproduces the uninterrupted run. Changing the face
+precision can change subsequent updates. Legacy
 anomaly-storage emulation without perturbation fluxes retains its saved dtype.
 
 Replacing a mesh may leave old Python block references alive temporarily. Local

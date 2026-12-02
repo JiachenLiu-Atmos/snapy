@@ -57,15 +57,14 @@ def precision_cases(outflow=False, rest=False):
         block.make_outputs(bv, 0.25, True)
         (path,) = glob.glob("*.final.restart")
         data = load_restart(path, 0)
-        assert data["hydro_restart_metadata"].tolist() == [1, 32 if source == "float32" else 64]
+        assert data["hydro_restart_metadata"].tolist() == [1, 64]
         run_steps(block, bv, 4, dt=0.05)
         oracle = interior(block, block.total_u(bv))
         for target in ("float32", "float64"):
             resume = make(True, precision=target, scheme=9, outflow=outflow, outputs=outputs)
             rv, time = resume.initialize_from_restart(path)
-            dtype = torch.float32 if target == "float32" else torch.float64
-            assert time == 0.25 and rv["hydro_u"].dtype == dtype
-            assert torch.equal(rv["hydro_u"], saved.to(dtype))
+            assert time == 0.25 and rv["hydro_u"].dtype == torch.float64
+            assert torch.equal(rv["hydro_u"], saved)
             assert "hydro_restart_metadata" not in rv
             assert not any(k.startswith("hydro_ref_x") for k in rv)
             for name, field in (("u0", "hydro_ref"), ("species0", "hydro_ref_species")):
@@ -82,6 +81,16 @@ def precision_cases(outflow=False, rest=False):
             error = ((total - oracle).abs() / scale).max().item()
             assert error < 2.0e-5, error
             print(f"restart {source}->{target}: normalized error={error:.3e}", flush=True)
+        if source == "float32" and not outflow and not rest:
+            old = dict(data)
+            old["hydro_u_stored"] = data["hydro_u_stored"].float()
+            old["hydro_restart_metadata"] = torch.tensor([1, 32], dtype=torch.int64)
+            save(old, "old-fp32.restart")
+            resume = make(True, precision="float32", scheme=9)
+            rv, _ = resume.initialize_from_restart("old-fp32.restart")
+            assert rv["hydro_u"].dtype == torch.float64
+            assert torch.equal(rv["hydro_u"].cpu(), old["hydro_u_stored"].double())
+            run_steps(resume, rv, 1, dt=0.05)
         legacy = {
             k: v
             for k, v in data.items()
@@ -142,7 +151,7 @@ def main():
                     for rank in range(4):
                         assert load_restart(path, rank)["hydro_restart_metadata"].tolist() == [
                             1,
-                            32,
+                            64,
                         ]
                     os.unlink(path)
             finally:

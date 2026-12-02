@@ -3,6 +3,26 @@ Reconstruction Module
 
 .. module:: snapy
 
+Fifth-order WENO
+----------------
+
+Select WENO-Z with ``wenoz`` or Jiang–Shu WENO with ``weno5``. Both need
+three ghost cells. For a shock problem, apply nonlinear reconstruction to
+density, velocity, pressure and species in both directions.
+
+.. code-block:: yaml
+
+   dynamics:
+     reconstruct:
+       vertical:   {type: wenoz, shock: true}
+       horizontal: {type: wenoz, shock: true}
+
+With ``shock: false``, velocity and pressure use the fifth-order linear
+scheme and density and species use the selected WENO weights. On uniform
+CPU and CUDA grids, WENO-Z computes the two face states together. Stretched
+x1 grids and cubed-sphere radial columns use the local finite-volume
+coefficients for each face.
+
 Classes
 -------
 
@@ -13,21 +33,14 @@ ReconstructOptions
 
    Reconstruction scheme configuration options.
 
-   .. staticmethod:: from_yaml(filename: str, verbose: bool = False) -> ReconstructOptions
+   .. method:: interp() -> InterpOptions
+               interp(value: InterpOptions) -> ReconstructOptions
 
-      Load ReconstructOptions from a YAML file.
+      Get or set the interpolation options. For example, in Python use
+      ``ReconstructOptions().interp(InterpOptions("wenoz")).shock(True)``.
 
-      :param filename: Path to YAML file
-      :type filename: str
-      :param verbose: Enable verbose output
-      :type verbose: bool, optional
-      :return: ReconstructOptions loaded from file
-      :rtype: ReconstructOptions
+   .. method:: shock() -> bool
+               shock(value: bool) -> ReconstructOptions
 
-   .. method:: type() -> str
-               type(value: str) -> ReconstructOptions
-
-      Get or set the reconstruction type.
-
-      :return: Reconstruction type (e.g., "plm", "ppm", "weno")
-      :rtype: str
+      Apply the selected nonlinear scheme to velocity and pressure as well
+      as density and species when enabled.

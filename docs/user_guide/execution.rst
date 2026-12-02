@@ -37,7 +37,7 @@ Numerical support is the eager columns; graph support is separate.
    :header: "Case", "eager FP64", "eager FP32", "graph FP64", "graph FP32"
 
    "Cartesian dry, 1 block", "yes", "yes", "yes (below)", "yes (below)"
-   "Cartesian, N blocks, UCX ranks", "yes", "yes", "no (G4)", "no (G4)"
+   "Cartesian, N blocks, UCX ranks", "yes", "yes", "yes (ranks, below)", "yes (ranks, below)"
    "kintera moist", "yes", "partly", "no (G2)", "no (G2)"
    "vertical implicit correction", "yes", "Cartesian ideal-moist", "yes (below)", "yes (below)"
    "cubed sphere", "yes", "no (G5)", "no (G6)", "no (G6)"
@@ -49,6 +49,12 @@ case: a CUDA device, Cartesian geometry, one species, no reactions, the EOS
 limiter off, an ideal-moist EOS, the hllc Riemann solver, rk3, one block,
 no solid mask and constant gravity. Its vertical implicit solve reads the
 block's device timestep.
+
+The stage executor supports both ``rk2`` and ``rk3``. The production
+Double Mach reflection example captures one graph per RK2 stage on CUDA
+with the default ``execution: auto``. The driver updates the moving shock
+boundary before each stage and checks step acceptance after both stages.
+Its output reports ``graph_captures`` and ``graph_replays``.
 
 CUDA graphs support
 ``const-gravity``, ``coriolis``, ``diffusion``, ``body-heat``, ``bot-heat``,
@@ -112,6 +118,57 @@ key component changed.
 
 ``MeshBlock.execution_report()`` counts captures, replays, eager stages and
 held graphs.
+
+Ranks
+-----
+
+The ranks of a process group (``torchrun``, one or more blocks per rank)
+capture their stages as one process does. This needs a communicator that
+sends CUDA tensors: ``BACKEND=ucx`` with a ``commux`` built with CUDA. A
+stage's graphs stay on the rank's device. The ghost exchange after each
+stage runs on the host between the graphs, and an exchange inside a stage
+(conversion-order 4's primitive ghosts, the cubed sphere's panel seams) cuts
+its segment in two graphs with the sends and receives between them.
+
+Each rank captures on its own, when its own graphs are missing or stale (its
+first step, a restart, ``bump_config_generation()``), and the ranks need not
+run the same execution: a rank that captures, a rank that replays and a rank
+that runs eagerly all meet at an exchange once per stage. A capture runs its
+segment five times (three warm-ups, the capture and the replay) and keeps
+only the replay's result, so in the first four an exchange with another rank
+does not reach that rank: what it would receive is replaced by the block's
+own values (its edge cells for ghosts, its own rows for a seam's fluxes).
+The replay exchanges with the other ranks as an eager stage does: each
+exchange posts its sends and receives in one host step and waits for them in
+a later one, so two exchanges can be in flight together. Blocks of the same
+process still capture together.
+
+An x1 split (``nb1 > 1``) still runs eager, in one process or several.
+
+Step acceptance and pressure flux
+---------------------------------
+
+``integration.redo`` defaults to ``true``. Setting it to ``false`` accepts
+each completed step without evaluating retry flags, reading them back to the
+host, or reducing them across ranks. Use the same setting on every rank.
+Accepted-step observers still run. By default ``check_redo(vars)`` refreshes
+``hydro_w`` for adaptive timesteps and diagnostics. A fixed-step caller that
+reads only conserved variables can call
+``check_redo(vars, refresh_primitives=False)`` to skip this conversion when
+redo is disabled and the run has no configured outputs. In that case
+``hydro_w`` contains the primitives at the start of the last RK stage.
+
+In mixed precision, ``dynamics.perturbation-flux: false`` makes HLLC carry
+the total pressure in its momentum flux. This skips the perturbation EOS,
+background pressure shifts at faces, and separate background gradient.
+The Cartesian shock sweeps share one FP32 copy of the primitive state.
+The Double Mach reflection example uses total pressure. In a stratified
+atmosphere, use ``perturbation-flux: true`` when the pressure differences
+that drive the flow approach the spacing between FP32 values at the
+background pressure. At 100,000 Pa that spacing is 0.0078125 Pa. Splitting
+subtracts the reference before rounding the face pressure to FP32, so the
+Riemann solver can resolve a smaller difference. Both treatments compute
+the gravity-enabled x1 hydrostatic reference in FP64 on CPU and CUDA.
 
 Benchmark
 ---------
