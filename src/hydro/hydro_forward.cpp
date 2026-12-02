@@ -472,9 +472,8 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
                          precon23->pinterp1->stencils()) /
                         2 +
                     1,
-                std::array<torch::Tensor, 3>{pmb->pcoord->dx1f,
-                                             pmb->pcoord->dx2f,
-                                             pmb->pcoord->dx3f},
+                std::array<torch::Tensor, 3>{
+                    pmb->pcoord->dx1f, pmb->pcoord->dx2f, pmb->pcoord->dx3f},
                 sphere_eb ? pmb : nullptr, true);
 
   // hydrostatic pressure correction
@@ -793,7 +792,8 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
         reconstruct_faces(*this, dir, face_w, split, base,
                           fp32() && split && panel_faces ? &pressure : nullptr);
     if (sphere_eb)
-      faces = cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1);
+      faces =
+          cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1);
     if (panel_faces) {
       send["hydro_wl:+"] = faces[ILT];
       send["hydro_wr:-"] = faces[IRT];

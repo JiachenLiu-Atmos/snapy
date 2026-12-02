@@ -39,8 +39,8 @@ torch::Tensor nodal_phi(const CoordinateImpl& c, int panel,
 SphereLevel ridge(double vf, double amp) {
   return [vf, amp](double r, const Vec3& x) {
     const double s = std::sqrt(1. / 3);
-    double d2 = (x.x - s) * (x.x - s) + (x.y - s) * (x.y - s) +
-                (x.z - s) * (x.z - s);
+    double d2 =
+        (x.x - s) * (x.x - s) + (x.y - s) * (x.y - s) + (x.z - s) * (x.z - s);
     return r - (10.3333 - vf / 3 + amp / 3 * std::exp(-d2 / (0.283 * 0.283)));
   };
 }
@@ -56,9 +56,8 @@ struct SphereRun {
       auto c = block->pcoord;
       auto l = block->get_layout();
       int p = std::get<2>(l->loc_of(l->options->rank()));
-      auto g = EBGeometry::from_cubed_sphere_level_set(nodal_phi(*c, p, level),
-                                                       c->x1f, c->x2f, c->x3f,
-                                                       p);
+      auto g = EBGeometry::from_cubed_sphere_level_set(
+          nodal_phi(*c, p, level), c->x1f, c->x2f, c->x3f, p);
       block->set_embedded_boundary(g);
       auto w = torch::zeros_like(block->phydro->named_buffers()["D"]);
       w[IDN].fill_(1.);
@@ -254,8 +253,8 @@ TEST(SphereEmbeddedTransport, near_degenerate_ridge_accepts_face_metrics) {
     EXPECT_LT(sliver, 1e-2);  // the deck really is near-degenerate
     auto dt = run->m->max_time_step(run->vars);
     for (int step = 0; step < 3; ++step) run->advance(dt);
-    EXPECT_TRUE(torch::allclose(run->budgets(false), run->budgets(true),
-                                1e-12, 1e-12));
+    EXPECT_TRUE(
+        torch::allclose(run->budgets(false), run->budgets(true), 1e-12, 1e-12));
   }
 }
 
@@ -296,8 +295,8 @@ TEST(SphereEmbeddedTransport, rotated_sliver_face_vector_is_rejected) {
     accept(face);
     ADD_FAILURE() << "accepted a rotated face vector (f=" << fj << ")";
   } catch (const c10::Error& err) {
-    EXPECT_NE(std::string(err.what()).find(
-                  "face vector inconsistent with face metric"),
+    EXPECT_NE(std::string(err.what())
+                  .find("face vector inconsistent with face metric"),
               std::string::npos)
         << err.what();
   }

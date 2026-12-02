@@ -1,8 +1,9 @@
 #include "sphere_reconstruction.hpp"
 
+#include <snap/layout/cubed_sphere_constants.h>
+
 #include <snap/eb/geometry.hpp>
 #include <snap/eb/sphere_transport.hpp>
-#include <snap/layout/cubed_sphere_constants.h>
 #include <snap/mesh/meshblock.hpp>
 
 namespace snap {
@@ -91,10 +92,10 @@ SphereStencil::SphereStencil(const MeshBlockImpl& b, const EBGeometry& g,
   // whose fluid centroid sits a small fraction of the cell width off
   // laterally, sets the lateral slope by itself; that slope is extrapolated
   // across the wide cell to its side faces, and a rest state over a sloped
-  // floor grows from round-off. Each owner scales the world-frame offsets to all six of its
-  // neighbours with its own E, so a neighbour on another panel, across a seam
-  // or a cube corner, is treated like any other; its frame never enters.
-  // On a Cartesian grid E = diag(dx1, dx2, dx3), as in CutCellStencil.
+  // floor grows from round-off. Each owner scales the world-frame offsets to
+  // all six of its neighbours with its own E, so a neighbour on another panel,
+  // across a seam or a cube corner, is treated like any other; its frame never
+  // enters. On a Cartesian grid E = diag(dx1, dx2, dx3), as in CutCellStencil.
   auto E = data.slice(0, 10, 19).reshape({3, 3, -1}).permute({2, 1, 0});
   auto to_cell = torch::linalg_inv(E.to(torch::kCPU, torch::kFloat64)).to(E);
   dx = torch::einsum("nij,jkn->ikn", {to_cell, dx});
