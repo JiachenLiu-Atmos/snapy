@@ -91,6 +91,8 @@ struct MeshBlockOptionsImpl {
   //! refused instead (auto then means cuda-graph)
   ADD_ARG(std::string, execution) = "auto";
   ADD_ARG(bool, execution_strict) = false;
+  //! Check accepted steps for retry causes (integration.redo).
+  ADD_ARG(bool, redo) = true;
 
   //! output
   ADD_ARG(std::string, basename) = "";
@@ -318,6 +320,10 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
 
   //! > 0: redo the step; 0: accepted; < 0: terminate
   int check_redo(Variables& vars);
+  int check_redo(Variables& vars, bool refresh_primitives);
+  //! Fixed-step callers that only consume conserved state can skip the
+  //! final U->W when retry checks are off and there are no outputs.
+  int accept_unchecked(Variables& vars, bool refresh_primitives);
 
   //! this block's retry causes (one host read; no reduction)
   std::array<bool, 6> local_redo_flags(Variables const& vars);

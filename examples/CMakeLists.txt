@@ -3,6 +3,7 @@
 # =================
 
 setup_problem(shock)
+setup_problem(double_mach)
 setup_problem(straka)
 setup_problem(bryan)
 setup_problem(jupiter_evap_precip_1d)

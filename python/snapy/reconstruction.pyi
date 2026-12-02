@@ -131,8 +131,8 @@ class Reconstruct:
 
         The x1 sweep then RUNS these rows (readable as the buffers
         "interp1.cm_x1", "interp1.cp_x1", "interp2.cm_x1", "interp2.cp_x1",
-        which exist only after this call), x2/x3 are refused, and so is a
-        module whose type is not weno5 or cp5 (note Sec. 4.7, bc29594f).
+        which exist only after this call). The supported schemes are weno5,
+        wenoz and cp5 on x1 (note Sec. 4.7, bc29594f).
         """
         ...
 

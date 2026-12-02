@@ -73,7 +73,7 @@ def make_case(precision, device, execution="eager", strict=False):
     ratio = torch.zeros_like(w[:1]) + (z / 6400.0).clamp(0.0, 1.0)
     state, _ = block.initialize({"hydro_w": w, "scalar_r": ratio})
     expected = getattr(torch, precision)
-    assert state["hydro_u"].dtype == state["scalar_s"].dtype == expected
+    assert state["hydro_u"].dtype == state["scalar_s"].dtype == torch.float64
     assert block.module("hydro").buffer("F1").dtype == expected
     return block, state, cfg, rd, cp, x, z
 

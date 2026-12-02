@@ -50,7 +50,7 @@ struct RefPeek : HydroImpl {
 
 // The seam check uses the cell pressure reference, pref.
 torch::Tensor pref_of(Hydro const& hydro, torch::Tensor const& w) {
-  return ((*hydro).*RefPeek::ptr())(w, torch::Tensor()).pref;
+  return ((*hydro).*RefPeek::ptr())(ReferenceInput{w, {}}).pref;
 }
 
 Mesh make_mesh(int nb1) {

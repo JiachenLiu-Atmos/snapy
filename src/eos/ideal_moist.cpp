@@ -92,9 +92,13 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
   int ny = nvar() - ICY;
   TORCH_CHECK(stored.size(0) == nvar() && species0.size(0) == ny,
               "ideal-moist perturbations: species count mismatch");
-  auto s0 = species0.expand({ny, u.size(1), u.size(2), u.size(3)});
-  auto rho0 = torch::cat({ref[0].unsqueeze(0), s0}, 0);
-  auto drho = torch::cat({u[IDN].unsqueeze(0), u.narrow(0, ICY, ny) - s0}, 0);
+  auto rho0 = ref[0].unsqueeze(0);
+  auto drho = u[IDN].unsqueeze(0);
+  if (ny > 0) {
+    auto s0 = species0.expand({ny, u.size(1), u.size(2), u.size(3)});
+    rho0 = torch::cat({rho0, s0}, 0);
+    drho = torch::cat({drho, u.narrow(0, ICY, ny) - s0}, 0);
+  }
 
   // Compare host options, preserving double-valued constants even after
   // Module::to(float32). Warmup populates device tensors before graph capture.
@@ -120,10 +124,11 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
   auto const& offset = split_offset_;
   auto const& gas = split_gas_;
   auto dot = [](torch::Tensor const& r, torch::Tensor const& c) {
+    if (r.size(0) == 1) return r[0] * c[0];
     return (r * c.view({-1, 1, 1, 1})).sum(0);
   };
-  auto density0 = rho0.sum(0);
-  auto density_delta = drho.sum(0);
+  auto density0 = ny ? rho0.sum(0) : rho0[0];
+  auto density_delta = ny ? drho.sum(0) : drho[0];
   auto density = density0 + density_delta;
   auto momentum = u.narrow(0, IVX, 3);
   auto raised = momentum.clone();
@@ -199,6 +204,19 @@ torch::Tensor IdealMoistImpl::compute(std::string ab,
   }
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+IdealMoistImpl::energy_gamma_sound_speed(torch::Tensor const& w) {
+  int ny = nspecies();
+  if (ny == 0) return EquationOfStateImpl::energy_gamma_sound_speed(w);
+  auto yfrac = w.narrow(0, ICY, ny);
+  auto fsig = f_sig(yfrac);
+  auto feps = f_eps(yfrac);
+  auto e = _prim2intEng(w, fsig, feps);
+  auto gamma = 1. + (gammad_(pthermo->options->cref_R()[0]) - 1.) * feps / fsig;
+  auto c = ideal_sound_speed_(w, gamma);
+  return {e, gamma, c};
+}
+
 void IdealMoistImpl::_cons2prim(torch::Tensor cons, torch::Tensor& prim,
                                 bool limit) {
   if (limit) limit_totals_(cons);
@@ -236,8 +254,18 @@ torch::Tensor IdealMoistImpl::_prim2intEng(torch::Tensor prim) {
     return ie0;
   }
 
+  return _prim2intEng(prim, f_sig(yfrac), f_eps(yfrac));
+}
+
+torch::Tensor IdealMoistImpl::_prim2intEng(torch::Tensor prim,
+                                           torch::Tensor const& fsig,
+                                           torch::Tensor const& feps) {
+  int ny = nspecies();
+  auto yfrac = prim.narrow(0, ICY, ny);
+  auto gammad = gammad_(pthermo->options->cref_R()[0]);
+
   // TODO(cli) iteration needed here
-  auto ie = prim[IPR] * f_sig(yfrac) / f_eps(yfrac) / (gammad - 1);
+  auto ie = prim[IPR] * fsig / feps / (gammad - 1);
 
   // add the internal energy offset
   auto yd = 1. - species_total(yfrac);

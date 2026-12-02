@@ -14,7 +14,7 @@ enum class Quantity {
   kHydroState,   // hydro_u, anomaly form
   kBackup,       // u0, s0: always the storage dtype
   kScalarState,  // scalar_s
-  kFlux,         // fluxes, du
+  kFlux,         // reconstructed faces and their fluxes
   kReference,    // reference and geometry masters
   kPrimitive,    // hydro_w totals
   kImplicit,     // vertical implicit solve; storage: its FP64 stage
@@ -37,12 +37,11 @@ class PrecisionPolicy {
     auto const w = wide(device);
     auto narrow = _fp32 ? torch::kFloat32 : w;
     _rows.fill({w, w});
-    for (auto q :
-         {Quantity::kHydroState, Quantity::kBackup, Quantity::kScalarState,
-          Quantity::kFlux, Quantity::kImplicit})
-      _rows[static_cast<int>(q)] = {narrow, narrow};
+    // Round the face solve once. Conserved state, flux differences and every
+    // RK stage retain the wide dtype, including the evolving anomalies.
+    _rows[static_cast<int>(Quantity::kFlux)] = {narrow, narrow};
     _rows[static_cast<int>(Quantity::kReference)].compute = narrow;
-    _rows[static_cast<int>(Quantity::kImplicit)].storage = w;
+    _rows[static_cast<int>(Quantity::kImplicit)].compute = narrow;
     if (implicit != "auto")  // float32 or float64 overrides the block
       _rows[static_cast<int>(Quantity::kImplicit)].compute =
           implicit == "float32" ? torch::kFloat32 : w;

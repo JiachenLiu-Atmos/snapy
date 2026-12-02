@@ -23,19 +23,16 @@ snap::MeshBlock vic_block() {
       snap::MeshBlockOptionsImpl::from_yaml("test_tracer_dry_convention.yaml"));
 }
 
-bool narrow_row(Quantity q) {
-  return q == Quantity::kHydroState || q == Quantity::kBackup ||
-         q == Quantity::kScalarState || q == Quantity::kFlux ||
-         q == Quantity::kImplicit;
-}
-
 void expect_rows(PrecisionPolicy const& p, torch::Dtype narrow,
                  torch::Dtype wide) {
   for (int i = 0; i < static_cast<int>(Quantity::kCount); ++i) {
     auto q = static_cast<Quantity>(i);
     // kImplicit stores its FP64 stage (the boundary and the retry) wide
-    auto storage = narrow_row(q) && q != Quantity::kImplicit ? narrow : wide;
-    auto compute = narrow_row(q) || q == Quantity::kReference ? narrow : wide;
+    auto storage = q == Quantity::kFlux ? narrow : wide;
+    auto compute = q == Quantity::kFlux || q == Quantity::kImplicit ||
+                           q == Quantity::kReference
+                       ? narrow
+                       : wide;
     EXPECT_EQ(p.storage(q), storage) << "row " << i;
     EXPECT_EQ(p.compute(q), compute) << "row " << i;
   }
@@ -65,13 +62,31 @@ TEST(PrecisionPolicy, MpsHoldsNoFloat64) {
 TEST(PrecisionPolicy, CastAndStore) {
   PrecisionPolicy p("float32");
   auto x = torch::rand({4}, torch::kFloat64);
-  auto s = p.store(Quantity::kHydroState, x);
+  EXPECT_TRUE(p.store(Quantity::kHydroState, x).is_same(x));
+  auto s = p.store(Quantity::kFlux, x);
   EXPECT_EQ(s.scalar_type(), torch::kFloat32);
   EXPECT_TRUE(torch::equal(s, x.to(torch::kFloat32)));
   // already in the dtype: the tensor itself, no copy
-  EXPECT_TRUE(p.store(Quantity::kHydroState, s).is_same(s));
+  EXPECT_TRUE(p.store(Quantity::kFlux, s).is_same(s));
   EXPECT_TRUE(p.cast(Quantity::kPrimitive, x).is_same(x));
   EXPECT_EQ(p.cast(Quantity::kPrimitive, s).scalar_type(), torch::kFloat64);
+}
+
+TEST(PrecisionPolicy, AreaWeightedFaceDifferenceUsesWideProducts) {
+  auto opts =
+      snap::MeshBlockOptionsImpl::from_yaml("test_tracer_dry_convention.yaml");
+  opts->hydro()->precision("float32").anomaly(true).perturbation_flux(true);
+  opts->hydro()->riemann()->type("hllc");
+  auto b = snap::MeshBlock(opts);
+  auto c = b->pcoord;
+  // Neighbouring representable face fluxes with a large common offset.
+  auto f = (8388608. + torch::arange(c->options->nc1(), torch::kFloat32))
+               .view({1, 1, 1, -1})
+               .expand({1, c->options->nc3(), c->options->nc2(), -1});
+  auto expected = c->divergence(f.to(torch::kFloat64), {}, {});
+  auto actual = c->divergence(f, {}, {});
+  ASSERT_EQ(actual.scalar_type(), torch::kFloat64);
+  EXPECT_TRUE(torch::equal(actual, expected));
 }
 
 // the block policy is built for the block's device, by reset() and to()

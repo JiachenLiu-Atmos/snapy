@@ -103,8 +103,13 @@ def run(steps, precision="float32", restart_at=None, device=None):
             block.forward(bv, dt, stage)
         status = block.check_redo(bv)
         assert status == 0, (step, status)
-        assert bv["hydro_u"].dtype == (torch.float32 if precision == "float32" else torch.float64)
+        assert bv["hydro_u"].dtype == torch.float64
         assert bv["scalar_s"].dtype == bv["hydro_u"].dtype
+        if step == 0:
+            face_dtype = torch.float32 if precision == "float32" else torch.float64
+            for name in ("F1", "F2", "F3"):
+                assert block.module("scalar").buffer(name).dtype == face_dtype
+            assert block.module("scalar").buffer("D").dtype == torch.float64
         assert torch.isfinite(bv["scalar_s"]).all()
         assert torch.isfinite(bv["hydro_u"]).all()
         if (step + 1) % 100 == 0 or step == 0:
