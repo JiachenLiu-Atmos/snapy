@@ -9,7 +9,7 @@ import torch
 import yaml
 
 
-def make_block(directory, nx3=1):
+def make_block(directory, nx3=1, *, scheme=0, half_width=2400.0, solver="hllc"):
     cfg = {
         "reference-state": {"Tref": 250.0, "Pref": 100000.0},
         "species": [{"name": "dry", "composition": {"N": 2}, "cv_R": 2.5}],
@@ -18,8 +18,8 @@ def make_block(directory, nx3=1):
             "bounds": {
                 "x1min": 0.0,
                 "x1max": 2400.0,
-                "x2min": -2400.0,
-                "x2max": 2400.0,
+                "x2min": -half_width,
+                "x2max": half_width,
                 "x3min": 0.0,
                 "x3max": 150.0 * nx3 if nx3 > 1 else 1.0,
             },
@@ -30,7 +30,7 @@ def make_block(directory, nx3=1):
             "conversion-order": 2,
             "flux-covariance": False,
             "x1-mass-covariance": False,
-            "riemann-solver": {"type": "hllc"},
+            "riemann-solver": {"type": solver},
             "reconstruct": {
                 d: {"type": "weno5", "shock": False, "scale": False}
                 for d in ("vertical", "horizontal")
@@ -49,19 +49,21 @@ def make_block(directory, nx3=1):
                 for s in ("inner", "outer")
             }
         },
-        "integration": {"type": "rk3", "implicit-scheme": 0, "cfl": 0.45},
+        "integration": {"type": "rk3", "implicit-scheme": scheme, "cfl": 0.45},
     }
     path = directory / "gravity.yaml"
     path.write_text(yaml.safe_dump(cfg))
     return snapy.MeshBlock(snapy.MeshBlockOptions.from_yaml(str(path)))
 
 
-def check(directory, moving, height_field=False):
-    block = make_block(directory)
+def check(directory, moving, height_field=False, *, scheme=0, solver="hllc"):
+    # The wider columns admit a vertical acoustic Courant number above one.
+    half_width = 24000.0 if scheme else 2400.0
+    block = make_block(directory, scheme=scheme, half_width=half_width, solver=solver)
     coord = block.module("coord")
     z, x, y = [coord.buffer(f"x{i}f") for i in (1, 2, 3)]
     _, xx = torch.meshgrid(y, x, indexing="ij")
-    surface = 215.0 + 137.0 * torch.cos(math.pi * xx / 2400.0)
+    surface = 215.0 + 137.0 * torch.cos(math.pi * xx / half_width)
     geometry = snapy.EmbeddedBoundaryGeometry
     if height_field:
         eb = geometry.from_height_field(surface, z, x, y)
@@ -70,6 +72,7 @@ def check(directory, moving, height_field=False):
     block.set_embedded_boundary(eb)
     interior = block.part((0, 0, 0), False)[1:]
     alpha = eb.volume_fraction[interior]
+    assert (alpha == 0).any()
     assert 0 < alpha[alpha > 0].min() < 0.2
     rd = 8.31446261815324 / block.module("hydro.eos").species_weight()
     potential = 9.81 * eb.cell_centroid[0]
@@ -90,8 +93,8 @@ def check(directory, moving, height_field=False):
         )
 
     initial = totals()
-    for _ in range(30):
-        dt = block.max_time_step(fields)
+    for _ in range(3 if scheme else 30):
+        dt = 1.5 if scheme else block.max_time_step(fields)
         for stage in range(len(block.module("intg").stages)):
             block.forward(fields, dt, stage)
         assert block.check_redo(fields) == 0
@@ -106,7 +109,8 @@ def check(directory, moving, height_field=False):
         .max()
     )
     print(
-        f"moving={moving}, min fluid fraction={alpha[alpha > 0].min():.4g}, "
+        f"scheme={scheme}, solver={solver}, moving={moving}, "
+        f"min fluid fraction={alpha[alpha > 0].min():.4g}, "
         f"mass, total energy, PE relative changes={error.tolist()}, max speed={speed:.6g}"
     )
     if moving:
@@ -203,6 +207,15 @@ if __name__ == "__main__":
         for moving in (False, True):
             check(Path(directory), moving)
             check(Path(directory), moving, height_field=True)
+            for scheme in (1, 9):
+                for solver in ("hllc", "lmars"):
+                    check(
+                        Path(directory),
+                        moving,
+                        height_field=True,
+                        scheme=scheme,
+                        solver=solver,
+                    )
         for curvature in (0.0, 0.00002):
             check_wall_pressure(Path(directory), curvature)
         check_saddle(Path(directory))

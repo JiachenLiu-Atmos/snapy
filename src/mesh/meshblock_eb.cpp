@@ -362,17 +362,16 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
     const auto& e = phydro->peos->options;
     TORCH_CHECK(
         !sphere && gravity->grav2() == 0. && gravity->grav3() == 0. &&
-            gravity->non_hydrostatic() == 1. && !phydro->options->icorr() &&
-            type == "ideal-gas" && phydro->peos->nvar() == ICY &&
-            !pscalar->nvar() && !phydro->fp32() &&
-            phydro->options->conversion_order() == 2 &&
+            gravity->non_hydrostatic() == 1. && type == "ideal-gas" &&
+            phydro->peos->nvar() == ICY && !pscalar->nvar() &&
+            !phydro->fp32() && phydro->options->conversion_order() == 2 &&
             !phydro->flux_covariance() && !phydro->x1_mass_covariance() &&
             options->coord()->nx1() > 1 && !disabled[0] &&
             (!disabled[1] || options->coord()->global_nx2() == 1) &&
             (!disabled[2] || options->coord()->global_nx3() == 1) &&
             !options->layout()->periodic_z() &&
             Exchange(this).kind(0) != FaceKind::periodic,
-        "experimental embedded gravity requires explicit dry Cartesian FP64 "
+        "experimental embedded gravity requires dry Cartesian FP64 "
         "dynamics, "
         "vertical gravity, nonperiodic x1, second-order conversion and no flux "
         "covariance or passive scalars");

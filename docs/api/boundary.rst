@@ -99,12 +99,13 @@ schemes 1 and 9, HLLC or LMARS wall pressure, and a single block through the
 resolved vertical direction with reflecting ends. See the column and wall
 settings in :doc:`../user_guide/configuration`. Mapped embedded boundaries
 require explicit transport. Both use total-state dynamics with the
-ideal-gas, ideal-moist, or moist-mixture EOS. Experimental vertical gravity is available for explicit Cartesian FP64 dry
-ideal-gas dynamics with a positive isothermal reference state, second-order
-conversion, and both flux covariance options disabled. It requires a resolved,
-nonperiodic vertical direction and zero passive scalars. Embedded diffusive
-fluxes remain unsupported. Assign
-geometry to every block of a decomposed mesh, including blocks containing
+ideal-gas, ideal-moist, or moist-mixture EOS. Explicit transport and vertical
+implicit schemes 1 and 9 support experimental vertical gravity for Cartesian
+FP64 dry ideal-gas dynamics with a positive isothermal reference state,
+second-order conversion, and both flux covariance options disabled. Gravity
+requires a resolved, nonperiodic vertical direction and zero passive scalars.
+Embedded diffusive fluxes remain unsupported. Assign geometry to every block
+of a decomposed mesh, including blocks containing
 only fluid. Restarts store geometry and resume the accepted state. Input
 decks and checkpoints containing the former Boolean solid mask must be
 recreated with the geometry interface.
