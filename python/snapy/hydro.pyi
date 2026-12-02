@@ -114,6 +114,17 @@ class HydroOptions:
     def perturbation_flux(self, value: bool) -> "HydroOptions": ...
 
     @overload
+    def level_set_velocity(self) -> bool:
+        """Reconstruct vertical velocity at open faces next to a shallow 2-D
+        height field using the stationary level-set condition. For dry
+        Cartesian embedded gravity on uniform horizontal spacing. Deck key
+        `dynamics/level-set-velocity`."""
+        ...
+
+    @overload
+    def level_set_velocity(self, value: bool) -> "HydroOptions": ...
+
+    @overload
     def precision(self) -> str:
         """Dynamics precision: float64 or float32. Deck key
         `dynamics/precision`."""

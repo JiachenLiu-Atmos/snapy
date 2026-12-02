@@ -418,6 +418,9 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
                        ? pmb->eb_gravity()
                        : nullptr;
   auto recon_w = eg ? eg->normalized(w, *pmb) : w;
+  auto terrain = eg ? eg->terrain_velocity.get() : nullptr;
+  HeightGraphVelocity::Coefficients terrain_coeff;
+  if (terrain) terrain_coeff = terrain->fit(w);
   std::optional<CutCellReconstruction> cut;
   if (eb)
     cut.emplace(*eb, recon_w,
@@ -574,6 +577,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
         cut ? cut->faces(wtmp, DIM1, precon1->pinterp1->stencils() / 2 + 1)
             : wtmp;
 
+    if (terrain) terrain->top_face(wlr1, terrain_coeff);
     if (eg) eg->restore(wlr1, 0);
 
     // Compute hydrostatic pressure correction
@@ -851,6 +855,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
         cut && !sphere_eb
             ? cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1)
             : faces;
+    if (terrain && dir.dim == DIM2) terrain->side_faces(lr, terrain_coeff);
     if (eg) eg->restore(lr, 3 - dir.dim);
     solve_faces(*this, dir, lr, split, background, c2, covariance);
     if (dir.disabled) return false;

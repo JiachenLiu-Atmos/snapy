@@ -46,6 +46,16 @@ wind. Where the upper fluid stencil is unavailable or the reconstructed
 state is inadmissible, the solver uses its limited wall reconstruction.
 Restart files preserve the height graph.
 
+For smooth two-dimensional ridges, the Agnesi example sets
+``level-set-velocity: true`` under ``dynamics`` (default ``false``). This uses
+the stationary slip condition :math:`w-u H_x=0` at terrain height :math:`H(x)`.
+Two fluid-volume averages determine a quadratic in height above the terrain
+for :math:`w-u H_x`. Its face averages supply vertical velocity to the
+Riemann solver next to the wall. This option requires dry Cartesian embedded
+gravity, uniform x2 spacing with at least two ghost cells, and an
+x3-independent height field wholly inside the lowest x1 row. Every terrain
+vertex, including those in ghost columns, must lie below the row's top face.
+
 Alternatively, use ``from_metrics`` with the fluid volume fraction, fluid
 centroid, three staggered face fractions and centroids, outward wall area
 vector, wall centroid, and the three coordinate face arrays. Centroids are in

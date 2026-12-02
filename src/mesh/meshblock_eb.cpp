@@ -350,6 +350,13 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
                 "reflecting endpoints");
   }
   auto gravity = phydro->options->grav();
+  if (phydro->options->level_set_velocity())
+    TORCH_CHECK(g.height.defined() && gravity && gravity->grav1() != 0. &&
+                    options->coord()->global_nx3() == 1 &&
+                    options->coord()->nx2() > 1 &&
+                    options->coord()->nghost() >= 2,
+                "level-set-velocity requires a 2-D x1-x2 height field with "
+                "vertical gravity and at least two horizontal ghost cells");
   if (gravity && (gravity->grav1() != 0. || gravity->grav2() != 0. ||
                   gravity->grav3() != 0.)) {
     const auto& e = phydro->peos->options;

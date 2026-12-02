@@ -168,4 +168,67 @@ void HeightGraphPressure::apply(torch::Tensor wall, const torch::Tensor &w,
   wall[IPR].flatten().index_copy_(0, cells_,
                                   torch::where(valid, pressure, trace[IPR]));
 }
+
+HeightGraphVelocity::HeightGraphVelocity(const MeshBlockImpl &block) {
+  auto coord = block.pcoord;
+  row_ = coord->il();
+  const auto &height = block.eb_geometry()->height;
+  auto h = height[0];
+  auto top = coord->x1f[row_ + 1];
+  TORCH_CHECK(torch::equal(h, height[1]) &&
+                  ((h >= coord->x1f[row_]) & (h < top)).all().item<bool>(),
+              "level-set-velocity requires terrain independent of x3 with "
+              "all nodal heights in the first x1 cell (below its top face)");
+  const auto &dx = coord->dx2f;
+  TORCH_CHECK(torch::allclose(dx, dx[0].expand_as(dx), 1.e-10, 0.),
+              "level-set-velocity requires uniform x2 spacing");
+  auto left = h.slice(0, 0, -1), right = h.slice(0, 1);
+  auto rise = right - left;
+  slope_ = rise / dx;
+  face_slope_ = 0.5 * (slope_ + slope_.roll(1, -1));
+  face_depth_ = top - left;
+  depth_ = top - 0.5 * (left + right);
+  auto variance = rise.square() / 12.;
+  depth2_ = depth_.square() + variance;
+
+  // Column averages of s and s^2 in the clipped row and full row above.
+  auto dz = coord->dx1f[row_ + 1];
+  s1_ = 0.5 * depth2_ / depth_;
+  t1_ = (depth_.square() + 3. * variance) / 3.;
+  s2_ = depth_ + 0.5 * dz;
+  t2_ = depth2_ + depth_ * dz + dz.square() / 3.;
+  det_ = s1_ * t2_ - s2_ * t1_;
+}
+
+HeightGraphVelocity::Coefficients HeightGraphVelocity::fit(
+    const torch::Tensor &w) const {
+  auto q = [&](int i) {
+    return w[IVX].select(-1, i) - slope_ * w[IVY].select(-1, i);
+  };
+  auto q1 = q(row_), q2 = q(row_ + 1);
+  return {(q1 * t2_ - q2 * t1_) / det_, (s1_ * q2 - s2_ * q1) / det_};
+}
+
+void HeightGraphVelocity::top_face(torch::Tensor faces,
+                                   const Coefficients &coeff) const {
+  const auto &[b, c] = coeff;
+  // Only the lower donor at the top of the terrain row uses this fit.
+  auto vel = faces[ILT].select(-1, row_ + 1);
+  vel[IVX].copy_(slope_ * vel[IVY] + b * depth_ + c * depth2_);
+}
+
+void HeightGraphVelocity::side_faces(torch::Tensor faces,
+                                     const Coefficients &coeff) const {
+  const auto &[b, c] = coeff;
+  for (int side : {ILT, IRT}) {
+    auto at_face = [&](const torch::Tensor &v) {
+      auto half = 0.25 * (v.roll(-1, -1) - v.roll(1, -1));
+      return side == ILT ? (v + half).roll(1, -1) : v - half;
+    };
+    // Average q over the open vertical segment of this x2 face.
+    auto vel = faces[side].select(-1, row_);
+    vel[IVX].copy_(face_slope_ * vel[IVY] + 0.5 * face_depth_ * at_face(b) +
+                   face_depth_.square() * at_face(c) / 3.);
+  }
+}
 }  // namespace snap

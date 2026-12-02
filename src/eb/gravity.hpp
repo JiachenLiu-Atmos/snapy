@@ -22,6 +22,7 @@ struct EBGravity {
 
   double g, pref, rt;
   std::shared_ptr<HeightGraphPressure> topography;
+  std::shared_ptr<HeightGraphVelocity> terrain_velocity;
   torch::Tensor sigma, rho0, energy0, phi, wall_sigma, force0;
   std::array<torch::Tensor, 3> face_sigma, work_low, work_high;
 };

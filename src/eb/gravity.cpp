@@ -16,6 +16,9 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
   pref = th->Pref();
   if (eb.height.defined())
     topography = std::make_shared<HeightGraphPressure>(b);
+  if (b.phydro->options->level_set_velocity() &&
+      c->options->x1min() == c->options->global_x1min())
+    terrain_velocity = std::make_shared<HeightGraphVelocity>(b);
   double z0 = c->options->global_x1min();
   phi = -g * (eb.cell_centroid[0] - z0);
   sigma = (-phi / rt).exp();
