@@ -355,8 +355,8 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   freg.end_stage(dt);
 
   // -------- (4) multi-stage averaging --------
-  auto combine = [&](torch::Tensor const &initial, torch::Tensor &state,
-                     torch::Tensor const &tendency) {
+  auto combine = [&](torch::Tensor const& initial, torch::Tensor& state,
+                     torch::Tensor const& tendency) {
     if (state.is_cuda() && state.scalar_type() == torch::kFloat64 &&
         initial.options().type_equal(state.options()) &&
         tendency.options().type_equal(state.options()) &&
@@ -367,7 +367,7 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
         !initial._fw_grad(0).defined() && !state._fw_grad(0).defined() &&
         !tendency._fw_grad(0).defined() &&
         at::native::call_rk_stage.is_device_supported(at::kCUDA)) {
-      auto const &weight = pintg->stages.at(stage);
+      auto const& weight = pintg->stages.at(stage);
       at::native::call_rk_stage(at::kCUDA, initial, state, tendency,
                                 weight.wght0(), weight.wght1(), weight.wght2());
       torch::autograd::increment_version(state);
