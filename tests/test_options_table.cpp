@@ -19,7 +19,6 @@
 #include <yaml-cpp/yaml.h>
 
 // snap
-#include <snap/bc/internal_boundary.hpp>
 #include <snap/coord/coordinate.hpp>
 #include <snap/hydro/hydro.hpp>
 #include <snap/layout/layout.hpp>
@@ -310,26 +309,6 @@ TEST(options_table, lane_s_rows_match_parsers) {
             << nlayout << std::endl;
   EXPECT_GT(ngeom, 50);
   EXPECT_GT(nlayout, 20);
-}
-
-// boundary-condition/internal is a struct table: its members, defaults and
-// reader are generated from src/options/internal_boundary.yaml.
-TEST(options_table, internal_boundary_struct_table) {
-  auto def = InternalBoundaryOptionsImpl::create();
-  EXPECT_EQ(def->max_iter(), 5);
-  EXPECT_EQ(def->solid_density(), 1.e3);
-  EXPECT_EQ(def->solid_pressure(), 1.e9);
-  auto none = InternalBoundaryOptionsImpl::from_yaml(YAML::Load("{}"));
-  EXPECT_EQ(none->max_iter(), 5);
-  EXPECT_EQ(none->solid_density(), 1.e3);
-  EXPECT_EQ(none->solid_pressure(), 1.e9);
-  auto set = InternalBoundaryOptionsImpl::from_yaml(
-      YAML::Load("{max-iter: 7, solid-density: 2.5, solid-pressure: 3.e5}"));
-  EXPECT_EQ(set->max_iter(), 7);
-  EXPECT_EQ(set->solid_density(), 2.5);
-  EXPECT_EQ(set->solid_pressure(), 3.e5);
-  EXPECT_THROW(InternalBoundaryOptionsImpl::from_yaml(YAML::Load("{bad: 1}")),
-               std::exception);
 }
 
 // The cross-option checks of the geometry table refuse what lane S refuses.

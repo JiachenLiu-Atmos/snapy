@@ -355,6 +355,9 @@ class FluxRegister {
   void post_split(int dim, std::string const& name, torch::Tensor const& flux,
                   double weight, StepDt dt);
 
+  void post_wall_pressure(int dim, torch::Tensor const& rate);
+  torch::Tensor wall_impulse() const { return _wall_impulse; }
+
   torch::Tensor split_rec(int dim) const { return _rec.at(dim - 1); }
   torch::Tensor split_direct(int dim) const { return _direct.at(dim - 1); }
 
@@ -396,6 +399,7 @@ class FluxRegister {
   //! before) per row booked as name, through the wall batch when one is set,
   //! else now. before: the written faces' values, gathered by the caller
   //! (undefined: gathered here)
+  torch::Tensor _wall_rate, _wall_impulse;
   void overwrite_(int dim, std::string const& name, torch::Tensor const& after,
                   torch::Tensor const& faces = torch::Tensor(),
                   torch::Tensor const& before = torch::Tensor());

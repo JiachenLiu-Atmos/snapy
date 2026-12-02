@@ -234,14 +234,9 @@ TEST(flux_positivity, the_limiter_keeps_the_wall_faces_prescribed) {
   EXPECT_LT(fon, foff) << "the limiter withheld nothing: the gate is empty";
 }
 
-// #315: the settling part of the carry
-// comes from the sedimentation's own buffer, which a prescribed solid face
-// still carries after the sweep's apply, so the carry can leave an energy
-// flux on that face; the carry must then mark the direction so the
-// post-implicit apply re-prescribes it (RED at 3a2283bc: |T_IPR| ~ 1 on the
-// solid faces with the mark clear; GREEN: 0, the removal booked). The same
-// column with cloud settling at -2 m/s and a solid cell in the middle.
-TEST(flux_positivity, the_settling_carry_calls_for_the_solid_faces_apply) {
+// The settling carry must leave reflecting walls with zero energy and mass
+// flux.
+TEST(flux_positivity, settling_carry_respects_reflecting_walls) {
   auto card = YAML::LoadFile(kCard);
   card["dynamics"]["equation-of-state"]["limiter"] = true;
   card["dynamics"]["flux-covariance"] = false;
@@ -267,29 +262,21 @@ TEST(flux_positivity, the_settling_carry_calls_for_the_solid_faces_apply) {
   double fall[6] = {1., 0.1, 0.01, 0.01, 0.1, 1.};
   for (int c = 0; c < 6; ++c)
     w.narrow(0, ICY, 2).select(-1, il + c).mul_(fall[c]);
-  auto solid = torch::zeros(
-      {coord->options->nc3(), coord->options->nc2(), coord->options->nc1()},
-      torch::kBool);
-  solid.select(-1, il + 3).fill_(true);  // one solid cell: faces il+3, il+4
   Variables vars;
   vars["hydro_w"] = w;
-  vars["solid"] = solid;
   block->initialize(vars);
   block->phydro->forward(1., vars.at("hydro_u"), vars);
 
   auto& freg = block->phydro->flux_register();
   auto t = freg.total(1);
   ASSERT_TRUE(t.defined());
-  for (int p : {il + 3, il + 4})
+  for (int p : {il, coord->iu() + 1})
     for (int r = 0; r < t.size(0); ++r) {
       if (r == IVX || r == IVY || r == IVZ) continue;  // the free rows
       EXPECT_EQ(t[r].select(-1, p).abs().max().item<double>(), 0.)
-          << "row " << r << " on the solid face " << p;
+          << "row " << r << " on the reflecting face " << p;
     }
   EXPECT_FALSE(freg.written_since_prescribed(1));
-  // In this column the settling part reaching the solid faces is 0, so the
-  // carry leaves nothing there with or without the apply: the full path is a
-  // guard, the unit case below is the RED/GREEN pair.
 }
 
 // #315, the unit case: a settling flux through a prescribed face

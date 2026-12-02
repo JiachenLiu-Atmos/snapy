@@ -29,12 +29,17 @@
 
 namespace snap {
 
-static void refresh_accepted_primitives(HydroImpl &hydro,
-                                        Variables const &vars) {
+static void refresh_accepted_primitives(HydroImpl &hydro, Variables const &vars,
+                                        EBGeometry const *eb,
+                                        torch::Tensor const &neutral_u) {
   // The EOS may limit its input in place. The accepted conserved state is
-  // also the RK input for the next step.
+  // also the RK input for the next step. Covered cells see the neutral state.
   DeferVaporCheck defer(hydro.peos.get());
-  hydro.peos->forward(vars.at("hydro_u").clone(), vars.at("hydro_w"));
+  auto const &hydro_u = vars.at("hydro_u");
+  auto checked = eb ? torch::where(eb->flags.eq(2),
+                                   neutral_u.to(hydro_u.options()), hydro_u)
+                    : hydro_u.clone();
+  hydro.peos->forward(checked, vars.at("hydro_w"));
 }
 
 int MeshBlockImpl::apply_redo(Variables &vars, int causes) {
@@ -107,14 +112,25 @@ torch::Tensor MeshBlockImpl::local_redo_flag_tensor(Variables const &vars) {
   // Retain the checked primitives for output and the next timestep.
   // A rejected step restores both fields in apply_redo.
   auto const &hydro_w = vars.at("hydro_w");
-  refresh_accepted_primitives(*phydro, vars);
+  refresh_accepted_primitives(*phydro, vars, _eb.get(), _eb_neutral_u);
   auto w = hydro_w.index(interior);
   auto const &eos = phydro->peos->options;
   // negated so a NaN, which fails every comparison, counts as a hit
-  auto floor = (w[IDN].min() > 1.001 * eos->density_floor()).logical_not();
+  auto fluid = _eb ? _eb->flags.ne(2).index(
+                         part({0, 0, 0}, PartOptions().exterior(false).ndim(3)))
+                   : torch::Tensor();
+  auto floor_hit = [&](int row, double threshold) {
+    if (!_eb) return (w[row].min() > threshold).logical_not();
+    return ((w[row] > threshold).logical_not() & fluid).any();
+  };
+  auto floor = floor_hit(IDN, 1.001 * eos->density_floor());
   if (w.size(0) > IPR) {  // shallow water carries no pressure row
-    floor = floor.logical_or(
-        (w[IPR].min() > 1.001 * eos->pressure_floor()).logical_not());
+    floor = floor.logical_or(floor_hit(IPR, 1.001 * eos->pressure_floor()));
+  }
+  if (_eb) {
+    auto const &mon = phydro->flux_register().monitor();
+    floor =
+        floor.logical_or(mon.retry_flags[mon.retry_index("eb.inadmissible")]);
   }
   auto opts = hydro_u.options();
   auto zero = torch::zeros({}, opts);
@@ -211,7 +227,7 @@ int MeshBlockImpl::check_redo(Variables &vars) {
 
 int MeshBlockImpl::accept_unchecked(Variables &vars, bool refresh_primitives) {
   if (refresh_primitives || !output_types.empty())
-    refresh_accepted_primitives(*phydro, vars);
+    refresh_accepted_primitives(*phydro, vars, _eb.get(), _eb_neutral_u);
   return apply_redo(vars, 0);
 }
 

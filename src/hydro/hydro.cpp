@@ -9,6 +9,7 @@
 #include <snap/snap.h>
 
 #include <snap/coord/x1_centroid.hpp>
+#include <snap/eb/geometry.hpp>
 #include <snap/layout/exchange.hpp>
 #include <snap/mesh/meshblock.hpp>
 #include <snap/utils/log.hpp>
@@ -190,7 +191,7 @@ void HydroImpl::reset() {
   req.minima = {"ef.pos_min"};
   // V3 I-5: lane I's cause (R.rst 4.5), the only one flagged here; the EOS
   // causes reach check_redo through the EOS status, not the register
-  req.retry = {"implicit.column"};
+  req.retry = {"implicit.column", "eb.inadmissible"};
   // conserve-axial-momentum exact: A's riemann.central on the x2/x3 faces
   // (R-2), kept until the next stage
   paam->request(req);
@@ -310,13 +311,15 @@ std::pair<int, int> HydroImpl::x1_neighbors() const {
   return Exchange(pmb).x1_neighbors();
 }
 
-double HydroImpl::max_time_step(torch::Tensor w, torch::Tensor solid) const {
+double HydroImpl::max_time_step(torch::Tensor w) const {
   auto sub3 = pmb->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
 
   auto cs = peos->sound_speed(w);
 
-  if (solid.defined()) {
-    cs = torch::where(solid, 1.e-8, cs);
+  if (auto eb = pmb->eb_geometry()) {
+    auto covered = eb->volume_fraction.eq(0).to(w.device());
+    w = torch::where(covered.unsqueeze(0), 0., w);
+    cs = torch::where(covered, 0., cs);
   }
 
   auto dt_min = torch::tensor({1.e9, 1.e9, 1.e9},
@@ -410,9 +413,7 @@ void HydroImpl::prepare_implicit(torch::Tensor const& w) {
 
 torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
                                                     torch::Tensor const& w,
-                                                    StepDt dt,
-                                                    Variables const& other,
-                                                    StepDt post_dt) {
+                                                    StepDt dt, StepDt post_dt) {
   if (!picorr) return torch::Tensor();
   // V3 I-4: the solve posts its face transfers into total(1), which the hydro
   // rewrites each stage, its flux on or off
@@ -424,15 +425,7 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
               "[Hydro] implicit scheme requires nb1 = 1 (no x1 decomposition): "
               "the vertical solve has no cross-rank coupling.");
 
-  torch::Tensor wi;
-  if (other.count("solid")) {
-    wi = torch::where(other.at("solid").unsqueeze(0).expand_as(w),
-                      other.at("fill_solid_hydro_w"), w);
-    du.masked_fill_(other.at("solid").unsqueeze(0).expand_as(du), 0.0);
-  } else {
-    wi = w;
-  }
-
+  auto wi = w;
   auto destination = du;
   auto const& row = pmb->policy.row(Quantity::kImplicit);
   // a solve narrower than its FP64 stage (on MPS both rows are FP32)
@@ -453,9 +446,8 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
     du = narrow_rhs;
     wi = wi.to(torch::kFloat32);
   }
-  auto solid = other.count("solid") ? other.at("solid") : torch::Tensor();
-  auto correction = picorr->forward_masked(du, wi, peos->adiabatic_index(wi),
-                                           dt, solid, &freg, post_dt);
+  auto correction = picorr->forward_stage(du, wi, peos->adiabatic_index(wi), dt,
+                                          &freg, post_dt);
   // V3 I-6: the predicated FP64 stage, always run with the FP32 solve and
   // its fallback: only the columns whose FP32 solve failed are solved again,
   // from rhs64 and wi64, and no host read decides it; the other columns keep
@@ -463,8 +455,8 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   torch::Tensor retry;
   if (solve_float && options->icorr()->fallback_fp64()) {
     retry = picorr->stage_failed();
-    picorr->forward_masked(rhs64, wi64, peos->adiabatic_index(wi64), dt, solid,
-                           &freg, post_dt, retry);
+    picorr->forward_stage(rhs64, wi64, peos->adiabatic_index(wi64), dt, &freg,
+                          post_dt, retry);
     correction = picorr->merge_fp64(retry);
     picorr->count_fp64_columns(retry);
     freg.monitor().count("implicit.fp64_columns", retry);

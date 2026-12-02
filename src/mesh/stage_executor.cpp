@@ -611,7 +611,7 @@ std::vector<std::string> StageExecutor::vars_reasons(Variables const& vars) {
   auto it = vars.find("hydro_u");
   if (it == vars.end() || !it->second.defined() || !it->second.is_cuda())
     why.push_back("the state is not on a CUDA device");
-  if (vars.count("solid")) why.push_back("a solid mask is set");
+
   return why;
 }
 
@@ -694,6 +694,7 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
     why.push_back(
         "an x1 split (pz > 1): its relays inside the stage are not cut into "
         "segments yet (P2, P3)");
+  if (pmb->eb_geometry()) why.push_back("embedded boundary geometry is set");
   auto source_reasons = pmb->phydro->sources.capture_reasons();
   why.insert(why.end(), source_reasons.begin(), source_reasons.end());
   // an outflow (radiating) ghost fill checks its inputs on the host (#314):

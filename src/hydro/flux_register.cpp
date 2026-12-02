@@ -451,6 +451,7 @@ void FluxRegister::reset(int nvar, std::array<int64_t, 3> const& cells,
   _pfree = {};
   _prow = {};
   _pwall_set = {false, false, false};
+  _wall_rate = _wall_impulse = torch::Tensor();
   _coord = nullptr;
   _slot = {};
   _monitor.reset(req);
@@ -499,6 +500,7 @@ void FluxRegister::begin_attempt_() {
 }
 
 void FluxRegister::begin_step() {
+  if (_wall_impulse.defined()) _wall_impulse.zero_();
   begin_attempt_();
   _monitor.begin_step();
 }
@@ -506,6 +508,7 @@ void FluxRegister::begin_step() {
 // V3 S4: the monitor's rollback, not its begin_step, so its host stage
 // bookkeeping survives for a graph-replayed redo (RegisterMonitor::rollback)
 void FluxRegister::rollback() {
+  if (_wall_impulse.defined()) _wall_impulse.zero_();
   begin_attempt_();
   _monitor.rollback();
 }
@@ -807,6 +810,18 @@ void FluxRegister::begin_stage(int stage, harp::IntegratorWeight const& w) {
   _w2 = w.wght2();
   _in_stage = true;
   _monitor.begin_stage(stage);
+  if (_wall_rate.defined()) _wall_rate.zero_();
+}
+
+void FluxRegister::post_wall_pressure(int dim, torch::Tensor const& rate) {
+  TORCH_CHECK(_in_stage && dim >= 1 && dim <= 3);
+  if (!_wall_rate.defined() || _wall_rate.device() != rate.device()) {
+    _wall_rate = torch::zeros(
+        {_total[dim - 1].size(0)},
+        rate.options().dtype(PrecisionPolicy::wide(rate.device())));
+    _wall_impulse = torch::zeros_like(_wall_rate);
+  }
+  _wall_rate[IVX + dim - 1].copy_(rate);
 }
 
 void FluxRegister::end_stage(StepDt dt) {
@@ -822,6 +837,7 @@ void FluxRegister::end_stage(StepDt dt) {
     axpy_(_rec[d].mul_(_w1), _total[d].to(_rec[d].scalar_type()), w2dt);
     torch::add_out(_step[d], _rec[d], _direct[d]);
   }
+  if (_wall_rate.defined()) axpy_(_wall_impulse.mul_(_w1), _wall_rate, w2dt);
   _monitor.end_stage(_w1, w2dt);
   _in_stage = false;
 }

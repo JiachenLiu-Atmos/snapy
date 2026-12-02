@@ -236,7 +236,6 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
 }
 
 void supply_prescribed(FluxRegister& reg, MeshBlockImpl const* pmb,
-                       torch::Tensor const& solid,
                        std::vector<int> const& free_rows,
                        std::array<std::vector<int>, 2> const& x1_wall_rows) {
   auto c = pmb->pcoord;
@@ -250,7 +249,6 @@ void supply_prescribed(FluxRegister& reg, MeshBlockImpl const* pmb,
   for (int dim = 1; dim <= 3; ++dim) {
     auto t = reg.total(dim);
     if (!t.defined()) continue;
-    int axis = 3 - dim;  // of a [nc3, nc2, nc1] face tensor
     std::vector<int64_t> planes;
     std::vector<std::vector<int>> rows;  // each plane's free rows
     for (int lu = 0; lu < 2; ++lu) {
@@ -262,30 +260,7 @@ void supply_prescribed(FluxRegister& reg, MeshBlockImpl const* pmb,
         rows.back().insert(rows.back().end(), x1_wall_rows[lu].begin(),
                            x1_wall_rows[lu].end());
     }
-    if (!solid.defined()) {  // V3 E: the wall planes alone, no full mask
-      reg.set_prescribed_walls(dim, planes, rows);
-      continue;
-    }
-    auto faces =
-        torch::zeros(t.sizes().slice(1), t.options().dtype(torch::kBool));
-    for (auto p : planes) faces.select(axis, p).fill_(true);
-    // face i lies between cells i - 1 and i
-    auto s = (solid != 0).to(faces.device());
-    int64_t n = s.size(axis);
-    faces.narrow(axis, 1, n - 1)
-        .logical_or_(
-            s.narrow(axis, 0, n - 1).logical_or(s.narrow(axis, 1, n - 1)));
-    auto mask = faces.unsqueeze(0).repeat({t.size(0), 1, 1, 1});
-    for (int r : free_rows) mask[r].fill_(false);
-    // the x1 wall planes' extra free rows, on the wall planes alone
-    if (dim == 1)
-      for (int lu = 0; lu < 2; ++lu) {
-        int64_t p = kPlane[0][lu];
-        if (std::find(planes.begin(), planes.end(), p) == planes.end())
-          continue;
-        for (int r : x1_wall_rows[lu]) mask[r].select(axis, p).fill_(false);
-      }
-    reg.set_prescribed(dim, mask, torch::zeros_like(t));
+    reg.set_prescribed_walls(dim, planes, rows);
   }
 }
 
