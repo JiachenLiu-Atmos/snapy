@@ -105,7 +105,9 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
         *eb, face_u / face_rho,
         std::max(precon1->pinterp1->stencils(), precon->pinterp1->stencils()) /
                 2 +
-            1);
+            1,
+        std::array<torch::Tensor, 3>{pmb->pcoord->dx1f, pmb->pcoord->dx2f,
+                                     pmb->pcoord->dx3f});
   auto face_r = [&](int dim) {
     auto recon = dim == DIM1 ? precon1 : precon;
     auto rf = recon->forward(face_rho, dim), r = face_u / face_rho;
