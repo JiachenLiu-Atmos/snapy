@@ -438,7 +438,10 @@ EBGeometry EBGeometry::from_cubed_sphere_metrics(
       auto center = read_vec(g.face_centroid[d], j);
       check_point(center, lo, hi);
       auto expected = d == 0 ? (area / lo[0]) * center : f * unclipped;
-      TORCH_CHECK(norm(vec - expected) <= 256 * eps * area,
+      // Clip points and the cross products of clipped edges carry round-off
+      // of order eps times the full face, which does not shrink with the open
+      // fraction: a ~1e-3 sliver differs by ~0.5 eps * full (snapy #376 F3b).
+      TORCH_CHECK(norm(vec - expected) <= 256 * eps * full,
                   "cubed-sphere EB face vector inconsistent with face metric");
     });
   }
