@@ -428,6 +428,9 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
                          precon23->pinterp1->stencils()) /
                         2 +
                     1,
+                std::array<torch::Tensor, 3>{pmb->pcoord->dx1f,
+                                             pmb->pcoord->dx2f,
+                                             pmb->pcoord->dx3f},
                 sphere_eb ? pmb : nullptr, true);
 
   // hydrostatic pressure correction

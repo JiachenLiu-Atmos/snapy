@@ -74,7 +74,9 @@ TEST(EmbeddedBoundary, cut_cell_faces_at_a_local_pressure_minimum) {
     return 10. + 0.75 * x[0] - 0.25 * x[1];
   };
   auto state = torch::stack({pressure, linear(g.cell_centroid)});
-  CutCellReconstruction cut(g, state, 2);
+  // Unit cells: the fit in cell widths is the physical fit.
+  CutCellReconstruction cut(g, state, 2,
+                            {torch::diff(xy), torch::diff(xy), torch::diff(z)});
   auto regular = torch::zeros_like(torch::stack({state, state}));
   for (int d : {0, 1}) {
     auto faces = cut.faces(regular, 3 - d, 2);
