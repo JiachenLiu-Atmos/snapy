@@ -83,4 +83,20 @@ TEST(Mesh, check_redo_is_one_decision_across_ranks) {
         mesh->blocks[i]->phydro->peos->compute("U->W", {saved[i].clone()});
     EXPECT_TRUE(torch::equal(vars[i].at("hydro_w"), restored_w));
   }
+
+  // All ranks use the same integration setting. With checks off a floor hit
+  // on one rank is accepted and does not roll back the other blocks.
+  mesh_opts->block()->redo(false);
+  if (rank == 0)
+    vars[0].at("hydro_u")[IDN].fill_(
+        block_opts->hydro()->eos()->density_floor());
+  for (size_t i = 0; i < vars.size(); ++i)
+    saved[i] = vars[i].at("hydro_u").clone();
+  EXPECT_EQ(mesh->check_redo(vars), 0);
+  for (size_t i = 0; i < vars.size(); ++i) {
+    EXPECT_TRUE(torch::equal(vars[i].at("hydro_u"), saved[i]));
+    auto expected =
+        mesh->blocks[i]->phydro->peos->compute("U->W", {saved[i].clone()});
+    EXPECT_TRUE(torch::equal(vars[i].at("hydro_w"), expected));
+  }
 }

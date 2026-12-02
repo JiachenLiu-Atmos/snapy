@@ -2,6 +2,8 @@
 
 // C/C++
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 // snap
 #include <snap/eb/geometry.hpp>
@@ -148,7 +150,8 @@ void post_riemann_events(RiemannSolverImpl const& solver,
 torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
                                 torch::Tensor const& w,
                                 IdealMoistPerturbations const* perturb,
-                                torch::Tensor& background) {
+                                torch::Tensor& background,
+                                torch::Tensor* total_pressure) {
   enum { DIM1 = 3, DIM2 = 2, DIM3 = 1 };
   int dim = dir.dim;
   auto& monitor = hydro.flux_register().monitor();
@@ -156,7 +159,7 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   // conversion order 4: x2/x3 faces read density-weighted u and q (#289)
   auto const* conv = dim == DIM1 ? nullptr : hydro.conversion4();
   auto const& in = conv ? conv->horizontal_input(w) : w;
-  if (!hydro.fp32()) {
+  if (!hydro.fp32() || !perturb) {
     auto lr = recon->forward(in, dim);
     post_face_floors(*recon, monitor);
     return lr;
@@ -174,42 +177,51 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   auto lr = recon->forward(input, dim, false);
   post_face_floors(*recon, monitor);
   // FaceFloor on the FP32 split path: the total face states this path
-  // floors itself, on the faces the reconstruction computes
-  auto count_below = [&](torch::Tensor const& x, double floor, int axis) {
+  // floors itself, on the faces the reconstruction computes (counted with
+  // dynamics/face-event-counts only)
+  auto count_floor = [&](char const* name, torch::Tensor const& x, double floor,
+                         int axis) {
+    if (!hydro.options->face_event_counts()) return;
     int ng = recon->pinterp1->stencils() / 2 + 1;
     int64_t n = x.size(axis);
     int64_t il = ng, iu = n - ng;
-    return (x < floor).narrow(axis, il, std::min<int64_t>(iu + 2, n) - il);
+    // The configured floor is a double. A scalar comparison on a float
+    // tensor rounds it to float, so round the strict upper bound upward.
+    if (x.scalar_type() == torch::kFloat32 && static_cast<float>(floor) < floor)
+      floor = std::nextafter(static_cast<float>(floor),
+                             std::numeric_limits<float>::infinity());
+    monitor.count(
+        name, (x < floor).narrow(axis, il, std::min<int64_t>(iu + 2, n) - il));
   };
   // Horizontal Cartesian sweeps need FP64 only for pressure cancellation.
-  // Covariance consumers still require total face states; retain their path.
+  // On the sphere, only total pressure travels separately to the adjacent
+  // panel, where the two reconstructed sides determine a common gauge.
   bool active_horizontal = (dim == DIM2 && !hydro.options->disable_flux_x2()) ||
                            (dim == DIM3 && !hydro.options->disable_flux_x3());
-  if (active_horizontal && !hydro.flux_covariance()) {
-    background = static_face_gauge(perturb->pressure0, dim - 1);
-    auto pressure = lr.select(1, IPR).to(torch::kFloat64);
-    pressure += gauge;
-    monitor.count(
-        "face_floor.p",
-        count_below(pressure, hydro.peos->options->pressure_floor(), dim));
+  if (total_pressure || (active_horizontal && !hydro.flux_covariance() &&
+                         hydro.pmb->pcoord->options->type() == "cartesian")) {
+    auto pressure = lr.select(1, IPR) + gauge;
+    count_floor("face_floor.p", pressure, hydro.peos->options->pressure_floor(),
+                dim);
     pressure.clamp_min_(hydro.peos->options->pressure_floor());
-    pressure -= background;
-    lr.select(1, IPR).copy_(pressure);
-    monitor.count("face_floor.rho",
-                  count_below(lr.select(1, IDN),
-                              hydro.peos->options->density_floor(), dim));
+    if (total_pressure) {
+      *total_pressure = pressure;
+    } else {
+      background = static_face_gauge(perturb->pressure0, dim - 1);
+      lr.select(1, IPR).copy_(pressure - background);
+    }
+    count_floor("face_floor.rho", lr.select(1, IDN),
+                hydro.peos->options->density_floor(), dim);
     lr.select(1, IDN).clamp_min_(hydro.peos->options->density_floor());
     return lr;
   }
   lr = lr.to(torch::kFloat64);
   for (int side : {ILT, IRT}) {
     lr[side][IPR] += gauge;
-    monitor.count("face_floor.p",
-                  count_below(lr[side][IPR],
-                              hydro.peos->options->pressure_floor(), dim - 1));
-    monitor.count("face_floor.rho",
-                  count_below(lr[side][IDN],
-                              hydro.peos->options->density_floor(), dim - 1));
+    count_floor("face_floor.p", lr[side][IPR],
+                hydro.peos->options->pressure_floor(), dim - 1);
+    count_floor("face_floor.rho", lr[side][IDN],
+                hydro.peos->options->density_floor(), dim - 1);
     lr[side][IPR].clamp_min_(hydro.peos->options->pressure_floor());
     lr[side][IDN].clamp_min_(hydro.peos->options->density_floor());
   }
@@ -236,10 +248,18 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
     // be hydrostatic. Its full gradient is retained in the momentum source.
     // A static gauge keeps physical pressure increments in the Riemann
     // flux instead of moving them into a difference of large backgrounds.
-    background = static_face_gauge(perturb->pressure0, dim - 1);
-    lr = lr.clone();
-    lr[ILT][IPR] -= background;
-    lr[IRT][IPR] -= background;
+    // Both panels have the same pair of total interface pressures after
+    // face-state exchange. Their mean gives the owner and receiver the same
+    // scalar to subtract before rotating and reconciling the residual flux.
+    if (dim != 3 && hydro.pmb->options->layout()->is_cubed_sphere())
+      background = 0.5 * (lr[ILT][IPR] + lr[IRT][IPR]);
+    else
+      background = static_face_gauge(perturb->pressure0, dim - 1);
+    auto pressure = lr.select(1, IPR) - background;
+    lr = hydro.fp32() ? lr.to(torch::kFloat32, /*non_blocking=*/false,
+                              /*copy=*/true)
+                      : lr.clone();
+    lr.select(1, IPR).copy_(pressure);
   }
   if (hydro.fp32()) lr = lr.to(torch::kFloat32);
   hydro.priemann->forward_perturbations(lr[ILT], lr[IRT], dim, flux, background,

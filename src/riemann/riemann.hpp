@@ -168,6 +168,8 @@ using riemann_fn = void (*)(at::TensorIterator& iter, int kind, int dim,
                             at::Tensor const& cv_ratio_m1,
                             at::Tensor const& u0);
 
+using dry_face_thermo_fn = void (*)(at::TensorIterator& iter, double gm1);
+DECLARE_DISPATCH(dry_face_thermo_fn, call_dry_face_thermo);
 DECLARE_DISPATCH(riemann_fn, call_riemann);
 
 }  // namespace at::native

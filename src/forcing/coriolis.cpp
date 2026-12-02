@@ -1,9 +1,13 @@
 // yaml
 #include <yaml-cpp/yaml.h>
 
+// torch
+#include <torch/csrc/autograd/functions/utils.h>
+
 // snap
 #include <snap/snap.h>
 
+#include <snap/coord/coord_dispatch.hpp>
 #include <snap/coord/coord_utils.hpp>
 #include <snap/coord/coordinate.hpp>
 #include <snap/coord/cubed_sphere_utils.hpp>
@@ -122,6 +126,32 @@ void CoriolisImpl::add(torch::Tensor du, StageState const &s) {
     du[IVY] += twice_dt * (options->omega1() * m3 - options->omega3() * m1);
     if (w.size(1) > 1)
       du[IVZ] += twice_dt * (options->omega2() * m1 - options->omega1() * m2);
+    return;
+  }
+  if (cubed_sphere && traditional && phydro->fp32() &&
+      (!phydro->paam || phydro->paam->mode() != AxialMode::exact) &&
+      (w.is_cpu() || w.is_cuda()) && w.scalar_type() == torch::kFloat64 &&
+      omega1.scalar_type() == w.scalar_type() &&
+      contra_to_spherical.scalar_type() == w.scalar_type() &&
+      spherical_to_covariant.scalar_type() == w.scalar_type() &&
+      !torch::autograd::compute_requires_grad(w, omega1, contra_to_spherical,
+                                              spherical_to_covariant)) {
+    auto force = torch::empty_like(w.narrow(0, IVY, 2));
+    at::TensorIteratorConfig config;
+    config.resize_outputs(false).add_owned_output(force[0]).add_owned_output(
+        force[1]);
+    for (auto row : {IDN, IVX, IVY, IVZ}) config.add_owned_input(w[row]);
+    config.add_input(omega1);
+    for (int row : {VEL2, VEL3})
+      for (int col : {VEL1, VEL2, VEL3})
+        config.add_owned_input(contra_to_spherical[row][col]);
+    for (int row : {VEL2, VEL3})
+      for (int col : {VEL2, VEL3})
+        config.add_owned_input(spherical_to_covariant[row][col]);
+    auto iter = config.build();
+    at::native::call_cs_traditional_force(w.device().type(), iter);
+    // Keep the timestep product and source accumulation in the wide dtype.
+    du.narrow(0, IVY, 2) += dt * force;
     return;
   }
   if (cubed_sphere) {

@@ -215,6 +215,90 @@ TEST_P(DeviceTest, reconstruct_preserves_a_constant_field) {
   }
 }
 
+TEST_P(DeviceTest, plm_both_faces_and_ghosts_match_compact_interpolation) {
+  auto opts = torch::device(device).dtype(dtype);
+  auto options = ReconstructOptionsImpl::create();
+  options->interp()->type("plm");
+  Reconstruct recon(options);
+  auto interp = make_interp("plm");
+  auto w = (2. + (0.031 * torch::arange(3 * 4 * 7 * 1031, opts)).sin())
+               .reshape({3, 4, 7, 1031});
+  for (auto const &input : {w, w.transpose(2, 3)}) {
+    for (int dim : {1, 2, 3}) {
+      int n = input.size(dim);
+      auto face = torch::arange(n, opts.dtype(torch::kLong)).clamp(2, n - 2);
+      auto [minus, plus] = interp->forward(input, dim);
+      auto result = recon->forward(input, dim);
+      EXPECT_TRUE(result[IRT].equal(minus.index_select(dim, face - 1))) << dim;
+      EXPECT_TRUE(result[ILT].equal(plus.index_select(dim, face - 2))) << dim;
+    }
+  }
+}
+
+TEST_P(DeviceTest,
+       paired_reconstruction_rejects_gradients_and_runs_in_no_grad) {
+  auto x = torch::arange(1, 10, torch::device(device).dtype(dtype))
+               .requires_grad_(true);
+  for (auto type : {"plm", "weno5"}) {
+    auto options = ReconstructOptionsImpl::create();
+    options->interp()->type(type);
+    Reconstruct recon(options);
+    auto interp = recon->pinterp1;
+    EXPECT_THROW(interp->forward(x, 0), c10::Error);
+    EXPECT_THROW(recon->forward(x, 0), c10::Error);
+    torch::NoGradGuard guard;
+    EXPECT_TRUE(recon->forward(x, -1).equal(recon->forward(x.detach(), 0)));
+    auto [minus, plus] = interp->forward(x, -1);
+    auto expected = interp->forward(x.detach(), 0);
+    EXPECT_TRUE(minus.equal(expected.first));
+    EXPECT_TRUE(plus.equal(expected.second));
+  }
+}
+
+TEST(reconstruction_mps, paired_faces_match_cpu) {
+  if (!torch::hasMPS()) GTEST_SKIP() << "MPS is unavailable";
+  auto w = (2 + torch::arange(120, torch::kFloat32).sin()).reshape({2, 6, 10});
+  for (auto type : {"dc", "plm", "cp3", "weno3", "cp5", "weno5", "wenoz"}) {
+    auto options = ReconstructOptionsImpl::create();
+    options->interp()->type(type);
+    Reconstruct cpu(options), mps(options);
+    mps->to(torch::kMPS, torch::kFloat32);
+    EXPECT_TRUE(
+        mps->forward(w.to(torch::kMPS), 2).cpu().equal(cpu->forward(w, 2)))
+        << type;
+  }
+}
+
+TEST_P(DeviceTest, scalar_faces_apply_the_nonnegative_floor) {
+  auto opts = torch::device(device).dtype(dtype);
+  auto x = torch::tensor({-2., -2., -2., -1., -0., -0., -0., 0., 1., 2., 3.,
+                          std::numeric_limits<double>::quiet_NaN()},
+                         opts)
+               .reshape({1, 1, 1, -1});
+  for (auto scheme : {"plm", "weno5"}) {
+    auto options = ReconstructOptionsImpl::create();
+    options->interp()->type(scheme);
+    Reconstruct recon(options);
+    recon->to(device, dtype);
+    auto [m, p] = recon->pinterp1->forward(x, 3);
+    int ng = recon->pinterp1->stencils() / 2 + 1;
+    auto face = torch::arange(x.size(3), opts.dtype(torch::kLong))
+                    .clamp(ng, x.size(3) - ng) -
+                ng;
+    auto expected =
+        torch::stack({p.index_select(3, face), m.index_select(3, face + 1)})
+            .clamp_min_(0.);
+    auto actual = recon->forward(x, 3);
+    EXPECT_TRUE(torch::allclose(actual, expected, 1.e-6, 1.e-6, true))
+        << scheme;
+    if (device.is_cuda())
+      EXPECT_TRUE(
+          torch::equal(torch::signbit(actual.masked_select(expected == 0.)),
+                       torch::signbit(expected.masked_select(expected == 0.))))
+          << scheme;
+  }
+}
+
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

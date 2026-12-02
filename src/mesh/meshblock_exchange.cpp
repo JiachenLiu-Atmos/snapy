@@ -30,6 +30,20 @@
 
 namespace snap {
 
+namespace {
+//! P1: the works a launch's host step posted (launch_exchange in a segment
+//! capture, with a process group), waited by finalize_exchange's own cut
+struct PostedWorks : CommWork {
+  std::shared_ptr<std::vector<CommWorkPtr>> posted =
+      std::make_shared<std::vector<CommWorkPtr>>();
+  void wait() override {
+    for (auto& w : *posted)
+      if (w) w->wait();
+    posted->clear();
+  }
+};
+}  // namespace
+
 void MeshBlockImpl::exchange(Variables& vars, SyncOptions const& opts) const {
   // A subdivided cubed-sphere panel packs its cross-panel strip EXTENDED into
   // its own tangential halo (cs_interp_margin), and that halo is only written
@@ -85,18 +99,46 @@ void MeshBlockImpl::launch_exchange(SyncOptions const& opts,
     _playout->launch_exchange(this, opts, works);
     return;
   }
-  exchange_cut([this, opts, sends = send_bufs, recvs = recv_bufs]() {
+  if (!_playout->has_process_group()) {
+    exchange_cut([this, opts, sends = send_bufs, recvs = recv_bufs]() {
+      send_bufs = sends;
+      recv_bufs = recvs;
+      std::vector<CommWorkPtr> w;
+      _playout->launch_exchange(this, opts, w);
+      for (auto& x : w)
+        if (x) x->wait();
+    });
+    return;
+  }
+  // P1: with other ranks the host step posts its sends and receives and
+  // leaves the waiting to finalize_exchange's cut, as the eager launch does.
+  // Two exchanges can be in flight together (a cubed-sphere panel's x2 edge
+  // is its neighbour's x3 edge, so the x2 and x3 launches precede both
+  // finalizes): a step that waited would hold this rank's second launch back
+  // until the first one's receives came, which another rank sends from its
+  // own second launch, and two such ranks would wait on each other
+  auto held = std::make_shared<PostedWorks>();
+  exchange_cut([this, opts, sends = send_bufs, recvs = recv_bufs,
+                posted = held->posted]() {
     send_bufs = sends;
     recv_bufs = recvs;
-    std::vector<CommWorkPtr> w;
-    _playout->launch_exchange(this, opts, w);
-    for (auto& x : w)
-      if (x) x->wait();
+    posted->clear();
+    _playout->launch_exchange(this, opts, *posted);
   });
+  works.push_back(held);
 }
 
 void MeshBlockImpl::finalize_exchange(Variables& vars, SyncOptions const& opts,
                                       std::vector<CommWorkPtr>& works) const {
+  // P1: the cut that waits what launch_exchange's host step posted; the
+  // unpack below is then device work in the segment's next graph
+  if (in_segment_capture() && !works.empty()) {
+    exchange_cut([held = works]() {
+      for (auto const& w : held)
+        if (w) w->wait();
+    });
+    works.clear();
+  }
   _playout->finalize(this, vars, opts, works);
 }
 

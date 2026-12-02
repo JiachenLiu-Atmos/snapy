@@ -63,6 +63,43 @@ void call_coord_vec_raise_mps(at::TensorIterator& iter) {
   iter.output(1).copy_(-v2 * cth / sth2 + v3 / sth2);
 }
 
+void call_cs_face_rotate_cpu(at::TensorIterator& iter, bool lower) {
+  iter.for_each([&](char** data, const int64_t* strides, int64_t count) {
+    for (int64_t i = 0; i < count; ++i) {
+      auto metric = [&](int k) {
+        return *reinterpret_cast<const double*>(data[k] + i * strides[k]);
+      };
+      auto& n = *reinterpret_cast<float*>(data[0] + i * strides[0]);
+      auto& t = *reinterpret_cast<float*>(data[1] + i * strides[1]);
+      rotate_face_components(n, t, metric(2), metric(3), metric(4), metric(5),
+                             lower);
+    }
+  });
+}
+
+void cs_radial_rotate_cpu(at::TensorIterator& iter, bool inverse) {
+  iter.for_each([&](char** data, const int64_t* strides, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+      auto ptr = [&](int k) { return data[k] + i * strides[k]; };
+      rotate_radial_components(*reinterpret_cast<float*>(ptr(0)),
+                               *reinterpret_cast<float*>(ptr(1)),
+                               *reinterpret_cast<double*>(ptr(2)),
+                               *reinterpret_cast<double*>(ptr(3)), inverse);
+    }
+  });
+}
+
+void cs_traditional_force_cpu(at::TensorIterator& iter) {
+  iter.for_each([](char** data, const int64_t* strides, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+      auto at = [&](int k) -> double& {
+        return *reinterpret_cast<double*>(data[k] + i * strides[k]);
+      };
+      cs_traditional_force(at(0), at(1), [&](int k) { return float(at(k)); });
+    }
+  });
+}
+
 void call_cs_matrix_vec_cpu(at::TensorIterator& iter) {
   int grain_size =
       std::max<int64_t>(1, iter.numel() / std::max(1, at::get_num_threads()));
@@ -106,9 +143,18 @@ void call_cs_matrix_vec_mps(at::TensorIterator& iter) {
 
 namespace at::native {
 
+DEFINE_DISPATCH(call_flux_divergence);
+REGISTER_NO_CPU_DISPATCH(call_flux_divergence);
 DEFINE_DISPATCH(call_coord_vec_lower);
 DEFINE_DISPATCH(call_coord_vec_raise);
+DEFINE_DISPATCH(call_cs_radial_rotate);
+REGISTER_ALL_CPU_DISPATCH(call_cs_radial_rotate, &snap::cs_radial_rotate_cpu);
+DEFINE_DISPATCH(call_cs_face_rotate);
+REGISTER_ALL_CPU_DISPATCH(call_cs_face_rotate, &snap::call_cs_face_rotate_cpu);
 DEFINE_DISPATCH(call_cs_matrix_vec);
+DEFINE_DISPATCH(call_cs_traditional_force);
+REGISTER_ALL_CPU_DISPATCH(call_cs_traditional_force,
+                          &snap::cs_traditional_force_cpu);
 
 REGISTER_ALL_CPU_DISPATCH(call_coord_vec_lower,
                           &snap::call_coord_vec_lower_cpu);

@@ -5,6 +5,7 @@
 #include <map>
 
 // torch
+#include <ATen/Tensor.h>
 #include <ATen/TensorIterator.h>
 
 namespace snap {

@@ -130,14 +130,17 @@ torch::Tensor expected_cubed_sphere_coriolis(
 
 void check_cubed_sphere_coriolis(std::string const& eos_type,
                                  bool configure_traditional,
-                                 bool expected_traditional) {
+                                 bool expected_traditional, bool fp32 = false,
+                                 torch::Device device = torch::kCPU) {
   std::array<double, 3> omega = {0.7, -0.4, 0.2};
   for (int face = 0; face < 6; ++face) {
     auto block = make_cubed_sphere_block(face, eos_type);
+    if (fp32) block->phydro->options->precision() = "float32";
+    block->to(device, torch::kFloat64);
     auto coord = block->pcoord;
     auto shape = std::vector<int64_t>{
         3, coord->options->nc3(), coord->options->nc2(), coord->options->nc1()};
-    auto global_velocity = torch::empty(shape, torch::kFloat64);
+    auto global_velocity = torch::empty(shape, coord->x1v.options());
     global_velocity[VEL1].fill_(1.3);
     global_velocity[VEL2].fill_(-2.1);
     global_velocity[VEL3].fill_(0.8);
@@ -148,7 +151,7 @@ void check_cubed_sphere_coriolis(std::string const& eos_type,
 
     auto w = torch::zeros({block->phydro->peos->nvar(), coord->options->nc3(),
                            coord->options->nc2(), coord->options->nc1()},
-                          torch::kFloat64);
+                          coord->x1v.options());
     w[IDN].fill_(1.7);
     w.narrow(0, IVX, 3).copy_(panel_velocity);
     if (w.size(0) > IPR) w[IPR].fill_(1.e5);
@@ -161,7 +164,8 @@ void check_cubed_sphere_coriolis(std::string const& eos_type,
 
     auto expected = expected_cubed_sphere_coriolis(
         block, global_velocity, w[IDN], omega, expected_traditional);
-    EXPECT_TRUE(torch::allclose(du.narrow(0, IVX, 3), expected, 1.e-12, 1.e-12))
+    const double tol = fp32 ? 1.e-6 : 1.e-12;
+    EXPECT_TRUE(torch::allclose(du.narrow(0, IVX, 3), expected, tol, tol))
         << "face " << face;
     if (expected_traditional) {
       EXPECT_TRUE(torch::equal(du[IVX], torch::zeros_like(du[IVX])))
@@ -237,6 +241,12 @@ TEST(forcing, cubed_sphere_coriolis_uses_cartesian_rotation_vector) {
 
 TEST(forcing, cubed_sphere_coriolis_supports_traditional_approximation) {
   check_cubed_sphere_coriolis("ideal-gas", true, true);
+}
+
+TEST(forcing, fp32_traditional_coriolis_matches_cartesian_rotation) {
+  check_cubed_sphere_coriolis("ideal-moist", true, true, true);
+  if (snapy_cuda_test_enabled())
+    check_cubed_sphere_coriolis("ideal-moist", true, true, true, torch::kCUDA);
 }
 
 TEST(forcing, cubed_sphere_shallow_water_uses_traditional_coriolis) {

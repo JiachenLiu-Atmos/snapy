@@ -63,6 +63,7 @@ MeshBlockOptions MeshBlockOptionsImpl::from_yaml(std::string input_file,
   // integration.execution / execution-strict (V3 X3; provisional names)
   if (config["integration"]) {
     auto intg = config["integration"];
+    op->redo() = intg["redo"].as<bool>(op->redo());
     op->execution() = intg["execution"].as<std::string>(op->execution());
     op->execution_strict() =
         intg["execution-strict"].as<bool>(op->execution_strict());

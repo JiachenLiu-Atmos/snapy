@@ -1,7 +1,5 @@
 #include "x1_rows.hpp"
 
-#include <ATen/native/ReduceOpsUtils.h>
-
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -188,63 +186,16 @@ void x1_reset_tables(torch::nn::Module& m, torch::Tensor& cm_x1,
   }
 }
 
-torch::Tensor x1_coeffs_row_view(torch::Tensor const& c,
-                                 torch::Tensor const& out, int dim) {
-  TORCH_CHECK(c.dim() == 2 && c.is_contiguous(),
-              "[x1_coeffs] row view needs a contiguous 2-D table");
-  TORCH_CHECK(dim >= 0 && dim < out.dim(), "[x1_coeffs] bad dim ", dim);
-  TORCH_CHECK(c.size(0) == out.size(dim), "[x1_coeffs] table has ", c.size(0),
-              " rows but the output has ", out.size(dim), " faces along dim ",
-              dim);
-
-  auto sizes = out.sizes().vec();
-  std::vector<int64_t> strides(sizes.size(), 0);
-  strides[dim] = c.size(1);
-  return c.as_strided(sizes, strides, c.storage_offset());
-}
-
-at::TensorIterator x1_nu_iterator(torch::Tensor const& w, int dim,
-                                  torch::Tensor const& out,
-                                  torch::Tensor const& c) {
-  TORCH_CHECK(dim >= 0 && dim < out.dim(), "[x1_coeffs] bad dim ", dim);
-  TORCH_CHECK(c.scalar_type() == w.scalar_type() && c.device() == w.device(),
-              "[x1_coeffs] coefficient table is ", c.scalar_type(), " on ",
-              c.device(), " but the state is ", w.scalar_type(), " on ",
-              w.device());
-
-  std::vector<int64_t> squash_dim = {0};
-  if (w.device().is_cuda()) {
-    squash_dim.push_back(dim);
-  }
-
-  auto config = at::TensorIteratorConfig();
-  config.resize_outputs(false)
-      .check_all_same_dtype(true)
-      .declare_static_shape(out.sizes(), squash_dim)
-      .add_output(out)
-      .add_input(w);
-
-  torch::Tensor rows;
-  if (!w.device().is_cuda()) {
-    rows = x1_coeffs_row_view(c, out, dim);
-    config.add_input(rows);
-  }
-
-  return config.build();
-}
-
-void x1_coeffs_check_rows(at::TensorIterator const& iter,
-                          torch::Tensor const& c, int dim, int ncoeff,
+void x1_coeffs_check_rows(int64_t nout, torch::Tensor const& c, int ncoeff,
                           char const* what) {
   TORCH_CHECK(c.dim() == 2 && c.size(1) == ncoeff, "[", what,
               "] expected a (nout, ", ncoeff, ") coefficient table, got ",
               c.sizes());
   TORCH_CHECK(c.is_contiguous(), "[", what,
               "] coefficient table must be contiguous");
-  int64_t nout = at::native::ensure_nonempty_size(iter.output(), dim);
   TORCH_CHECK(c.size(0) == nout, "[", what, "] coefficient table has ",
               c.size(0), " rows but the output has ", nout,
-              " faces along dimension ", dim);
+              " faces along the sweep");
 }
 
 std::pair<torch::Tensor, torch::Tensor> conv4_rows(torch::Tensor const& x1f,
@@ -257,6 +208,100 @@ std::pair<torch::Tensor, torch::Tensor> conv4_rows(torch::Tensor const& x1f,
   auto f = [&](int s) { return x.narrow(0, s, n - 2); };
   auto c = (f(2) - f(1)).square() / 4. / (f(3) - f(0));
   return {c / (f(3) - f(1)), c / (f(2) - f(0))};
+}
+
+namespace {
+
+// row k of the inverse of the m x m matrix a (row-major), partial pivoting
+void inverse_row(double const* a, int m, int k, double* row) {
+  double t[25], e[5] = {0., 0., 0., 0., 0.};
+  for (int i = 0; i < m; ++i)  // solve a^T r = e_k
+    for (int j = 0; j < m; ++j) t[i * m + j] = a[j * m + i];
+  e[k] = 1.;
+  for (int c = 0; c < m; ++c) {
+    int p = c;
+    for (int r = c + 1; r < m; ++r)
+      if (std::abs(t[r * m + c]) > std::abs(t[p * m + c])) p = r;
+    for (int j = 0; j < m; ++j) std::swap(t[c * m + j], t[p * m + j]);
+    std::swap(e[c], e[p]);
+    for (int r = c + 1; r < m; ++r) {
+      double s = t[r * m + c] / t[c * m + c];
+      for (int j = c; j < m; ++j) t[r * m + j] -= s * t[c * m + j];
+      e[r] -= s * e[c];
+    }
+  }
+  for (int r = m - 1; r >= 0; --r) {
+    double s = e[r];
+    for (int j = r + 1; j < m; ++j) s -= t[r * m + j] * row[j];
+    row[r] = s / t[r * m + r];
+  }
+}
+
+// a cell is at a width jump when its widths' second difference exceeds this
+// fraction of its width (docs/derivations/x1-width-jump.md)
+constexpr double kWidthJump = 0.1;
+
+// average over [a, b] of y^k, y = (x - xc) / h
+double avg_pow(double a, double b, double xc, double h, int k) {
+  double ya = (a - xc) / h, yb = (b - xc) / h;
+  return (std::pow(yb, k + 1) - std::pow(ya, k + 1)) / ((k + 1) * (yb - ya));
+}
+
+}  // namespace
+
+torch::Tensor conv4_corr(torch::Tensor const& x1f, int n) {
+  auto x = x1f.cpu().to(torch::kFloat64).contiguous();
+  auto const* f = x.data_ptr<double>();
+  auto rows = conv4_rows(x1f, n);
+  auto kpt = rows.first.contiguous(), kmt = rows.second.contiguous();
+  auto const* kp = kpt.data_ptr<double>();
+  auto const* km = kmt.data_ptr<double>();
+  auto g = torch::zeros({10, std::max(n - 4, 0)}, torch::kFloat64);
+  auto* gp = g.data_ptr<double>();
+  bool any = false;
+  for (int i = 2; i < n - 2; ++i) {
+    double xc = 0.5 * (f[i] + f[i + 1]), h = f[i + 1] - f[i];
+    // a width jump, not a resolved stretch: there the second difference of the
+    // widths is O(1) relative (0.5 at a 1.5x jump), on a smooth grid O(h^2)
+    double d2h = (f[i + 2] - f[i + 1]) - 2. * h + (f[i] - f[i - 1]);
+    if (std::abs(d2h) <= kWidthJump * h) continue;
+    double a3[9], a5[25], q2[3], t3[5], m3[3];
+    for (int r = 0; r < 3; ++r) {
+      for (int k = 0; k < 3; ++k)
+        a3[r * 3 + k] = avg_pow(f[i - 1 + r], f[i + r], xc, h, k);
+      m3[r] = avg_pow(f[i - 1 + r], f[i + r], xc, h, 3) / 6.;
+    }
+    for (int r = 0; r < 5; ++r)
+      for (int k = 0; k < 5; ++k)
+        a5[r * 5 + k] = avg_pow(f[i - 2 + r], f[i - 1 + r], xc, h, k);
+    inverse_row(a3, 3, 2, q2);  // half the second derivative, 3-cell quadratic
+    inverse_row(a5, 5, 3,
+                t3);    // a sixth of the third derivative, 5-cell quartic
+    double alpha = 0.;  // second derivative of the quadratic through y^3/6
+    for (int r = 0; r < 3; ++r) alpha += 2. * q2[r] * m3[r];
+    // in y = (x - xc) / h the target L = h^2/24 (q2 - alpha u3) is (q2 - alpha
+    // u3) / 24
+    double d[5], big = 0.;
+    double old[5] = {0., km[i - 1], -(kp[i - 1] + km[i - 1]), kp[i - 1], 0.};
+    for (int r = 0; r < 5; ++r) {
+      double quad = (r >= 1 && r <= 3) ? 2. * q2[r - 1] : 0.;
+      d[r] = (quad - alpha * 6. * t3[r]) / 24. - old[r];
+      big = std::max(big, std::abs(d[r]));
+    }
+    if (big <= 1e-12 * std::abs(kp[i - 1])) continue;  // three-point L exact
+    any = true;
+    for (int r = 0; r < 5; ++r) gp[r * (n - 4) + i - 2] = d[r];
+    // the point operator: h^2/24 times the quartic's p'' through the centres
+    double v[25], p2[5];
+    for (int r = 0; r < 5; ++r) {
+      double y = (0.5 * (f[i - 2 + r] + f[i - 1 + r]) - xc) / h;
+      for (int k = 0; k < 5; ++k) v[r * 5 + k] = std::pow(y, k);
+    }
+    inverse_row(v, 5, 2, p2);
+    for (int r = 0; r < 5; ++r)
+      gp[(5 + r) * (n - 4) + i - 2] = 2. * p2[r] / 24.;
+  }
+  return any ? g : torch::Tensor();
 }
 
 torch::Tensor wall4_rows(torch::Tensor const& x1f, int is, int iu, int ng) {

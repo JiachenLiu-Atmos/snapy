@@ -49,6 +49,43 @@ void riemann_cuda_loop(at::TensorIterator &iter, int dim,
   });
 }
 
+// Each side writes (energy, gamma, sound speed). The inputs are the two
+// (density, residual pressure) pairs, the shared pressure and the EOS offset.
+template <typename Offset>
+void dry_face_thermo_loop(at::TensorIterator &iter, double gm1) {
+  const float gamma = 1.f + static_cast<float>(gm1);
+  // Match ATen CUDA division by a host scalar and its two rounded products.
+  const float inv_gm1 = static_cast<float>(1. / gm1);
+  native::gpu_kernel<12>(iter, [=] __device__(char *const data[12],
+                                              unsigned int strides[12]) {
+    auto at = [&](int k) -> float & {
+      return *reinterpret_cast<float *>(data[k] + strides[k]);
+    };
+    float ref = at(10);
+    float offset = *reinterpret_cast<const Offset *>(data[11] + strides[11]);
+    for (int side = 0; side < 2; ++side) {
+      float rho = at(6 + 2 * side);
+      float p = at(7 + 2 * side) + ref;
+      at(3 * side) = __fmul_rn(p, inv_gm1) + __fmul_rn(rho, offset);
+      at(3 * side + 1) = gamma;
+      at(3 * side + 2) = sqrtf((gamma * p) / rho);
+    }
+  });
+}
+
+void dry_face_thermo_cuda(at::TensorIterator &iter, double gm1) {
+  at::cuda::CUDAGuard guard(iter.device());
+  if (!iter.can_use_32bit_indexing()) {
+    for (auto &sub : iter.with_32bit_indexing()) dry_face_thermo_cuda(sub, gm1);
+    return;
+  }
+  if (!iter.numel()) return;
+  if (iter.dtype(11) == at::kDouble)
+    dry_face_thermo_loop<double>(iter, gm1);
+  else
+    dry_face_thermo_loop<float>(iter, gm1);
+}
+
 void riemann_cuda(at::TensorIterator &iter, int kind, int dim,
                   RiemannParams const &params,
                   torch::Tensor const &inv_mu_ratio_m1,
@@ -87,6 +124,7 @@ void riemann_cuda(at::TensorIterator &iter, int kind, int dim,
 
 namespace at::native {
 
+REGISTER_CUDA_DISPATCH(call_dry_face_thermo, &snap::dry_face_thermo_cuda);
 REGISTER_CUDA_DISPATCH(call_riemann, &snap::riemann_cuda);
 
 }  // namespace at::native
