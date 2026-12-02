@@ -417,7 +417,10 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
                 std::max(precon1->pinterp1->stencils(),
                          precon23->pinterp1->stencils()) /
                         2 +
-                    1);
+                    1,
+                std::array<torch::Tensor, 3>{pmb->pcoord->dx1f,
+                                             pmb->pcoord->dx2f,
+                                             pmb->pcoord->dx3f});
 
   // hydrostatic pressure correction
   torch::Tensor rho_grav = torch::zeros_like(w[IDN]);
