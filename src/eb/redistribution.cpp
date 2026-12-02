@@ -71,7 +71,8 @@ struct Grid {
       for (auto member : result)
         for (auto j : adjacent(member))
           if (!seen.count(j)) candidates.insert(j);
-      Index best = -1;
+      // Projection into the fluid, penalized by distance.
+      std::vector<std::pair<Index, double>> scored;
       double score = -std::numeric_limits<double>::infinity();
       for (auto j : candidates) {
         auto dx = offset(point(centroids, j), origin);
@@ -80,18 +81,21 @@ struct Grid {
           dot -= dx[d] * normal[d];
           distance2 += dx[d] * dx[d];
         }
-        // Projection into the fluid, penalized by distance. IDs break ties
-        // deterministically at cube corners independent of process layout.
         double weight = distance2 > 0 ? dot / distance2 : 0;
-        if (weight > score) {
-          best = j;
-          score = weight;
-        }
+        scored.emplace_back(j, weight);
+        score = std::max(score, weight);
       }
-      if (best < 0) break;
-      result.push_back(best);
-      seen.insert(best);
-      total += value(volume, best);
+      if (scored.empty()) break;
+      // Candidates related by a mesh symmetry tie in exact arithmetic but
+      // differ by rounding. Admitting every tied candidate together keeps the
+      // neighborhood independent of chart orientation and cell IDs.
+      const double tie = 1e-12 * std::abs(score);
+      for (auto [j, weight] : scored)
+        if (weight >= score - tie) {
+          result.push_back(j);
+          seen.insert(j);
+          total += value(volume, j);
+        }
     }
     return result;
   }
