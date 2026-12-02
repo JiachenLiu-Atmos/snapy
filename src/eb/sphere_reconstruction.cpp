@@ -1,10 +1,51 @@
 #include "sphere_reconstruction.hpp"
 
+#include <snap/eb/geometry.hpp>
 #include <snap/eb/sphere_transport.hpp>
+#include <snap/layout/cubed_sphere_constants.h>
 #include <snap/mesh/meshblock.hpp>
 
 namespace snap {
 using Tensor = torch::Tensor;
+
+namespace {
+// World-frame edge vectors of every background cell of a panel, [9, x3, x2,
+// x1]: the radial edge dr * n, then the edges r (n(a+) - n(a-)) and
+// r (n(b+) - n(b-)) across the cell along the two panel coordinates, where n
+// is the unit ray at the cell center.
+Tensor cell_edges(const MeshBlockImpl& b, int panel, Tensor const& like) {
+  auto c = b.pcoord;
+  auto f64 = like.options().dtype(torch::kFloat64);
+  double o[3], u[3], v[3];
+  cs_face_xyz_from_tan(panel, 0., 0., o, o + 1, o + 2);
+  cs_face_xyz_from_tan(panel, 1., 0., u, u + 1, u + 2);
+  cs_face_xyz_from_tan(panel, 0., 1., v, v + 1, v + 2);
+  // Unit ray at gnomonic tangents ta [1, x2 or 1, 1], tb [x3 or 1, 1, 1].
+  auto ray = [&](Tensor const& ta, Tensor const& tb) {
+    std::vector<Tensor> x;
+    for (int k = 0; k < 3; ++k)
+      x.push_back(o[k] + (u[k] - o[k]) * ta + (v[k] - o[k]) * tb);
+    auto n = torch::stack(x);
+    return n / n.norm(2, 0, true);
+  };
+  auto r = c->x1v.to(f64).view({1, 1, -1});
+  auto dr = c->dx1f.to(f64).view({1, 1, -1});
+  auto ta = c->x2v.to(f64).tan().view({1, -1, 1});
+  auto tb = c->x3v.to(f64).tan().view({-1, 1, 1});
+  auto fa = c->x2f.to(f64).tan().view({1, -1, 1});
+  auto fb = c->x3f.to(f64).tan().view({-1, 1, 1});
+  int na = fa.size(1), nb = fb.size(0);
+  std::vector<int64_t> shape{3, tb.size(0), ta.size(1), r.size(2)};
+  auto a_hi = fa.narrow(1, 1, na - 1), a_lo = fa.narrow(1, 0, na - 1);
+  auto b_hi = fb.narrow(0, 1, nb - 1), b_lo = fb.narrow(0, 0, nb - 1);
+  auto along_r = (ray(ta, tb) * dr).expand(shape);
+  auto along_a = ((ray(a_hi, tb) - ray(a_lo, tb)) * r).expand(shape);
+  auto along_b = ((ray(ta, b_hi) - ray(ta, b_lo)) * r).expand(shape);
+  TORCH_CHECK(like.sizes().equals(along_r.sizes().slice(1)),
+              "cubed-sphere EB geometry does not match the block coordinates");
+  return torch::cat({along_r, along_a, along_b}).to(like.options());
+}
+}  // namespace
 
 Tensor SphereStencil::owned(Tensor t, int dir, int side) const {
   for (int d = 0; d < 3; ++d) {
@@ -29,6 +70,8 @@ SphereStencil::SphereStencil(const MeshBlockImpl& b, const EBGeometry& g,
     fields.push_back(f.narrow(-1 - side / 2, side % 2,
                               g.volume_fraction.size(-1 - side / 2)));
   }
+  auto edges = cell_edges(b, g.panel, g.volume_fraction);
+  for (int k = 0; k < 9; ++k) fields.push_back(edges[k]);
   auto data = exchange.gather(owned(torch::stack(fields)));
   centers = data.slice(0, 1, 4);
   auto adj = exchange.adjacency();
@@ -39,9 +82,22 @@ SphereStencil::SphereStencil(const MeshBlockImpl& b, const EBGeometry& g,
   for (int i = 0; i <= width; ++i)
     near =
         near | near.index_select(0, connected.flatten()).reshape_as(adj).any(0);
-  neighbors = torch::where((adj >= 0) & data.slice(0, 4).gt(0), adj, ids);
+  neighbors = torch::where((adj >= 0) & data.slice(0, 4, 10).gt(0), adj, ids);
   auto dx = centers.index_select(1, neighbors.flatten()).reshape({3, 6, -1}) -
             centers.unsqueeze(1);
+  // Fit in offsets measured in each cell's own edges, dx = E xi, where the
+  // columns of E [cells, 3, 3] are the cell's world-frame edge vectors. With
+  // physical offsets, in a cell much wider than tall the radial neighbour,
+  // whose fluid centroid sits a small fraction of the cell width off
+  // laterally, sets the lateral slope by itself; that slope is extrapolated
+  // across the wide cell to its side faces, and a rest state over a sloped
+  // floor grows from round-off. Each owner scales the world-frame offsets to all six of its
+  // neighbours with its own E, so a neighbour on another panel, across a seam
+  // or a cube corner, is treated like any other; its frame never enters.
+  // On a Cartesian grid E = diag(dx1, dx2, dx3), as in CutCellStencil.
+  auto E = data.slice(0, 10, 19).reshape({3, 3, -1}).permute({2, 1, 0});
+  auto to_cell = torch::linalg_inv(E.to(torch::kCPU, torch::kFloat64)).to(E);
+  dx = torch::einsum("nij,jkn->ikn", {to_cell, dx});
   auto dist2 = dx.square().sum(0, true);
   auto unit = dx / torch::where(dist2 > 0, dist2, 1.);
   auto metric = torch::bmm(unit.permute({2, 0, 1}), dx.permute({2, 1, 0}));
@@ -49,7 +105,9 @@ SphereStencil::SphereStencil(const MeshBlockImpl& b, const EBGeometry& g,
   auto inverse =
       torch::linalg_pinv(metric.to(torch::kCPU, torch::kFloat64), 1e-11, true)
           .to(metric);
-  coeff = torch::bmm(inverse, unit.permute({2, 0, 1}))
+  // Slopes per cell coordinate back to world-frame gradients: g = E^-T s.
+  coeff = torch::bmm(to_cell.transpose(1, 2),
+                     torch::bmm(inverse, unit.permute({2, 0, 1})))
               .permute({1, 2, 0})
               .contiguous();
 }
