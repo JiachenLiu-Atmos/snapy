@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <snap/eb/topography.hpp>
 #include <snap/hydro/sweep.hpp>
 #include <snap/mesh/mesh.hpp>
@@ -171,13 +172,19 @@ TEST(EmbeddedBoundary, height_field_restart) {
   auto h = (0.41 - 0.3 * c->x2f).expand({c->x3f.numel(), -1});
   auto graph = EBGeometry::from_height_field(h, c->x1f, c->x2f, c->x3f);
   b->set_embedded_boundary(graph);
+  // Every face of the box reflects, so the installed ghost layers are the
+  // mirror of the owned cells; the owned cells keep the graph's flags.
+  auto installed = b->eb_geometry()->flags.clone();
+  auto interior = b->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
+  EXPECT_TRUE(
+      torch::equal(installed.index(interior), graph.flags.index(interior)));
   Variables checkpoint;
   b->write_eb_restart(checkpoint);
   auto restored = mesh(1);
   auto next = restored->blocks.front();
   next->read_eb_restart(checkpoint);
   EXPECT_TRUE(torch::equal(next->eb_geometry()->height, h));
-  EXPECT_TRUE(torch::equal(next->eb_geometry()->flags, graph.flags));
+  EXPECT_TRUE(torch::equal(next->eb_geometry()->flags, installed));
   checkpoint.erase("eb.height");
   next->read_eb_restart(checkpoint);
   EXPECT_FALSE(next->eb_geometry()->height.defined());
@@ -287,4 +294,100 @@ TEST(EmbeddedBoundary, rejects_retired_mask) {
   auto m = mesh(1);
   Variables v{{"solid", torch::zeros({1, 1, 1})}};
   EXPECT_THROW(m->blocks[0]->initialize_local(v), c10::Error);
+}
+
+namespace {
+// The reflecting 16x16x1 box of test_eb_transport.yaml with a smooth bump,
+// a uniform oblique velocity (-0.4, 0.3, 0.2) and a sinusoidal tracer.
+// Every face of the box reflects and no force acts along x3, so the total
+// x3 momentum can change only through a momentum flux on a reflecting face.
+struct Drift {
+  double mass, momentum3;
+};
+
+using LevelSet = std::function<torch::Tensor(torch::Tensor const &x,
+                                             torch::Tensor const &y)>;
+
+Drift reflecting_box_drift(LevelSet const &phi, int steps) {
+  auto m = mesh(1);
+  auto b = m->blocks[0];
+  auto c = b->pcoord;
+  auto nodes = torch::meshgrid({c->x3f, c->x2f, c->x1f}, "ij");
+  b->set_embedded_boundary(EBGeometry::from_level_set(
+      phi(nodes[2], nodes[1]), c->x1f, c->x2f, c->x3f));
+  auto x = c->x1v.view({1, 1, -1}), y = c->x2v.view({1, -1, 1});
+  auto bump = torch::exp(-((x - 0.45).square() + (y - 0.5).square()) / 0.02);
+  auto w = torch::zeros({5, c->x3v.size(0), c->x2v.size(0), c->x1v.size(0)},
+                        c->x1v.options());
+  w[IDN].copy_(1. + 0.3 * bump);
+  w[IPR].copy_(1. + 0.5 * bump);
+  w[IVX].fill_(-0.4);
+  w[IVY].fill_(0.3);
+  w[IVZ].fill_(0.2);
+  auto r = torch::zeros_like(w.narrow(0, 0, 1));
+  r.copy_((0.2 + 0.1 * torch::sin(2. * M_PI * y)).expand_as(r[0]));
+  MeshVariables v{{{"hydro_w", w}, {"scalar_r", r}}};
+  m->initialize(v);
+  auto interior = b->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
+  auto total = [&](int row) {
+    return (v[0].at("hydro_u")[row] * c->cell_volume())
+        .index(interior)
+        .sum()
+        .item<double>();
+  };
+  double m0 = total(IDN), z0 = total(IVZ), dt = 1.125e-2;
+  EXPECT_LE(dt, 1.001 * m->max_time_step(v));
+  for (int n = 0; n < steps; ++n)
+    for (size_t stage = 0; stage < b->pintg->stages.size(); ++stage)
+      m->forward(v, dt, stage);
+  return {std::abs(total(IDN) - m0) / m0, std::abs(total(IVZ) - z0) / z0};
+}
+
+// The plane wall (x - 0.1875 - s) + tan(angle) (y - 0.5) = 0 with fluid on
+// the +x side, shifted by s in [0, dx) so the smallest interior cut volume
+// fraction is closest to `vf` on a logarithmic scale.
+LevelSet plane_wall(double degrees, double vf) {
+  auto m = mesh(1);
+  auto c = m->blocks[0]->pcoord;
+  auto nodes = torch::meshgrid({c->x3f, c->x2f, c->x1f}, "ij");
+  int ng = c->options->nghost();
+  double slope = std::tan(degrees * M_PI / 180.), dx = 1. / 16.;
+  auto wall = [slope](double s) {
+    return [slope, s](torch::Tensor const &x, torch::Tensor const &y) {
+      return (x - 0.1875 - s) + slope * (y - 0.5);
+    };
+  };
+  double best = 0., miss = INFINITY;
+  for (int k = 0; k < 400; ++k) {
+    double s = k * dx / 400.;
+    auto g = EBGeometry::from_level_set(wall(s)(nodes[2], nodes[1]), c->x1f,
+                                        c->x2f, c->x3f);
+    auto f = g.volume_fraction.slice(1, ng, -ng).slice(2, ng, -ng);
+    auto cut = f.masked_select(f.gt(0.) & f.lt(1.));
+    if (cut.numel() == 0) continue;
+    double d = std::abs(std::log(cut.min().item<double>() / vf));
+    if (d < miss) miss = d, best = s;
+  }
+  return wall(best);
+}
+}  // namespace
+
+// An oblique wall crosses the reflecting x1-inner and x2-inner faces. A wall
+// face prescribes zero mass and energy flux but keeps the momentum rows, so
+// the tangential momentum flux there vanishes only if the two face states are
+// mirror images. The ghost states mirror the owned cells; the ghost geometry
+// read by the cut-cell reconstruction must mirror them too, or x3 momentum
+// leaks through the reflecting face while mass is still conserved. 200 RK3
+// steps at the deck's dt (CFL 0.3) keep an aligned wall at a few 1e-16;
+// 1e-13 leaves room for summation order, far below the leak (3e-4 at 30
+// degrees, 5e-5 at 10 degrees).
+TEST(EmbeddedBoundary, oblique_wall_meets_reflecting_box_faces) {
+  constexpr int steps = 200;
+  constexpr double tol = 1.e-13;
+  auto aligned = reflecting_box_drift(plane_wall(0., 1.e-2), steps);
+  EXPECT_LE(aligned.momentum3, tol) << "aligned wall";
+  EXPECT_LE(aligned.mass, tol) << "aligned wall";
+  auto oblique = reflecting_box_drift(plane_wall(30., 1.e-2), steps);
+  EXPECT_LE(oblique.momentum3, tol) << "30 degree wall, minimum cut vf 1e-2";
+  EXPECT_LE(oblique.mass, tol) << "30 degree wall, minimum cut vf 1e-2";
 }
