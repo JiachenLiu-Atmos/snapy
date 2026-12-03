@@ -2,6 +2,7 @@
 // consumed by weighted state redistribution.
 #include <kintera/constants.h>
 
+#include <atomic>
 #include <kintera/thermo/thermo.hpp>
 #include <snap/bc/bc_func.hpp>
 #include <snap/eb/gravity.hpp>
@@ -20,6 +21,26 @@ using Bounds = std::array<int64_t, 3>;
 constexpr int halo = 6;
 constexpr int first_centroid = 14;
 constexpr int valid_cell = 32;
+
+// The highest cfl at which a sphere sloped-floor rest deck stayed clean with
+// the cut-cell limiter and the half-cell weighted SRD (snapy #376 F7b).
+constexpr double sphere_cut_cell_tested_cfl = 0.30;
+std::atomic<bool> sphere_cut_cell_cfl_warned{false};
+
+// Logs once per process. It changes no time step, state or control flow.
+void warn_sphere_cut_cell_cfl(double cfl) {
+  if (cfl <= sphere_cut_cell_tested_cfl ||
+      sphere_cut_cell_cfl_warned.load(std::memory_order_relaxed) ||
+      sphere_cut_cell_cfl_warned.exchange(true))
+    return;
+  TORCH_WARN(
+      "cubed-sphere cut cells run at cfl ", cfl,
+      ", above 0.30. The cut-cell cfl limit was measured on one sphere "
+      "geometry at rest (a sloped floor in thin radial layers): runs were "
+      "clean through cfl 0.30, degraded from 0.33 and failed at 0.36. It is "
+      "not a general stability bound. Runs above 0.30 can degrade without an "
+      "error or a redo. See https://github.com/chengcli/snapy/issues/401");
+}
 
 Tensor box(Tensor t, Bounds const& lo, Bounds const& hi) {
   for (int d = 0; d < 3; ++d) t = t.slice(-1 - d, lo[d], hi[d]);
@@ -179,6 +200,7 @@ class EmbeddedBoundaryUpdate {
         basis.options());
     min_energy_ = eos->compute("UT->I", {basis, tmin}).flatten();
     if (eb.panel >= 0) {
+      sphere_cut_ = block.sphere_eb_cuts_cells();
       sphere_ = std::make_unique<SphereExchange>(block);
       std::vector<Tensor> fields{eb.volume_fraction, eb.background_volume};
       for (int d = 0; d < 3; ++d) fields.push_back(eb.cell_centroid[d]);
@@ -316,6 +338,7 @@ class EmbeddedBoundaryUpdate {
   Tensor apply(MeshBlockImpl const& block, Tensor state) const {
     auto owned = box(state, lo_, hi_);
     if (sphere_) {
+      if (sphere_cut_) warn_sphere_cut_cell_cfl(block.pintg->options->cfl());
       auto work = state.clone();
       work.narrow(0, IVX, 3).copy_(
           sphere_momentum_to_cart(block, state.narrow(0, IVX, 3)));
@@ -363,6 +386,7 @@ class EmbeddedBoundaryUpdate {
 
  private:
   std::unique_ptr<SphereExchange> sphere_;
+  bool sphere_cut_ = false;
   int hydro_rows_;
   Tensor min_energy_;
   Bounds lo_, hi_, inner_lo_, inner_hi_;
