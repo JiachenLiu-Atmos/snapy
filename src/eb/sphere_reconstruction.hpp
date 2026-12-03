@@ -11,6 +11,10 @@ struct SphereStencil {
   const MeshBlockImpl* block;
   std::array<int64_t, 3> lo, hi;
   torch::Tensor centers, neighbors, coeff, near;
+  // [7, 3, cells]: offsets from each cell centroid to the centroids of its
+  // six faces and its wall; zero where the face is closed or there is no
+  // wall.
+  torch::Tensor offsets;
   SphereStencil(const MeshBlockImpl& b, const EBGeometry& geometry, int width);
   torch::Tensor owned(torch::Tensor t, int dir = 0, int side = 0) const;
 };
