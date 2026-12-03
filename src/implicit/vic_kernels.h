@@ -90,16 +90,13 @@ DISPATCH_MACRO void vic_assemble_cell(char* const* p, VicLayout const& L, int i,
     return;
   }
   if constexpr (N == 3) {
-    if (periodic)
-      vic_assemble_impl<T, 3>(
-          a, b, c, w, gamma, area, vol, work_lo, work_hi, i, 0, nlayer - 1, dt,
-          grav, dir, L.ny, L.stride1, stride2, /*first_block=*/true,
-          /*last_block=*/true, /*periodic=*/true, du, delta);
-    else
-      vic_assemble_partial_impl(a, b, c, w, gamma, area, vol, work_lo, work_hi,
-                                i, 0, nlayer - 1, dt, grav, dir, L.ny,
-                                L.stride1, stride2, /*first_block=*/true,
-                                /*last_block=*/true, du, delta);
+    // one call site, periodic a runtime flag: two sites (a periodic and a
+    // closed one) let nvcc emit vic_assemble_impl<T, 3> as a separate device
+    // function, whose registers (213 for float) exceed this kernel's cap
+    vic_assemble_partial_impl(a, b, c, w, gamma, area, vol, work_lo, work_hi, i,
+                              0, nlayer - 1, dt, grav, dir, L.ny, L.stride1,
+                              stride2, /*first_block=*/true,
+                              /*last_block=*/true, du, delta, periodic);
   } else {
     vic_assemble_full_impl(a, b, c, w, gamma, area, vol, work_lo, work_hi, i, 0,
                            nlayer - 1, dt, grav, dir, L.ny, L.stride1, stride2,
@@ -217,8 +214,9 @@ DISPATCH_MACRO void vic_solve_cyclic_column(char* const* p, VicLayout const& L,
 //! v_t drho + q_t, as the assembly's fold. Reads du before the column pass
 //! changes it
 template <typename T, int N>
-DISPATCH_MACRO T vic_seam_transfer(char* const* p, VicLayout const& L,
-                                   double dt, int dir) {
+VIC_FORCEINLINE DISPATCH_MACRO T vic_seam_transfer(char* const* p,
+                                                   VicLayout const& L,
+                                                   double dt, int dir) {
   using Vector = Eigen::Matrix<T, N, 1>;
   auto du = vic_op<T>(p, kVicDu);
   auto w = vic_op<T>(p, kVicW);
