@@ -264,6 +264,9 @@ setup_test(test_mesh_disagree)
 setup_test(test_mesh_worker_streams)
 # the capture save list holds the register monitor's amounts
 setup_test(test_graph_monitor_amounts)
+# the x2/x3 VIC sweeps capture; execution: auto falls back to eager when a
+# capture fails (CUDA only; skips without it)
+setup_test(test_graph_vic_directions)
 # V3 A2: the segment types of the graph interface
 setup_test(test_stage_schedule)
 # V3 A2: one segment per stage, keyed (block, stage, segment)

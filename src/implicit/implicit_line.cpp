@@ -40,13 +40,23 @@ LineLayout line_layout(int dir) {
   return {{0, 2, 3, 1}, {1, 2, 0}, {0, 3, 1, 2}, {2, 0, 1}, {IVZ, IVX, IVY}};
 }
 
-//! the row order of a line tensor: global row rows[n] is line row n
-torch::Tensor line_rows(LineLayout const& L, int64_t nvar,
-                        torch::Device device) {
-  std::vector<int64_t> rows(nvar);
-  for (int64_t n = 0; n < nvar; ++n) rows[n] = n;
-  for (int k = 0; k < 3; ++k) rows[IVX + k] = L.rot[k];
-  return torch::tensor(rows, torch::kLong).to(device);
+//! the line layout of t ([nvar, nc3, nc2, nc1]): the line axis last and the
+//! momenta rotated. Copies only, on t's device: no index tensor is built on
+//! the host, so a captured stage uploads nothing (a pageable host-to-device
+//! copy synchronises the stream, and inside a CUDA graph capture it fails)
+torch::Tensor to_line_layout(torch::Tensor const& t, LineLayout const& L) {
+  auto r = t.permute(L.perm);
+  auto out = r.contiguous().clone();
+  for (int k = 0; k < 3; ++k) out[IVX + k].copy_(r[L.rot[k]]);
+  return out;
+}
+
+//! the inverse of to_line_layout
+torch::Tensor from_line_layout(torch::Tensor const& t, LineLayout const& L) {
+  auto r = t.permute(L.inv);
+  auto out = r.contiguous().clone();
+  for (int k = 0; k < 3; ++k) out[L.rot[k]].copy_(r[IVX + k]);
+  return out;
 }
 
 }  // namespace
@@ -172,15 +182,9 @@ torch::Tensor ImplicitHydroImpl::forward_line_(
   auto lay = line_layout(dir);
   auto& L = _line[dir - 2];
   int64_t nvar = du.size(0);
-  auto rows = line_rows(lay, nvar, du.device());
-
-  auto to_line = [&](torch::Tensor const& t) {
-    return t.index_select(0, rows).permute(lay.perm).contiguous();
-  };
+  auto to_line = [&](torch::Tensor const& t) { return to_line_layout(t, lay); };
   auto from_line = [&](torch::Tensor const& t) {
-    auto out = torch::empty(du.sizes(), t.options());
-    out.index_copy_(0, rows, t.permute(lay.inv));
-    return out;
+    return from_line_layout(t, lay);
   };
   auto cells_to_line = [&](torch::Tensor const& t) {
     return t.permute(lay.perm3).contiguous();
@@ -418,17 +422,15 @@ torch::Tensor ImplicitHydroImpl::forward_line_(
       for (int k = 0; k < 3; ++k) face_rows.push_back(lay.rot[k]);
     if (closed && grav == 0.) face_rows.push_back(IPR);
     for (int n = ICY; n < nvar; ++n) face_rows.push_back(n);
-    auto ridx =
-        torch::tensor(std::vector<int64_t>(face_rows.begin(), face_rows.end()),
-                      torch::kLong)
-            .to(du.device());
+    // the posted rows, stacked on the device (no host index tensor)
+    std::vector<torch::Tensor> picked;
+    for (int n : face_rows) picked.push_back(flux[n]);
     auto dropg = drop.unsqueeze(-1)
                      .expand({drop.size(0), drop.size(1), ncl})
                      .permute(lay.inv3)
                      .unsqueeze(0);
-    reg->add(
-        dir, "vic.flux", face_rows,
-        ok(flux.index_select(0, ridx), dropg).to(reg->total(dir).options()));
+    reg->add(dir, "vic.flux", face_rows,
+             ok(torch::stack(picked), dropg).to(reg->total(dir).options()));
     // every row not posted as a face transfer
     auto cell = L.corr_global.clone();
     for (int n : face_rows) cell[n].zero_();
@@ -477,10 +479,7 @@ torch::Tensor ImplicitHydroImpl::merge_fp64(int dir,
   L.corr.copy_(torch::where(r, L.corr64.to(L.corr.scalar_type()), L.corr));
   L.mass_corr.copy_(torch::where(r, L.mass_corr64.to(L.mass_corr.scalar_type()),
                                  L.mass_corr));
-  auto rows = line_rows(lay, L.corr.size(0), L.corr.device());
-  auto out = torch::empty(L.corr.permute(lay.inv).sizes(), L.corr.options());
-  out.index_copy_(0, rows, L.corr.permute(lay.inv));
-  L.corr_global = out;
+  L.corr_global = from_line_layout(L.corr, lay);
   L.mass_corr_global = L.mass_corr.permute(lay.inv).contiguous();
   return L.corr_global;
 }
