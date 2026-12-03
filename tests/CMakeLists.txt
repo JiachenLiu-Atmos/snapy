@@ -1062,3 +1062,4 @@ foreach(_t IN ITEMS
     test_implicit_gravity_tall_column test_implicit_gravity_tall_column_cubed)
   set_property(TEST ${_t}_python APPEND PROPERTY LABELS "fp32-foundations")
 endforeach()
+setup_test(probe_f7b)
