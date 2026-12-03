@@ -5,6 +5,7 @@
 #include <Eigen/QR>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <set>
@@ -375,11 +376,15 @@ WeightedStateRedistribution::WeightedStateRedistribution(
   Row owned_fluid;
   std::map<Index, Neighborhood> merged;
   std::map<Index, Row> foreign;
+  // F7b experiment only (never for upstream): SNAPY_SRD_MERGE overrides the
+  // merge target (default 0.5 background cell) and the vf eligibility bound.
+  const char* merge_env = std::getenv("SNAPY_SRD_MERGE");
+  const double merge = merge_env ? std::atof(merge_env) : 0.5;
   for (Index i = 0; i < fraction.numel(); ++i) {
     double vf = grid.value(fraction, i);
     if (vf > 0 && grid.owned(i)) owned_fluid.push_back(i);
-    if (vf <= 0 || vf >= 0.5) continue;
-    double target = 0.5 * grid.value(bg, i);
+    if (vf <= 0 || vf >= merge) continue;
+    double target = merge * grid.value(bg, i);
     Row cells = graph ? grid.graph_neighborhood(i, target)
                       : grid.neighborhood(i, target);
     double neighbor_volume = 0;
