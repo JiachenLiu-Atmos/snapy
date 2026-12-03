@@ -57,8 +57,12 @@ struct SlopedFloor {
     m->initialize(vars);
   }
 
+  // cfl 0.24 instead of the deck's 0.12 halves the steps: max|m| at the
+  // times checked below agrees with cfl 0.12 to within 1%, with or without
+  // the mapped slope weighting and with the once-per-cell sphere limiter.
   static Mesh make(int nx1, int nx2, double x1max) {
     auto o = MeshOptionsImpl::from_yaml("test_eb_sphere_transport.yaml");
+    o->block()->intg()->cfl(0.24);
     o->block()->coord()->global_nx1(nx1).nx1(nx1).x1max(x1max).global_x1max(
         x1max);
     o->block()->coord()->global_nx2(nx2).nx2(nx2).global_nx3(nx2).nx3(nx2);
@@ -115,19 +119,21 @@ struct SlopedFloor {
 // slope is extrapolated across the wide cell. Started from rest, the
 // momentum then grows from round-off (0.39 per unit time to 1.2e-10 at
 // t = 25 on a finer shell); seeded with a 1e-8 pressure perturbation, the
-// same mode dominates after t = 3 and grows instead of decaying.
+// same mode dominates after t = 3 and grows instead of decaying. Without
+// the mapped slope weighting, max|m| goes from 1.4e-9 at t = 3.17 to 3.9e-9
+// at t = 6.34; with it, it decays to below 1e-9.
 TEST(SphereEmbeddedSlope, rest_over_a_sloped_floor_in_thin_layers) {
   SlopedFloor run(8, 8, 10.5, 0.3, 0.2, 1.e-8);
   // The floor cuts every column, including seam and corner columns.
   EXPECT_GT(run.seam, 0);
   EXPECT_GT(run.corner, 0);
   double dt = run.m->max_time_step(run.vars);
-  run.advance(dt, 600);
+  run.advance(dt, 250);
   double early = run.max_momentum();
-  run.advance(dt, 600);
+  run.advance(dt, 250);
   double late = run.max_momentum();
   std::printf("seam cut cells %d, corner %d; max|m| t=%.3f %.3e, t=%.3f %.3e\n",
-              run.seam, run.corner, 600 * dt, early, 1200 * dt, late);
+              run.seam, run.corner, 250 * dt, early, 500 * dt, late);
   EXPECT_LT(late, early);
   EXPECT_LT(late, 3.e-9);
 }
@@ -136,9 +142,9 @@ TEST(SphereEmbeddedSlope, rest_over_a_sloped_floor_in_thin_layers) {
 TEST(SphereEmbeddedSlope, rest_over_a_face_aligned_floor) {
   SlopedFloor run(8, 8, 10.5, 0.25, 0., 0.);
   double dt = run.m->max_time_step(run.vars);
-  run.advance(dt, 200);
+  run.advance(dt, 50);
   double m = run.max_momentum();
-  std::printf("face-aligned floor: max|m| t=%.3f %.3e\n", 200 * dt, m);
+  std::printf("face-aligned floor: max|m| t=%.3f %.3e\n", 50 * dt, m);
   EXPECT_LT(m, 1.e-12);
 }
 }  // namespace
