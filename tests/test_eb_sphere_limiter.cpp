@@ -16,6 +16,7 @@
 #include <exception>
 #include <snap/coord/cubed_sphere_utils.hpp>
 #include <snap/eb/geometry.hpp>
+#include <snap/eb/sphere_reconstruction.hpp>
 #include <snap/hydro/sweep.hpp>
 #include <snap/mesh/mesh.hpp>
 #include <thread>
@@ -225,5 +226,109 @@ TEST(SphereEmbeddedLimiter, linear_field_is_reconstructed_exactly) {
     EXPECT_NEAR(s.value[1][n], s.exact[n], 1.e-10) << s.where[n];
   }
   std::printf("linear field: max |error| on faces and wall %.3e\n", err);
+}
+}  // namespace
+
+namespace {
+// Control over the whole shell (all six panels): linear data. A cut-cell
+// value may differ from the exact linear value only in a cell where the
+// exact value at one of its open faces or its wall leaves [min, max] of its
+// stencil neighbourhood, i.e. where the F1 bound itself requires a limit.
+// Every owned fluid cell is checked (cut and regular, seam and corner cells
+// included); the neighbourhood comes from the SphereStencil neighbours
+// across open faces.
+TEST(SphereEmbeddedLimiter, linear_field_is_limited_only_where_bound) {
+  ProbeCase c;
+  auto m = sloped_floor(c);
+  size_t nb = m->blocks.size();
+  std::vector<int> cut(nb, 0), outside(nb, 0), limited(nb, 0), stray(nb, 0);
+  std::vector<double> worst(nb, 0.);
+  std::vector<std::exception_ptr> errors(nb);
+  std::vector<std::thread> threads;
+  for (size_t n = 0; n < nb; ++n)
+    threads.emplace_back([&, n] {
+      try {
+        auto& block = m->blocks[n];
+        auto g = block->eb_geometry();
+        auto bc = block->pcoord;
+        auto state = linear(g->cell_centroid).unsqueeze(0);
+        CutCellReconstruction rec(
+            *g, state, 2,
+            std::array<torch::Tensor, 3>{bc->dx1f, bc->dx2f, bc->dx3f},
+            block.get(), false);
+        // Faces the cut-cell reconstruction leaves alone keep the exact value.
+        std::array<torch::Tensor, 3> f;
+        for (int d = 0; d < 3; ++d) {
+          int axis = 2 - d, size = g->volume_fraction.size(axis);
+          auto exact = linear(g->face_centroid[d].narrow(axis + 1, 0, size));
+          auto regular = torch::stack({exact, exact}).unsqueeze(1);
+          f[d] = rec.faces(regular, 3 - d, 2);
+        }
+        auto wall = rec.wall_state();
+        // [6, owned cells]: the linear value of each stencil neighbour (the
+        // cell itself across a closed face)
+        SphereStencil st(*block, *g, 2);
+        auto global = linear(st.centers.to(torch::kFloat64));
+        auto nbv = st.exchange.take(
+            global.index_select(0, st.neighbors.flatten()).reshape({6, -1}));
+        auto at = [](torch::Tensor const& x, int k, int j, int i) {
+          return linear(x[0][k][j][i].item<double>(),
+                        x[1][k][j][i].item<double>(),
+                        x[2][k][j][i].item<double>());
+        };
+        for (int k = bc->kl(); k <= bc->ku(); ++k)
+          for (int j = bc->jl(); j <= bc->ju(); ++j)
+            for (int i = bc->il(); i <= bc->iu(); ++i) {
+              if (g->volume_fraction[k][j][i].item<double>() <= 0.) continue;
+              bool walled = g->flags[k][j][i].item<int>() == 1;
+              ++cut[n];
+              double u = state[0][k][j][i].item<double>(), lo = u, hi = u;
+              auto around = nbv.select(1, k - bc->kl())
+                                .select(1, j - bc->jl())
+                                .select(1, i - bc->il());
+              lo = std::min(lo, around.min().item<double>());
+              hi = std::max(hi, around.max().item<double>());
+              std::vector<double> got, exact;
+              for (int d = 0; d < 3; ++d)
+                for (int side = 0; side <= 1; ++side) {
+                  int kk = k + (d == 2) * side, jj = j + (d == 1) * side,
+                      iq = i + (d == 0) * side;
+                  if (g->face_fraction[d][kk][jj][iq].item<double>() <= 0.)
+                    continue;
+                  got.push_back(
+                      f[d][side ? ILT : IRT][0][kk][jj][iq].item<double>());
+                  exact.push_back(at(g->face_centroid[d], kk, jj, iq));
+                }
+              if (walled) {
+                got.push_back(wall[0][k][j][i].item<double>());
+                exact.push_back(at(g->wall_centroid, k, j, i));
+              }
+              bool out = false;
+              double err = 0.;
+              for (size_t q = 0; q < got.size(); ++q) {
+                out |= exact[q] < lo - 1.e-12 || exact[q] > hi + 1.e-12;
+                err = std::max(err, std::abs(got[q] - exact[q]));
+              }
+              outside[n] += out;
+              limited[n] += err > 1.e-10;
+              stray[n] += err > 1.e-10 && !out;
+              worst[n] = std::max(worst[n], err);
+            }
+      } catch (...) {
+        errors[n] = std::current_exception();
+      }
+    });
+  for (auto& t : threads) t.join();
+  for (auto& e : errors)
+    if (e) std::rethrow_exception(e);
+  for (size_t n = 0; n < nb; ++n) {
+    std::printf(
+        "block %zu: %d fluid cells, %d with an exact face/wall value outside "
+        "the stencil range, %d limited (max |err| %.3e), %d limited inside "
+        "the range\n",
+        n, cut[n], outside[n], limited[n], worst[n], stray[n]);
+    EXPECT_GT(cut[n], 0);
+    EXPECT_EQ(stray[n], 0);
+  }
 }
 }  // namespace
