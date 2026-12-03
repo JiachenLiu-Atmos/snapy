@@ -511,11 +511,47 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
   // A device move passes the currently installed geometry back into this
   // setter. Keep it alive until validation and all derived tensors are ready.
   _eb = std::move(next);
+  _eb_regular.reset();
   _eb_fluid_indices = std::move(indices);
   _eb_neutral_w = std::move(neutral_w);
   _eb_neutral_u = std::move(neutral_u);
   _eb_update.reset();
   bump_config_generation();
+}
+
+bool MeshBlockImpl::sphere_eb_cuts_cells() const {
+  auto const* g = _eb ? _eb.get() : _eb_regular.get();
+  if (!g || g->panel < 0) return false;
+  bool cut = g->flags.ne(0).any().item<bool>() ||
+             g->volume_fraction.ne(1.).any().item<bool>() ||
+             g->wall_area_vector.ne(0.).any().item<bool>();
+  for (int d = 0; d < 3; ++d)
+    cut = cut || g->face_fraction[d].ne(1.).any().item<bool>();
+  return cut;
+}
+
+void MeshBlockImpl::suspend_regular_embedded_boundary() {
+  if (!_eb) return;
+  TORCH_CHECK(_eb->panel >= 0 && !sphere_eb_cuts_cells(),
+              "only an all-regular cubed-sphere geometry can be suspended");
+  _eb_regular = std::move(_eb);
+  _eb.reset();
+  _eb_fluid_indices = torch::Tensor();
+  _eb_neutral_w = torch::Tensor();
+  _eb_neutral_u = torch::Tensor();
+  _eb_update.reset();
+  bump_config_generation();
+}
+
+// After a device or dtype move: install the geometry again on the block's
+// device, and keep a suspended all-regular geometry suspended.
+void MeshBlockImpl::_reinstall_embedded_boundary() {
+  if (_eb) {
+    set_embedded_boundary(*_eb);
+  } else if (_eb_regular) {
+    set_embedded_boundary(*_eb_regular);
+    suspend_regular_embedded_boundary();
+  }
 }
 
 void MeshBlockImpl::prepare_embedded_boundary() { eb_gravity(); }
@@ -539,8 +575,8 @@ Tensor MeshBlockImpl::redistribute(Tensor hydro, Tensor scalar) {
 }
 
 void MeshBlockImpl::write_eb_restart(Variables& data) const {
-  if (!_eb) return;
-  auto const& g = *_eb;
+  if (!has_embedded_boundary()) return;
+  auto const& g = _eb ? *_eb : *_eb_regular;
   data["eb.volume_fraction"] = g.volume_fraction.cpu();
   if (g.panel >= 0) data["eb.panel"] = torch::tensor(g.panel, torch::kInt64);
   data["eb.cell_centroid"] = g.cell_centroid.cpu();
@@ -561,7 +597,8 @@ void MeshBlockImpl::read_eb_restart(Variables const& data) {
               "boundary geometry");
   if (!data.count("eb.volume_fraction")) {
     TORCH_CHECK(
-        !_eb, "restart contains no embedded boundary geometry for this block");
+        !has_embedded_boundary(),
+        "restart contains no embedded boundary geometry for this block");
     return;
   }
   EBGeometry g;
