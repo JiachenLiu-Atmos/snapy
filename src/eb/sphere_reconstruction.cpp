@@ -75,6 +75,21 @@ SphereStencil::SphereStencil(const MeshBlockImpl& b, const EBGeometry& g,
   for (int k = 0; k < 9; ++k) fields.push_back(edges[k]);
   auto data = exchange.gather(owned(torch::stack(fields)));
   centers = data.slice(0, 1, 4);
+  // The points the reconstruction is evaluated at: the six face centroids,
+  // in the face slot order of `data`, and the wall centroid. As in
+  // CutCellStencil, a face counts when it is open and the wall when the cell
+  // is cut (flag 1).
+  std::vector<Tensor> points;
+  for (int slot = 0; slot < 6; ++slot)
+    points.push_back(owned(g.face_centroid[slot / 2], slot / 2 + 1, slot % 2));
+  points.push_back(owned(g.wall_centroid));
+  points.push_back(
+      owned(g.flags.eq(1).to(g.volume_fraction.dtype()).unsqueeze(0)));
+  auto at = exchange.gather(torch::cat(points));
+  auto active = torch::cat({data.slice(0, 4, 10), at.slice(0, 21, 22)}).gt(0);
+  offsets = torch::where(
+      active.unsqueeze(1),
+      at.slice(0, 0, 21).reshape({7, 3, -1}) - centers.unsqueeze(0), 0.);
   auto adj = exchange.adjacency();
   auto ids = torch::arange(adj.size(1), adj.options()).expand_as(adj);
   // Use topology for detecting every ordinary stencil touching the boundary.
@@ -129,6 +144,24 @@ SphereReconstruction::SphereReconstruction(const SphereStencil& stencil,
   slopes_ = ((adjacent - values_.unsqueeze(1)).unsqueeze(1) *
              s_.coeff.to(values_.options()))
                 .sum(2);
+  // Limit the gradient once per cell and component over its open faces and
+  // its wall (Barth-Jespersen), as CutCellReconstruction does. Clipping each
+  // face point separately lets an outgoing face export high pressure even
+  // when the donor is at a local pressure minimum.
+  auto offsets = s_.offsets.to(values_.options());
+  auto rise = torch::zeros_like(values_), fall = torch::zeros_like(values_);
+  for (int f = 0; f < offsets.size(0); ++f) {
+    auto delta = (slopes_ * offsets[f]).sum(1);
+    rise = torch::maximum(rise, delta);
+    fall = torch::maximum(fall, -delta);
+  }
+  auto limit = [](Tensor const& peak, Tensor const& room) {
+    auto exceeds = peak > room;
+    return torch::where(exceeds, room / torch::where(exceeds, peak, 1.), 1.);
+  };
+  auto factor =
+      torch::minimum(limit(rise, high_ - values_), limit(fall, values_ - low_));
+  slopes_.mul_(factor.unsqueeze(1));
 }
 
 // True owner or its open-face neighbor evaluated at this physical point.
