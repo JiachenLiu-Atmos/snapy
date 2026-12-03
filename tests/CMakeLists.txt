@@ -70,8 +70,10 @@ setup_test(test_coordinate)
 setup_test(test_cubed_sphere_seams)
 setup_test(test_eb_sphere_slope)
 setup_test(test_eb_sphere_limiter)
+setup_test(test_eb_sphere_cfl_warning)
 set_tests_properties(test_eb_sphere_slope.${buildl}
                      test_eb_sphere_limiter.${buildl}
+                     test_eb_sphere_cfl_warning.${buildl}
                      PROPERTIES LABELS "weighted-srd;cubed-sphere" TIMEOUT 150)
 # the one panel rotation (V3 S step (1))
 setup_test(test_panel_rotation)
