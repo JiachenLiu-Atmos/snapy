@@ -5,12 +5,15 @@
 // each face point separately to [min, max] of the stencil instead lets the
 // faces on the rising side export pressure well above the cell's own value.
 //
-// The probe deck is a reconstruction from the review description (a cut cell
-// at pressure 0.1 inside a sloped floor on the six-panel cubed sphere), not
-// the reviewer's deck. Swap in another deck by editing ProbeCase below.
+// Two probe decks. ProbeCase is a reconstruction from the review description
+// (a cut cell at pressure 0.1 inside a sloped floor on the six-panel cubed
+// sphere). The reviewer's own deck (the plane level set of
+// test_eb_sphere_transport, cut cell (4,13,3) of block 3) is the second case,
+// reviewer_deck_at_a_local_pressure_minimum, at the end of this file.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <exception>
@@ -19,7 +22,9 @@
 #include <snap/eb/sphere_reconstruction.hpp>
 #include <snap/hydro/sweep.hpp>
 #include <snap/mesh/mesh.hpp>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 using namespace snap;
@@ -330,5 +335,154 @@ TEST(SphereEmbeddedLimiter, linear_field_is_limited_only_where_bound) {
     EXPECT_GT(cut[n], 0);
     EXPECT_EQ(stray[n], 0);
   }
+}
+}  // namespace
+
+namespace {
+// Second probe: the reviewer's deck from the #376 review at 650c16f3. It is
+// the fixture of test_eb_sphere_transport (test_eb_sphere_transport.yaml,
+// plane level set, rho = p = 1 at rest, tracer 0.17, Mesh::initialize). The
+// first owned cut cell, over the blocks in order, with 0.05 < vf < 0.95, open
+// +x2 and +x3 faces, and fluid +x2 and +x3 neighbours, at least one cell
+// inside the owned x2 and x3 range, is block 3, (k,j,i) = (4,13,3), in the
+// bottom radial layer. It gets p = 0.1, its +x2 neighbour p = 2 and its +x3
+// neighbour p = 4. Both of these neighbours are slivers. Before the
+// once-per-cell limit, the open faces reconstructed 0.306692 (x1-), 0.106715
+// (x2-) and 1.05354 (x3+), and the wall 0.513486.
+double plane_level(double, Vec3 const& u) {
+  return u.x - u.y + 0.12 * u.z - 0.075;
+}
+
+TEST(SphereEmbeddedLimiter, reviewer_deck_at_a_local_pressure_minimum) {
+  auto m = Mesh(MeshOptionsImpl::from_yaml("test_eb_sphere_transport.yaml"));
+  MeshVariables vars;
+  for (auto& block : m->blocks) {
+    auto c = block->pcoord;
+    auto l = block->get_layout();
+    int p = std::get<2>(l->loc_of(l->options->rank()));
+    auto phi = torch::empty({c->x3f.numel(), c->x2f.numel(), c->x1f.numel()},
+                            torch::kFloat64);
+    auto a = phi.accessor<double, 3>();
+    for (int k = 0; k < phi.size(0); ++k)
+      for (int j = 0; j < phi.size(1); ++j) {
+        auto u = cs_ab_to_xyz(CS_FACE_NAMES[p], c->x2f[j].item<double>(),
+                              c->x3f[k].item<double>());
+        for (int i = 0; i < phi.size(2); ++i)
+          a[k][j][i] = plane_level(c->x1f[i].item<double>(), u);
+      }
+    block->set_embedded_boundary(EBGeometry::from_cubed_sphere_level_set(
+        phi, c->x1f, c->x2f, c->x3f, p));
+    auto w = torch::zeros_like(block->phydro->named_buffers()["D"]);
+    w[IDN].fill_(1.);
+    w[IPR].fill_(1.);
+    vars.push_back({{"hydro_w", w},
+                    {"scalar_r", torch::full_like(w.narrow(0, 0, 1), 0.17)}});
+  }
+  m->initialize(vars);
+
+  size_t bi = 0;
+  int ck = -1, cj = -1, ci = -1;
+  for (size_t n = 0; n < m->blocks.size() && ck < 0; ++n) {
+    auto g = m->blocks[n]->eb_geometry();
+    int ng = m->blocks[n]->pcoord->options->nghost();
+    auto vf = g->volume_fraction.contiguous();
+    auto ff2 = g->face_fraction[1].contiguous();
+    auto ff3 = g->face_fraction[2].contiguous();
+    auto v = vf.accessor<double, 3>();
+    auto a2 = ff2.accessor<double, 3>();
+    auto a3 = ff3.accessor<double, 3>();
+    int K = vf.size(0), J = vf.size(1), I = vf.size(2);
+    for (int k = ng + 1; k < K - ng - 1 && ck < 0; ++k)
+      for (int j = ng + 1; j < J - ng - 1 && ck < 0; ++j)
+        for (int i = ng; i < I - ng && ck < 0; ++i)
+          if (v[k][j][i] > 0.05 && v[k][j][i] < 0.95 && a2[k][j + 1][i] > 0 &&
+              a3[k + 1][j][i] > 0 && v[k][j + 1][i] > 0 && v[k + 1][j][i] > 0)
+            ck = k, cj = j, ci = i, bi = n;
+  }
+  ASSERT_GE(ck, 0) << "no suitable cut cell on any panel";
+  // The reviewer's cell.
+  EXPECT_EQ(bi, 3u);
+  EXPECT_EQ(ck, 4);
+  EXPECT_EQ(cj, 13);
+  EXPECT_EQ(ci, 3);
+
+  const double minimum = 0.1;
+  std::vector<torch::Tensor> states;
+  for (auto& v : vars) states.push_back(v.at("hydro_w").clone());
+  states[bi][IPR][ck][cj][ci] = minimum;
+  states[bi][IPR][ck][cj + 1][ci] = 2.;
+  states[bi][IPR][ck + 1][cj][ci] = 4.;
+
+  std::vector<std::array<torch::Tensor, 3>> faces(m->blocks.size());
+  std::vector<torch::Tensor> walls(m->blocks.size());
+  std::vector<std::exception_ptr> errors(m->blocks.size());
+  std::vector<std::thread> threads;
+  for (size_t n = 0; n < m->blocks.size(); ++n)
+    threads.emplace_back([&, n] {
+      try {
+        auto& block = m->blocks[n];
+        auto bc = block->pcoord;
+        CutCellReconstruction cut(
+            *block->eb_geometry(), states[n], 2,
+            std::array<torch::Tensor, 3>{bc->dx1f, bc->dx2f, bc->dx3f},
+            block.get(), false);
+        auto regular = torch::zeros_like(torch::stack({states[n], states[n]}));
+        for (int d = 0; d < 3; ++d) faces[n][d] = cut.faces(regular, 3 - d, 2);
+        walls[n] = cut.wall_state();
+      } catch (...) {
+        errors[n] = std::current_exception();
+      }
+    });
+  for (auto& t : threads) t.join();
+  for (auto& e : errors)
+    if (e) std::rethrow_exception(e);
+
+  // Stencil range: the cell and its owned neighbours across open faces. The
+  // x1- neighbour of a bottom-layer cell is a ghost below the radial
+  // boundary, which the sphere stencil does not use.
+  auto g = m->blocks[bi]->eb_geometry();
+  auto pc = m->blocks[bi]->pcoord;
+  auto p0 = states[bi][IPR];
+  double low = minimum, high = minimum, peak = -1.e300;
+  const char* axis[3] = {"x1", "x2", "x3"};
+  for (int d = 0; d < 3; ++d)
+    for (int side = 0; side <= 1; ++side) {
+      int kk = ck + (d == 2) * side, jj = cj + (d == 1) * side,
+          iq = ci + (d == 0) * side;
+      if (g->face_fraction[d][kk][jj][iq].item<double>() <= 0.) continue;
+      int step = 2 * side - 1;
+      int nk = ck + (d == 2) * step, nj = cj + (d == 1) * step,
+          ni = ci + (d == 0) * step;
+      if (nk < pc->kl() || nk > pc->ku() || nj < pc->jl() || nj > pc->ju() ||
+          ni < pc->il() || ni > pc->iu())
+        continue;
+      double v = p0[nk][nj][ni].item<double>();
+      low = std::min(low, v), high = std::max(high, v);
+    }
+  std::printf("reviewer deck: block %zu cell (k,j,i) = (%d,%d,%d), vf %.6f\n",
+              bi, ck, cj, ci, g->volume_fraction[ck][cj][ci].item<double>());
+  int open = 0;
+  auto check = [&](std::string const& where, double p) {
+    std::printf("  %-5s p %.6g\n", where.c_str(), p);
+    peak = std::max(peak, p);
+    EXPECT_GE(p, low - 1.e-12) << where;
+    EXPECT_LE(p, high + 1.e-12) << where;
+    EXPECT_NEAR(p, minimum, 1.e-12) << where;
+  };
+  for (int d = 0; d < 3; ++d)
+    for (int side = 0; side <= 1; ++side) {
+      int kk = ck + (d == 2) * side, jj = cj + (d == 1) * side,
+          iq = ci + (d == 0) * side;
+      if (g->face_fraction[d][kk][jj][iq].item<double>() <= 0.) continue;
+      ++open;
+      check(std::string(axis[d]) + (side ? "+" : "-"),
+            faces[bi][d][side ? ILT : IRT][IPR][kk][jj][iq].item<double>());
+    }
+  check("wall", walls[bi][IPR][ck][cj][ci].item<double>());
+  EXPECT_EQ(open, 6);
+  std::printf(
+      "stencil range [%.6f, %.6f]; max face/wall pressure %.6g (bound %.6f), "
+      "overshoot %.6g\n",
+      low, high, peak, minimum, peak - minimum);
 }
 }  // namespace
