@@ -426,10 +426,16 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
 
   // Implicit x1 solve has no cross-rank coupling, so nb1 > 1 would silently
   // solve each rank's own sub-column. Full column <=> both x1 faces physical.
-  TORCH_CHECK(pmb->options->is_physical_boundary(0, 0, -1) &&
-                  pmb->options->is_physical_boundary(0, 0, 1),
-              "[Hydro] implicit scheme requires nb1 = 1 (no x1 decomposition): "
-              "the vertical solve has no cross-rank coupling.");
+  // x2 / x3 lines (implicit-directions) are block-local and checked for
+  // their geometry instead (ImplicitHydroImpl::check_line_extent)
+  auto const& dirs = options->icorr()->directions();
+  for (int d : dirs) picorr->check_line_extent(d);
+  if (dirs.size() > 1) {
+    auto sopts = pmb->options->scalar();
+    TORCH_CHECK(!sopts || sopts->nvar() == 0,
+                "[Hydro] implicit-directions 2 and 3 do not move passive "
+                "scalars yet (their implicit transfer is x1 only)");
+  }
 
   auto wi = w;
   auto destination = du;
@@ -481,6 +487,42 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   if (solve_float) du += rhs_roundoff;
   if (retry.defined())
     du = torch::where(retry.unsqueeze(0).unsqueeze(-1), rhs64, du);
+  // the horizontal VIC lines of implicit-directions, each once, after the x1
+  // solve and on its result: the ADI sweep (approximate factorisation
+  // (I + dt J3)(I + dt J2)(I + dt J1)), linearised about the same w. Each
+  // sweep has the x1 solve's precision path: an FP32 solve with the
+  // predicated FP64 retry of its failed lines
+  for (size_t n = 1; n < dirs.size(); ++n) {
+    int d = dirs[n];
+    auto before = du.clone();
+    torch::Tensor dsolve = du, roundoff_d, rhs64_d, retry_d;
+    if (solve_float) {
+      rhs64_d = du.clone();
+      dsolve = du.to(torch::kFloat32);
+      roundoff_d = du - dsolve;
+    }
+    picorr->apply_direction(d, dsolve, wi, peos->adiabatic_index(wi), dt, &freg,
+                            post_dt);
+    if (solve_float && options->icorr()->fallback_fp64()) {
+      retry_d = picorr->stage_failed(d);
+      picorr->apply_direction(d, rhs64_d, wi64, peos->adiabatic_index(wi64), dt,
+                              &freg, post_dt, retry_d);
+      picorr->merge_fp64(d, retry_d);
+      picorr->count_fp64_columns(d, retry_d);
+      freg.monitor().count("implicit.fp64_columns", retry_d);
+    }
+    if (solve_float) {
+      auto back = dsolve.to(row.storage);
+      back += roundoff_d;
+      if (retry_d.defined())
+        back = torch::where(picorr->line_mask_to_cells(d, retry_d).unsqueeze(0),
+                            rhs64_d, back);
+      du = back;
+    }
+    correction = correction + (du - before);
+  }
+  if (dirs.size() > 1)
+    freg.monitor().flag_retry("implicit.column", picorr->status());
   du[IPR].add_(peos->internal_energy_offset(du));
   correction[IPR].add_(peos->internal_energy_offset(correction));
   if (boundary) {
