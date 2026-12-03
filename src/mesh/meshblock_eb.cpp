@@ -37,7 +37,7 @@ void warn_sphere_cut_cell_cfl(double cfl) {
       "cubed-sphere cut cells run at cfl ", cfl,
       ", above 0.30. The cut-cell cfl limit was measured on one sphere "
       "geometry at rest (a sloped floor in thin radial layers): runs were "
-      "clean through cfl 0.30, degraded from 0.33 and failed at 0.36. It is "
+      "clean through cfl 0.30, degraded from 0.32 and failed at 0.36. It is "
       "not a general stability bound. Runs above 0.30 can degrade without an "
       "error or a redo. See https://github.com/chengcli/snapy/issues/401");
 }
