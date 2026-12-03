@@ -1,0 +1,229 @@
+// F7: the mapped cut-cell reconstruction (SphereReconstruction) at a local
+// pressure minimum. The Cartesian path (#374, F1) limits each cut cell's
+// gradient once over all its open faces and its wall (Barth-Jespersen), so a
+// cell at a local minimum reconstructs its own value on every face. Clipping
+// each face point separately to [min, max] of the stencil instead lets the
+// faces on the rising side export pressure well above the cell's own value.
+//
+// The probe deck is a reconstruction from the review description (a cut cell
+// at pressure 0.1 inside a sloped floor on the six-panel cubed sphere), not
+// the reviewer's deck. Swap in another deck by editing ProbeCase below.
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <snap/coord/cubed_sphere_utils.hpp>
+#include <snap/eb/geometry.hpp>
+#include <snap/hydro/sweep.hpp>
+#include <snap/mesh/mesh.hpp>
+#include <thread>
+
+namespace {
+using namespace snap;
+
+struct ProbeCase {
+  int nx1 = 8, nx2 = 8;
+  double x1max = 10.5, r0 = 0.3, tilt = 0.2;  // floor 10 + h (r0 + tilt x)
+  double minimum = 0.1;                       // pressure of the probe cut cell
+  double background = 1.;
+  double radial = 4.;   // the probe's outer radial neighbour
+  double lateral = 2.;  // the probe's +x2 neighbour
+};
+
+// World-frame linear field, reconstructed exactly by an unlimited fit.
+double linear(double x, double y, double z) {
+  return 10. + 0.75 * x - 0.25 * y + 0.5 * z;
+}
+torch::Tensor linear(torch::Tensor const& x) {
+  return 10. + 0.75 * x[0] - 0.25 * x[1] + 0.5 * x[2];
+}
+
+Mesh sloped_floor(ProbeCase const& c) {
+  auto o = MeshOptionsImpl::from_yaml("test_eb_sphere_transport.yaml");
+  o->block()->coord()->global_nx1(c.nx1).nx1(c.nx1).x1max(c.x1max).global_x1max(
+      c.x1max);
+  o->block()->coord()->global_nx2(c.nx2).nx2(c.nx2).global_nx3(c.nx2).nx3(
+      c.nx2);
+  Mesh m(o);
+  double h = c.x1max - 10.;
+  for (auto& block : m->blocks) {
+    auto pc = block->pcoord;
+    auto l = block->get_layout();
+    int p = std::get<2>(l->loc_of(l->options->rank()));
+    auto phi = torch::empty({pc->x3f.numel(), pc->x2f.numel(), pc->x1f.numel()},
+                            torch::kFloat64);
+    auto a = phi.accessor<double, 3>();
+    for (int k = 0; k < phi.size(0); ++k)
+      for (int j = 0; j < phi.size(1); ++j) {
+        auto u = cs_ab_to_xyz(CS_FACE_NAMES[p], pc->x2f[j].item<double>(),
+                              pc->x3f[k].item<double>());
+        for (int i = 0; i < phi.size(2); ++i)
+          a[k][j][i] =
+              pc->x1f[i].item<double>() - 10. - h * (c.r0 + c.tilt * u.x);
+      }
+    block->set_embedded_boundary(EBGeometry::from_cubed_sphere_level_set(
+        phi, pc->x1f, pc->x2f, pc->x3f, p));
+  }
+  return m;
+}
+
+// Values reconstructed on the probe cell's open faces and its wall.
+struct Sample {
+  std::vector<double> value[2], exact;  // [pressure, linear], linear(x_f)
+  std::vector<std::string> where;
+  double low = 0., high = 0.;  // pressure range of the stencil neighbourhood
+  int open = 0;
+};
+
+// Cut cell (flags 1) in the middle column of block 0 with the most open
+// faces, away from panel seams, so that its stencil neighbours are the six
+// index neighbours.
+Sample probe(ProbeCase const& c, bool extremum) {
+  auto m = sloped_floor(c);
+  auto b0 = m->blocks[0];
+  auto g0 = b0->eb_geometry();
+  auto pc = b0->pcoord;
+  int k = (pc->kl() + pc->ku()) / 2, j = (pc->jl() + pc->ju()) / 2, i = -1;
+  int best = 0;
+  auto open_faces = [&](int ii) {
+    int n = 0;
+    for (int d = 0; d < 3; ++d)
+      for (int side = 0; side <= 1; ++side) {
+        int kk = k + (d == 2) * side, jj = j + (d == 1) * side,
+            iq = ii + (d == 0) * side;
+        n += g0->face_fraction[d][kk][jj][iq].item<double>() > 0.;
+      }
+    return n;
+  };
+  for (int ii = pc->il() + 1; ii < pc->iu(); ++ii)
+    if (g0->flags[k][j][ii].item<int>() == 1 && open_faces(ii) > best)
+      best = open_faces(ii), i = ii;
+  TORCH_CHECK(i >= 0, "no cut cell in the probe column");
+
+  std::vector<torch::Tensor> states;
+  for (auto& block : m->blocks) {
+    auto g = block->eb_geometry();
+    auto x = g->cell_centroid;
+    auto p = extremum ? torch::full_like(g->volume_fraction, c.background)
+                      : linear(x) * 0.5 - 3.;
+    states.push_back(torch::stack({p, linear(x)}));
+  }
+  if (extremum) {
+    auto p = states[0][0];
+    p[k][j][i] = c.minimum;
+    p[k][j][i + 1] = c.radial;
+    p[k][j + 1][i] = c.lateral;
+  }
+
+  Sample s;
+  // The stencil neighbourhood: the cell and its neighbours across open faces.
+  auto p0 = states[0][0];
+  s.low = s.high = p0[k][j][i].item<double>();
+  for (int d = 0; d < 3; ++d)
+    for (int side = 0; side <= 1; ++side) {
+      int kk = k + (d == 2) * side, jj = j + (d == 1) * side,
+          iq = i + (d == 0) * side;
+      if (g0->face_fraction[d][kk][jj][iq].item<double>() <= 0.) continue;
+      int step = 2 * side - 1;
+      double v =
+          p0[k + (d == 2) * step][j + (d == 1) * step][i + (d == 0) * step]
+              .item<double>();
+      s.low = std::min(s.low, v), s.high = std::max(s.high, v);
+    }
+
+  std::vector<std::array<torch::Tensor, 3>> faces(m->blocks.size());
+  std::vector<torch::Tensor> walls(m->blocks.size());
+  // Every panel gathers the global fields: the blocks run concurrently.
+  std::vector<std::exception_ptr> errors(m->blocks.size());
+  std::vector<std::thread> threads;
+  for (size_t n = 0; n < m->blocks.size(); ++n)
+    threads.emplace_back([&, n] {
+      try {
+        auto& block = m->blocks[n];
+        auto bc = block->pcoord;
+        CutCellReconstruction cut(
+            *block->eb_geometry(), states[n], 2,
+            std::array<torch::Tensor, 3>{bc->dx1f, bc->dx2f, bc->dx3f},
+            block.get(), false);
+        auto regular = torch::zeros_like(torch::stack({states[n], states[n]}));
+        for (int d = 0; d < 3; ++d) faces[n][d] = cut.faces(regular, 3 - d, 2);
+        walls[n] = cut.wall_state();
+      } catch (...) {
+        errors[n] = std::current_exception();
+      }
+    });
+  for (auto& t : threads) t.join();
+  for (auto& e : errors)
+    if (e) std::rethrow_exception(e);
+
+  const char* axis[3] = {"x1", "x2", "x3"};
+  for (int d = 0; d < 3; ++d)
+    for (int side = 0; side <= 1; ++side) {
+      int kk = k + (d == 2) * side, jj = j + (d == 1) * side,
+          iq = i + (d == 0) * side;
+      if (g0->face_fraction[d][kk][jj][iq].item<double>() <= 0.) continue;
+      auto donor = faces[0][d][side ? ILT : IRT];
+      auto xf = g0->face_centroid[d];
+      for (int v = 0; v < 2; ++v)
+        s.value[v].push_back(donor[v][kk][jj][iq].item<double>());
+      s.exact.push_back(linear(xf[0][kk][jj][iq].item<double>(),
+                               xf[1][kk][jj][iq].item<double>(),
+                               xf[2][kk][jj][iq].item<double>()));
+      s.where.push_back(std::string(axis[d]) + (side ? "+" : "-"));
+      ++s.open;
+    }
+  auto xw = g0->wall_centroid;
+  for (int v = 0; v < 2; ++v)
+    s.value[v].push_back(walls[0][v][k][j][i].item<double>());
+  s.exact.push_back(linear(xw[0][k][j][i].item<double>(),
+                           xw[1][k][j][i].item<double>(),
+                           xw[2][k][j][i].item<double>()));
+  s.where.push_back("wall");
+  std::printf("probe cell (k,j,i) = (%d,%d,%d), vf %.4f, %d open faces\n", k, j,
+              i, g0->volume_fraction[k][j][i].item<double>(), s.open);
+  return s;
+}
+
+// The probe: a cut cell at a local pressure minimum. Every value on its open
+// faces and its wall must lie in [min, max] of its stencil neighbourhood, and
+// the once-per-cell bound of F1 (the same limited gradient for all faces and
+// the wall) then leaves the minimum's own value on every one of them.
+TEST(SphereEmbeddedLimiter, cut_cell_faces_at_a_local_pressure_minimum) {
+  ProbeCase c;
+  auto s = probe(c, true);
+  ASSERT_GE(s.open, 3);
+  double peak = -1.e300;
+  for (size_t n = 0; n < s.where.size(); ++n) {
+    double p = s.value[0][n], q = s.value[1][n];
+    std::printf("  %-5s p %.6f  linear %.12f (exact %.12f)\n",
+                s.where[n].c_str(), p, q, s.exact[n]);
+    peak = std::max(peak, p);
+    EXPECT_GE(p, s.low - 1.e-12) << s.where[n];
+    EXPECT_LE(p, s.high + 1.e-12) << s.where[n];
+    EXPECT_NEAR(p, c.minimum, 1.e-12) << s.where[n];
+    EXPECT_NEAR(q, s.exact[n], 1.e-10) << s.where[n];
+  }
+  std::printf(
+      "stencil range [%.6f, %.6f]; max face/wall pressure %.6f (bound %.6f), "
+      "overshoot %.6f\n",
+      s.low, s.high, peak, c.minimum, peak - c.minimum);
+}
+
+// Control: linear data is reconstructed exactly, with no clipping, on the
+// probe cell's open faces and wall.
+TEST(SphereEmbeddedLimiter, linear_field_is_reconstructed_exactly) {
+  ProbeCase c;
+  auto s = probe(c, false);
+  double err = 0.;
+  for (size_t n = 0; n < s.where.size(); ++n) {
+    double expect = 0.5 * s.exact[n] - 3.;
+    err = std::max({err, std::abs(s.value[0][n] - expect),
+                    std::abs(s.value[1][n] - s.exact[n])});
+    EXPECT_NEAR(s.value[0][n], expect, 1.e-10) << s.where[n];
+    EXPECT_NEAR(s.value[1][n], s.exact[n], 1.e-10) << s.where[n];
+  }
+  std::printf("linear field: max |error| on faces and wall %.3e\n", err);
+}
+}  // namespace
