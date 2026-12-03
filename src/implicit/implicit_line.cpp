@@ -62,6 +62,14 @@ void ImplicitHydroImpl::LineScratch::swap() {
   std::swap(stage_status, stage_status64);
 }
 
+std::pair<bool, int> ImplicitHydroImpl::line_topology(int dir) const {
+  auto const& lo = phydro->pmb->options->layout();
+  if (!lo) return {false, 1};
+  // the layout's x2 is its X axis (px, periodic_x), x3 its Y (py, periodic_y)
+  bool periodic = dir == 2 ? lo->periodic_x() : lo->periodic_y();
+  return {periodic, lo->nb(dir)};
+}
+
 void ImplicitHydroImpl::check_line_extent(int dir) const {
   TORCH_CHECK(dir >= 1 && dir <= 3, "[ImplicitHydro] dir must be 1, 2 or 3");
   auto const& mo = phydro->pmb->options;
@@ -76,11 +84,21 @@ void ImplicitHydroImpl::check_line_extent(int dir) const {
         "coupling.");
     return;
   }
-  // x2 / x3: block-local lines; a periodic or inter-block end keeps its
-  // explicit face flux, so any decomposition is allowed. The geometry is
-  // Cartesian only: no line crosses a cubed-sphere panel seam, and the
-  // frame and metric terms of curvilinear lines are not built
+  // x2 / x3: the geometry is Cartesian only: no line crosses a cubed-sphere
+  // panel seam, and the frame and metric terms of curvilinear lines are not
+  // built. A periodic line must lie in one block, where it is solved
+  // cyclically (task c2); a periodic line split over blocks would need a
+  // distributed (PCR / Schur) solve, which is deferred, and is refused here
+  // rather than solved with lagged faces. A non-periodic line keeps (c)'s
+  // treatment: walls at physical ends, lagged inter-block faces
   auto pcoord = phydro->pmb->pcoord;
+  auto [periodic, nb] = line_topology(dir);
+  TORCH_CHECK(!periodic || nb == 1, "[ImplicitHydro] implicit direction ", dir,
+              ": the periodic x", dir, " line is split over nb", dir, " = ", nb,
+              " blocks; a periodic VIC line must lie in one block (cyclic "
+              "solve). A distributed (PCR / Schur) line solve is not "
+              "implemented: use nb",
+              dir, " = 1 or drop ", dir, " from implicit-directions");
   TORCH_CHECK(pcoord->options->type() == "cartesian",
               "[ImplicitHydro] implicit-directions 2 and 3 need Cartesian "
               "geometry (no VIC lines across cubed-sphere panel seams), got ",
@@ -191,10 +209,25 @@ torch::Tensor ImplicitHydroImpl::forward_line_(
 
   auto du_l = to_line(du);
   auto w_l = to_line(w);
-  auto gamma_l = cells_to_line(gamma);
+  // a copy (a permute of a size-1 axis can stay a view of gamma)
+  auto gamma_l = cells_to_line(gamma).clone();
   ensure_line_(dir, L, du_l.sizes(), w.options());
   L.du0.copy_(du_l);
   L.mass_corr.zero_();
+
+  // a periodic line in one block (check_line_extent refuses a split one):
+  // the cyclic solve. Its ends couple through their periodic images, which
+  // the line copies hold in their ghost cells (the assembly reads the first
+  // ghost on each side); du's ghosts are restored before the copy back
+  bool cyclic = line_topology(dir).first;
+  if (cyclic) {
+    int ng = ll;  // the ghost cells below the line
+    for (auto* t : {&du_l, &w_l, &gamma_l})
+      for (int g = 1; g <= ng; ++g) {
+        t->select(-1, ll - g).copy_(t->select(-1, lu + 1 - g));
+        t->select(-1, lu + g).copy_(t->select(-1, ll + g - 1));
+      }
+  }
 
   if (retry.defined())
     L.stage_status.copy_(torch::where(retry, 0., double(kVicSkipColumn)));
@@ -213,15 +246,17 @@ torch::Tensor ImplicitHydroImpl::forward_line_(
           .to(opts);
   auto volume = cells_to_line(pcoord->cell_volume()).to(opts);
   auto area = area_geom.clone();
-  // a line end at a periodic or inter-block face: no implicit increment
+  // a non-periodic line end at an inter-block face: no implicit increment
   // there (the explicit, lagged face flux stays), so the face drops out of
-  // the line's operator; a physical end is a wall, as the x1 column's
+  // the line's operator; a physical end is a wall, as the x1 column's. A
+  // cyclic line keeps both end faces: they are one face, coupled by the
+  // cyclic solve
   bool phys_lo = dir == 2 ? mo->is_physical_boundary(0, -1, 0)
                           : mo->is_physical_boundary(-1, 0, 0);
   bool phys_hi = dir == 2 ? mo->is_physical_boundary(0, 1, 0)
                           : mo->is_physical_boundary(1, 0, 0);
-  if (!phys_lo) area.select(-1, ll).zero_();
-  if (!phys_hi) area.select(-1, lu + 1).zero_();
+  if (!cyclic && !phys_lo) area.select(-1, ll).zero_();
+  if (!cyclic && !phys_hi) area.select(-1, lu + 1).zero_();
   int ncl = du_l.size(-1);
   auto xf = (dir == 2 ? pcoord->x2f : pcoord->x3f).to(opts);
   auto xv = (dir == 2 ? pcoord->x2v : pcoord->x3v).to(opts);
@@ -272,12 +307,26 @@ torch::Tensor ImplicitHydroImpl::forward_line_(
     }
     prm.grav = grav;
     prm.dir = 0;  // the rotated line: its normal momentum is in the x1 slot
+    prm.periodic = cyclic;
     return prm;
   };
   auto dev = du.device().type();
   at::native::vic_stage(dev, iter, stage(VicStage::assemble));
+  if (_assemble_only) {  // line_system(): the assembled blocks, du untouched
+    _line_system = {L.a.clone(), L.b.clone(), L.c.clone(), L.delta.clone()};
+    return torch::Tensor();
+  }
   at::native::vic_stage(dev, iter, stage(VicStage::solve));
   at::native::vic_stage(dev, iter, stage(VicStage::redistribute));
+  if (cyclic) {
+    // the seam transfer sits in the slot below the first cell; the face above
+    // the last cell is the same face (the clamp meter reads both)
+    L.mass_corr.select(-1, lu + 1).copy_(L.mass_corr.select(-1, ll));
+    // du's own ghosts, as they came in
+    du_l.narrow(-1, 0, ll).copy_(L.du0.narrow(-1, 0, ll));
+    du_l.narrow(-1, lu + 1, ncl - lu - 1)
+        .copy_(L.du0.narrow(-1, lu + 1, ncl - lu - 1));
+  }
 
   L.corr.copy_(du_l);
   L.corr.sub_(L.du0);
@@ -360,6 +409,9 @@ torch::Tensor ImplicitHydroImpl::forward_line_(
         .copy_(-T.cumsum(-1));
     auto kdt = area_geom.narrow(-1, 0, ncl) * post_dt;
     auto flux = from_line(M / kdt);
+    // a cyclic line's transfers telescope too: the prefix sum starts at its
+    // first face with zero, which fixes the one free constant of a periodic
+    // line's face transfers (the cell changes do not depend on it)
     bool closed = !phys_lo && !phys_hi;
     std::vector<int> face_rows = {IDN};
     if (closed)
@@ -390,6 +442,25 @@ torch::Tensor ImplicitHydroImpl::forward_line_(
                      reg->weight2(), AmountKind::cell_source);
   }
   return L.corr_global;
+}
+
+std::vector<torch::Tensor> ImplicitHydroImpl::line_system(int dir,
+                                                          torch::Tensor du,
+                                                          torch::Tensor w,
+                                                          torch::Tensor gamma,
+                                                          StepDt dt) {
+  TORCH_CHECK(dir == 2 || dir == 3, "[ImplicitHydro] line_system: dir 2, 3");
+  struct Flag {
+    bool& f;
+    ~Flag() { f = false; }
+  } flag{_assemble_only};
+  _assemble_only = true;
+  forward_line_(dir, du, w, gamma, dt, nullptr, 0., {});
+  return _line_system;
+}
+
+torch::Tensor ImplicitHydroImpl::line_solution(int dir) const {
+  return _line[dir - 2].delta;
 }
 
 torch::Tensor ImplicitHydroImpl::stage_failed(int dir) const {

@@ -198,9 +198,11 @@ void DISPATCH_MACRO vic_assemble_impl(
       }
     };
     fold_cell(a[i], aT, i);
-    // a neighbour outside the fluid segment keeps the frozen coupling
-    if (!merged_lower && i > is) fold_cell(b[i], bT, i - 1);
-    if (!merged_upper && i < ie) fold_cell(c[i], cT, i + 1);
+    // a neighbour outside the fluid segment keeps the frozen coupling; a
+    // periodic line's ends couple to their images (the ghost cells, which
+    // the caller fills with them)
+    if (!merged_lower && (i > is || periodic)) fold_cell(b[i], bT, i - 1);
+    if (!merged_upper && (i < ie || periodic)) fold_cell(c[i], cT, i + 1);
   }
 }
 

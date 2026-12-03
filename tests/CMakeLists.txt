@@ -56,6 +56,8 @@ setup_test(test_eb_vic)
 set_tests_properties(test_eb_vic.${buildl} PROPERTIES LABELS "weighted-srd;implicit")
 setup_test(test_vic_directions)
 set_tests_properties(test_vic_directions.${buildl} PROPERTIES LABELS "implicit")
+setup_test(test_vic_cyclic)
+set_tests_properties(test_vic_cyclic.${buildl} PROPERTIES LABELS "implicit")
 set_tests_properties(test_eb_geometry.${buildl} test_weighted_srd.${buildl}
                      test_eb_transport.${buildl} PROPERTIES LABELS "weighted-srd")
 setup_test(test_cubed_sphere_exchange)
