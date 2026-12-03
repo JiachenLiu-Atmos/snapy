@@ -136,6 +136,21 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   //! x2 and x3 lines are block-local by design and need no such face
   void check_line_extent(int dir) const;
 
+  //! dir 2, 3: whether x_dir is periodic and its block count (nb2, nb3)
+  std::pair<bool, int> line_topology(int dir) const;
+  //! dir 2, 3, for tests and an NK matrix-vector product: the line blocks
+  //! as assembled for (du, w, gamma, dt), du left as it is: {a, b, c,
+  //! delta} in the line layout, [1, n_outer, n_inner, n_line * m * m] (Eigen
+  //! column-major m x m per cell) and [.., n_line * m] (partial matrix: the
+  //! m_t right-hand-side term; full matrix: unset). A periodic line's end
+  //! cells couple through b of its first and c of its last cell
+  std::vector<torch::Tensor> line_system(int dir, torch::Tensor du,
+                                         torch::Tensor w, torch::Tensor gamma,
+                                         StepDt dt);
+  //! dir 2, 3: the block solution of the last solve, [1, n_outer, n_inner,
+  //! n_line * m] in the line frame (rho_total, m_n, [m_t1, m_t2,] E)
+  torch::Tensor line_solution(int dir) const;
+
   //! dir 2, 3: the step status, stage failure (the FP64 stage's predicate,
   //! per line: [n_outer, n_inner] in the line layout), the FP64 merge and
   //! count, as the dir 1 members below do for the x1 columns
@@ -230,6 +245,8 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
     void swap();
   };
   std::array<LineScratch, 2> _line;
+  bool _assemble_only = false;
+  std::vector<torch::Tensor> _line_system;
   void ensure_line_(int dir, LineScratch& L, at::IntArrayRef lshape,
                     torch::TensorOptions const& wopts);
   torch::Tensor forward_line_(int dir, torch::Tensor du, torch::Tensor w,

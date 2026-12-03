@@ -41,6 +41,10 @@ struct VicParams {
   //! serves every dt; null: the host dt above
   double const* dt_device = nullptr;
   int dir = 0;
+  //! a periodic line held in one block (x2 / x3, task c2): the assembly
+  //! couples the two ends (no wall merge) and the solve is the cyclic block
+  //! Thomas plus block Woodbury (vic_cyclic_impl.h); false everywhere else
+  bool periodic = false;
 };
 
 }  // namespace snap
