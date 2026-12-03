@@ -309,7 +309,10 @@ TEST(ProbeF7b, run) {
     auto c = b->pcoord;
     auto nodes = torch::meshgrid({c->x3f, c->x2f, c->x1f}, "ij");
     torch::Tensor phi;
-    if (aniso) {
+    if (kase == "cart_floor_none") {
+      // Control: the same seeded box with no cut cell (all-fluid EB).
+      phi = torch::ones_like(nodes[2]);
+    } else if (aniso) {
       // Floor x1 = 0.3 + 0.2 x2/16 (+ 0.0312): rises across 3.2 cells over
       // the 16 columns of 1/16 x 1 cells (dx2 = 16 dx1), like the sphere deck.
       phi = nodes[2] - 0.3312 - 0.2 * nodes[1] / 16.;

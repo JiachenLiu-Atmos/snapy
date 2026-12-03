@@ -5,6 +5,7 @@
 #include <Eigen/QR>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -391,7 +392,14 @@ WeightedStateRedistribution::WeightedStateRedistribution(
     for (size_t k = 1; k < cells.size(); ++k)
       neighbor_volume += grid.value(grid.volume, cells[k]);
     const double deficit = target - grid.value(grid.volume, i);
-    TORCH_CHECK(!grid.owned(i) || neighbor_volume >= deficit * (1 - 1e-12),
+    // F7b experiment only: SNAPY_SRD_MERGE_SOFT merges as far as the
+    // neighbourhood reaches instead of failing (beta is capped at 1 below).
+    static const bool merge_soft = std::getenv("SNAPY_SRD_MERGE_SOFT");
+    if (merge_soft && grid.owned(i) && neighbor_volume < deficit * (1 - 1e-12))
+      std::fprintf(stderr, "WSRD soft: (x,y,z) = %ld,%ld,%ld vf %.4f reaches %.4f of target %.4f\n",
+                   (long)grid.position(i)[0], (long)grid.position(i)[1], (long)grid.position(i)[2],
+                   vf, (grid.value(grid.volume, i) + neighbor_volume) / grid.value(bg, i), merge);
+    TORCH_CHECK(merge_soft || !grid.owned(i) || neighbor_volume >= deficit * (1 - 1e-12),
                 "WSRD cannot reach half a background cell volume at (x,y,z) = ",
                 grid.position(i)[0], ",", grid.position(i)[1], ",",
                 grid.position(i)[2], " using connected open faces");
