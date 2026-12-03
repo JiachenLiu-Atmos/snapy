@@ -1320,6 +1320,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   // (main's reporting bitwise)
   if (freg.total(1).defined() && (picorr || freg.written_since_prescribed(1)))
     freg.apply_prescribed(1);
+  // the x2 / x3 VIC lines (implicit-directions) post into total(2), total(3)
+  if (picorr)
+    for (int d : options->icorr()->directions())
+      if (d > 1 && freg.total(d).defined() && freg.written_since_prescribed(d))
+        freg.apply_prescribed(d);
 
   //// ------------ (8) x1 mass-flux w in Coriolis and metric sources -------
   // -2 Omega w cos(lat) and -u w / r take rho w from the stage's final x1
