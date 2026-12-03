@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -300,6 +301,87 @@ TEST(SphereEmbeddedTransport, rotated_sliver_face_vector_is_rejected) {
               std::string::npos)
         << err.what();
   }
+}
+
+// snapy #376 F4: an embedded boundary with no cut or covered cell on any
+// panel must leave main's cubed-sphere discretization untouched. The deck is
+// the transport test grid (6 x 3x12x12) with a Gaussian bump in rho and p,
+// a solid-body rotation and a tracer gradient, run to t = 1.2 (40 RK2 steps
+// at CFL ~0.11). The all-fluid run must equal the run without geometry
+// bitwise on every owned cell, cell volume included.
+TEST(SphereEmbeddedTransport, all_fluid_sphere_matches_regular_panels) {
+  auto run = [](bool all_fluid) {
+    auto m = SphereRun::make(1, false);
+    MeshVariables vars;
+    const double s = 1. / std::sqrt(3.);
+    for (auto& block : m->blocks) {
+      auto c = block->pcoord;
+      auto l = block->get_layout();
+      int p = std::get<2>(l->loc_of(l->options->rank()));
+      if (all_fluid) {
+        auto phi = torch::ones({c->x3f.numel(), c->x2f.numel(), c->x1f.numel()},
+                               torch::kFloat64);
+        auto g = EBGeometry::from_cubed_sphere_level_set(phi, c->x1f, c->x2f,
+                                                         c->x3f, p);
+        EXPECT_TRUE(g.volume_fraction.eq(1).all().item<bool>());
+        block->set_embedded_boundary(g);
+      }
+      auto w = torch::zeros_like(block->phydro->named_buffers()["D"]);
+      auto r = torch::zeros_like(w.narrow(0, 0, 1));
+      int n3 = w.size(1), n2 = w.size(2);
+      auto xyz = torch::zeros({3, n3, n2, 1}, torch::kFloat64);
+      auto bump = torch::zeros({n3, n2, 1}, torch::kFloat64);
+      auto tracer = torch::zeros({n3, n2, 1}, torch::kFloat64);
+      for (int k = 0; k < n3; ++k)
+        for (int j = 0; j < n2; ++j) {
+          auto x = cs_ab_to_xyz(CS_FACE_NAMES[p], c->x2v[j].item<double>(),
+                                c->x3v[k].item<double>());
+          double d2 = (x.x - s) * (x.x - s) + (x.y - s) * (x.y - s) +
+                      (x.z - s) * (x.z - s);
+          bump[k][j][0] = std::exp(-d2 / 0.05);
+          // 0.05 * (0.3, -0.5, 0.8) x xhat
+          xyz[0][k][j][0] = 0.05 * (-0.5 * x.z - 0.8 * x.y);
+          xyz[1][k][j][0] = 0.05 * (0.8 * x.x - 0.3 * x.z);
+          xyz[2][k][j][0] = 0.05 * (0.3 * x.y + 0.5 * x.x);
+          tracer[k][j][0] = 0.17 + 0.05 * (0.3 * x.x - 0.5 * x.y + 0.8 * x.z);
+        }
+      auto beta = c->x3v.view({-1, 1, 1}).expand({n3, n2, 1}).contiguous();
+      auto alpha = c->x2v.view({1, -1, 1}).expand({n3, n2, 1}).contiguous();
+      cs_cart_to_contra_(xyz, alpha, beta, p);
+      w[IDN].copy_(1. + 0.2 * bump);
+      w[IPR].copy_(1. + 0.3 * bump);
+      w.narrow(0, IVX, 3).copy_(xyz);
+      r[0].copy_(tracer);
+      vars.push_back({{"hydro_w", w}, {"scalar_r", r}});
+    }
+    m->initialize(vars);
+    const int steps = 40;
+    const double dt = 1.2 / steps;
+    for (int n = 0; n < steps; ++n) {
+      for (size_t st = 0; st < m->blocks[0]->pintg->stages.size(); ++st)
+        m->forward(vars, dt, st);
+      EXPECT_EQ(m->check_redo(vars), 0);
+    }
+    std::vector<torch::Tensor> out;
+    for (size_t i = 0; i < vars.size(); ++i) {
+      auto b = m->blocks[i];
+      auto owned = b->part({0, 0, 0}, PartOptions().exterior(false));
+      out.push_back(torch::cat({vars[i].at("hydro_u"), vars[i].at("scalar_s"),
+                                b->pcoord->cell_volume().unsqueeze(0)})
+                        .index(owned));
+    }
+    return torch::stack(out);
+  };
+  auto regular = run(false), all_fluid = run(true);
+  auto diff = (all_fluid - regular).abs().amax({0, 2, 3, 4});
+  auto scale = regular.abs().amax({0, 2, 3, 4});
+  for (int v = 0; v < diff.size(0); ++v)
+    std::printf("row %d: max|diff| %.3e  max rel %.3e\n", v,
+                diff[v].item<double>(),
+                diff[v].item<double>() / scale[v].item<double>());
+  EXPECT_TRUE(torch::equal(all_fluid, regular))
+      << "all-fluid embedded boundary left main's discretization; max |diff| "
+      << (all_fluid - regular).abs().max().item<double>();
 }
 
 TEST(SphereEmbeddedTransport, owner_graph_agrees_after_panel_subdivision) {
