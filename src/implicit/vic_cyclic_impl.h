@@ -11,6 +11,7 @@
 #include <snap/math/ludcmp.h>
 #include <snap/snap.h>
 
+#include "implicit_dispatch.hpp"
 #include "vic_solve_failure.h"
 
 namespace snap {
@@ -37,12 +38,10 @@ namespace snap {
 // in ForwardSweep (partial matrix: minus the assembly's m_t term in delta).
 // Returns false (delta set to NaN) on a singular block.
 template <typename T, int N>
-bool DISPATCH_MACRO vic_cyclic_sweep(Eigen::Matrix<T, N, N>* a,
-                                     Eigen::Matrix<T, N, N>* b,
-                                     Eigen::Matrix<T, N, N>* c,
-                                     Eigen::Matrix<T, N, 1>* delta, T* du,
-                                     double dt, int n, int dir, int ny,
-                                     int stride1, int stride2) {
+VIC_FORCEINLINE bool DISPATCH_MACRO vic_cyclic_sweep(
+    Eigen::Matrix<T, N, N>* a, Eigen::Matrix<T, N, N>* b,
+    Eigen::Matrix<T, N, N>* c, Eigen::Matrix<T, N, 1>* delta, T* du, double dt,
+    int n, int dir, int ny, int stride1, int stride2) {
   using Matrix = Eigen::Matrix<T, N, N>;
   using Vector = Eigen::Matrix<T, N, 1>;
   using Rows = Eigen::Matrix<T, N, N, Eigen::RowMajor>;
