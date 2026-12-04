@@ -117,6 +117,17 @@ class HydroOptions:
     def perturbation_flux(self, value: bool) -> "HydroOptions": ...
 
     @overload
+    def level_set_velocity(self) -> bool:
+        """Reconstruct vertical velocity at open faces next to a shallow 2-D
+        height field using the stationary level-set condition. For dry
+        Cartesian embedded gravity on uniform horizontal spacing. Deck key
+        `dynamics/level-set-velocity`."""
+        ...
+
+    @overload
+    def level_set_velocity(self, value: bool) -> "HydroOptions": ...
+
+    @overload
     def face_event_counts(self) -> bool:
         """Count the FaceFloor, Riemann (hllc contact clamp, roe LLF) and well-
         balanced x1 fallback events into the monitor's face_floor.* and

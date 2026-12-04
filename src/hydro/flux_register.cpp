@@ -821,7 +821,10 @@ void FluxRegister::post_wall_pressure(int dim, torch::Tensor const& rate) {
         rate.options().dtype(PrecisionPolicy::wide(rate.device())));
     _wall_impulse = torch::zeros_like(_wall_rate);
   }
-  _wall_rate[IVX + dim - 1].add_(rate);
+  if (rate.dim() == 1)
+    _wall_rate.narrow(0, IVX, 3).add_(rate);
+  else
+    _wall_rate[IVX + dim - 1].add_(rate);
 }
 
 void FluxRegister::end_stage(StepDt dt) {

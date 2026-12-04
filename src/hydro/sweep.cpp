@@ -7,6 +7,8 @@
 
 // snap
 #include <snap/eb/geometry.hpp>
+#include <snap/eb/sphere_reconstruction.hpp>
+#include <snap/eb/sphere_transport.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/mesh/meshblock.hpp>
 #include <snap/recon/conversion.hpp>
@@ -32,6 +34,8 @@ struct CutCellStencil {
   std::vector<torch::Tensor> neighbours, coefficients;
   std::vector<torch::Tensor> face_offsets;
   int width;
+  std::shared_ptr<SphereStencil> sphere;
+  explicit CutCellStencil(int w) : width(w) {}
 
   CutCellStencil(EBGeometry const& g, torch::Tensor const& state, int w,
                  std::array<torch::Tensor, 3> const& cell_width)
@@ -100,8 +104,21 @@ struct CutCellStencil {
 
 CutCellReconstruction::CutCellReconstruction(
     EBGeometry const& geometry, torch::Tensor const& state, int width,
-    std::array<torch::Tensor, 3> const& cell_width)
+    std::array<torch::Tensor, 3> const& cell_width, MeshBlockImpl const* sphere,
+    bool velocity)
     : _geometry(geometry), _state(state) {
+  if (sphere) {
+    auto& cached = geometry.reconstruction_stencil;
+    if (!cached || !cached->sphere || cached->width < width) {
+      cached = std::make_shared<CutCellStencil>(width);
+      cached->sphere =
+          std::make_shared<SphereStencil>(*sphere, geometry, width);
+    }
+    _stencil = cached;
+    _mapped = std::make_shared<SphereReconstruction>(*cached->sphere, state,
+                                                     velocity);
+    return;
+  }
   auto& cached = geometry.reconstruction_stencil;
   // EBGeometry::to and set_embedded_boundary install fresh geometry objects.
   if (!cached || cached->width < width ||
@@ -111,7 +128,7 @@ CutCellReconstruction::CutCellReconstruction(
     cached =
         std::make_shared<CutCellStencil>(geometry, state, width, cell_width);
   _stencil = cached;
-  auto flat = state.flatten(1);
+  auto flat = _state.flatten(1);
   _packed = flat.index_select(1, cached->cells);
   _lower = _upper = _packed;
   _gradient =
@@ -154,6 +171,7 @@ torch::Tensor CutCellReconstruction::evaluate(
 
 torch::Tensor CutCellReconstruction::faces(torch::Tensor const& regular,
                                            int dim, int width) const {
+  if (_mapped) return _mapped->faces(regular, dim);
   int d = 3 - dim, n = _state.size(dim);
   auto const& centroid = _geometry.face_centroid[d];
   auto left = evaluate(centroid.narrow(dim, 1, n)).roll(1, dim);
@@ -172,8 +190,16 @@ torch::Tensor CutCellReconstruction::irregular_faces(int dim, int width) const {
   return use;
 }
 
+torch::Tensor CutCellReconstruction::wall_gradient(
+    int row, const torch::Tensor& cells) const {
+  // Every active Cartesian wall cell belongs to the sorted reconstruction
+  // stencil.
+  return _gradient[row].index_select(
+      1, torch::searchsorted(_stencil->cells, cells));
+}
+
 torch::Tensor CutCellReconstruction::wall_state() const {
-  return evaluate(_geometry.wall_centroid);
+  return _mapped ? _mapped->wall() : evaluate(_geometry.wall_centroid);
 }
 
 // the static face gauge: the mean pressure0 of the two cells beside each face
@@ -289,6 +315,11 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
   auto post_events = [&] {
     post_riemann_events(*hydro.priemann, hydro.flux_register().monitor());
   };
+  if (auto g = hydro.pmb->eb_geometry(); g && g->panel >= 0) {
+    sphere_riemann(hydro, lr, dim, flux, face_pressure, central);
+    post_events();
+    return;
+  }
   if (!perturb) {
     hydro.priemann->forward(lr[ILT], lr[IRT], dim, flux, face_pressure,
                             central);
