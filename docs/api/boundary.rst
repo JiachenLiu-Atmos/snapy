@@ -36,18 +36,76 @@ extrude the level set through both vertices of the inactive axis.
    geometry = snapy.EmbeddedBoundaryGeometry.from_level_set(phi, x, y, z)
    block.set_embedded_boundary(geometry)
 
+For Cartesian terrain beneath a height graph, use
+``from_height_field(height, x1f, x2f, x3f)``. Here x1 is vertical and
+``height[k, j]`` is the elevation at horizontal vertex ``(x2f[j], x3f[k])``.
+With dry vertical gravity, the solver reconstructs the pressure perturbation
+at the wall from two fluid-volume averages and the normal momentum equation.
+The wall acceleration includes the local terrain curvature and horizontal
+wind. Where the upper fluid stencil is unavailable or the reconstructed
+state is inadmissible, the solver uses its limited wall reconstruction.
+Restart files preserve the height graph.
+
+For smooth two-dimensional ridges, the Agnesi example sets
+``level-set-velocity: true`` under ``dynamics`` (default ``false``). This uses
+the stationary slip condition :math:`w-u H_x=0` at terrain height :math:`H(x)`.
+Two fluid-volume averages determine a quadratic in height above the terrain
+for :math:`w-u H_x`. Its face averages supply vertical velocity to the
+Riemann solver next to the wall. This option requires dry Cartesian embedded
+gravity, uniform x2 spacing with at least two ghost cells, and an
+x3-independent height field wholly inside the lowest x1 row. Every terrain
+vertex, including those in ghost columns, must lie below the row's top face.
+
 Alternatively, use ``from_metrics`` with the fluid volume fraction, fluid
 centroid, three staggered face fractions and centroids, outward wall area
 vector, wall centroid, and the three coordinate face arrays. Centroids are in
 physical coordinates. Vector components are ordered (x1, x2, x3). The flag
 values are 0 for regular, 1 for cut or wall-adjacent, and 2 for covered.
 
-Embedded boundaries support total-state Cartesian dynamics with the ideal-gas,
-ideal-moist, or moist-mixture EOS. For vertical implicit correction, use
-scheme 1 or 9 and the column and wall settings in
-:doc:`../user_guide/configuration`. Nonzero gravity and diffusion
-require wall-specific energy or diffusive fluxes and are rejected at setup. Assign
-geometry to every block of a decomposed mesh, including blocks containing
+On gnomonic-equiangle cubed-sphere blocks, construct the mapped geometry with
+``from_cubed_sphere_level_set(phi, x1f, x2f, x3f, panel)``. Supply radius in
+length units and the two angular face axes in radians. Panel IDs 0 through 5
+denote +X, +Y, -X, +Z, -Y, -Z respectively. Give the level set the same
+physical value on shared vertices, including edges joining different panels.
+The radius must stay positive and both angular coordinates must stay strictly
+between -pi/2 and pi/2 through the ghost faces.
+
+Mapped centroids and wall vectors use global Cartesian XYZ. The three
+``face_area_vector`` arrays store open vector areas pointing in the direction of
+increasing radius, first panel angle, or second panel angle. Each vector is
+the integral of the surface normal over the aperture. The scalar area is
+``background_face_area[d] * face_fraction[d]``. To supply mapped metrics
+directly, use ``from_cubed_sphere_metrics`` with these vector areas after
+``face_centroid``, and the panel ID after the three coordinate axes.
+
+Cubed-sphere transport evaluates the Riemann flux on each open face and the
+pressure force on each stationary wall in a common Cartesian frame. Weighted
+state redistribution uses fluid volumes and physical centroids across panel
+edges and cube corners, including for species and passive tracers. Enable
+flux in every direction with more than one global cell. A single radial
+layer retains pressure forces on both spherical surfaces. Set
+``conserve-axial-momentum: off``, ``flux-covariance: false``, and
+``x1-mass-covariance: false`` for mapped embedded boundaries.
+
+Each block's exchange and reconstruction caches span the entire six-panel
+mesh. Stage exchanges also gather fields over all owned cells into global
+tensors. For a panel with ``n`` cells on each angular axis and ``nr`` radial
+cells, each gathered field has ``6 * n * n * nr`` entries per component on
+each participating block. Account for this replicated memory and communication
+when choosing the resolution and number of blocks per process.
+
+Cartesian embedded boundaries also support vertical implicit correction with
+schemes 1 and 9, HLLC or LMARS wall pressure, and a single block through the
+resolved vertical direction with reflecting ends. See the column and wall
+settings in :doc:`../user_guide/configuration`. Mapped embedded boundaries
+require explicit transport. Both use total-state dynamics with the
+ideal-gas, ideal-moist, or moist-mixture EOS. Explicit transport and vertical
+implicit schemes 1 and 9 support experimental vertical gravity for Cartesian
+FP64 dry ideal-gas dynamics with a positive isothermal reference state,
+second-order conversion, and both flux covariance options disabled. Gravity
+requires a resolved, nonperiodic vertical direction and zero passive scalars.
+Embedded diffusive fluxes remain unsupported. Assign geometry to every block
+of a decomposed mesh, including blocks containing
 only fluid. Restarts store geometry and resume the accepted state. Input
 decks and checkpoints containing the former Boolean solid mask must be
 recreated with the geometry interface.

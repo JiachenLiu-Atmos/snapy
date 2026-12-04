@@ -13,7 +13,7 @@ The release workflow targets CPython 3.10–3.13 on Linux x86-64 and macOS arm64
 python -m pip install 'torch==2.10.0' snapy
 ```
 
-Each example pairs a YAML input deck with a driver. The deck selects the grid, numerical schemes, time integrator and outputs. The driver supplies the initial state and advances it. From the repository root, load the Sod shock-tube deck and construct its block in Python.
+Each example pairs a YAML input deck with a driver. The deck selects the grid, numerical schemes, time integrator and outputs. The driver supplies the initial state and advances it. From the repository root, load the deck for the two-dimensional Sod shock around an embedded cylinder and construct its block in Python.
 
 ```python
 import snapy
@@ -22,7 +22,7 @@ options = snapy.MeshBlockOptions.from_yaml("examples/shock.yaml")
 block = snapy.MeshBlock(options)
 ```
 
-The [shock driver](examples/shock.cpp) shows how to set the left and right gas states, initialize the block and advance Runge–Kutta stages. For a multi-block example, the [shallow-water driver](examples/shallow_xy.cpp) initializes each block and advances the mesh as a whole. The [example decks](examples/) include single-block and distributed versions of the same problem.
+The [shock driver](examples/shock.cpp) sets the left and right gas states, installs the cylindrical slip wall and advances the block to `t = 1`. For a multi-block example, the [shallow-water driver](examples/shallow_xy.cpp) initializes each block and advances the mesh as a whole. The [example decks](examples/) include single-block and distributed versions of the same problem.
 
 ## How V3 advances a simulation
 

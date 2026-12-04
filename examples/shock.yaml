@@ -1,3 +1,4 @@
+# Two-dimensional Sod shock around a centered embedded cylinder.
 reference-state:
   Tref: 0.
   Pref: 1.e5
@@ -42,7 +43,7 @@ integration:
   type: rk3
   cfl: 0.9
   implicit-scheme: 0
-  nlim: 200
+  nlim: 1600
   tlim: 1.0
   ncycle_out: 10
 

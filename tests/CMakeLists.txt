@@ -52,6 +52,14 @@ setup_test(test_scalar)
 setup_test(test_eb_geometry)
 setup_test(test_weighted_srd)
 setup_test(test_eb_transport)
+setup_test(test_eb_sphere_transport)
+setup_test(test_eb_sphere_rotation)
+add_test(NAME test_eb_sphere_decomp
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_eb_sphere_decomp.py
+                 $<TARGET_FILE:test_eb_sphere_transport.${buildl}>)
+set_tests_properties(test_eb_sphere_transport.${buildl} test_eb_sphere_decomp
+                     test_eb_sphere_rotation.${buildl}
+                     PROPERTIES LABELS "weighted-srd;cubed-sphere" TIMEOUT 150)
 setup_test(test_eb_vic)
 set_tests_properties(test_eb_vic.${buildl} PROPERTIES LABELS "weighted-srd;implicit")
 set_tests_properties(test_eb_geometry.${buildl} test_weighted_srd.${buildl}
@@ -60,6 +68,13 @@ setup_test(test_cubed_sphere_exchange)
 setup_test(test_coordinate)
 # cubed-sphere seams
 setup_test(test_cubed_sphere_seams)
+setup_test(test_eb_sphere_slope)
+setup_test(test_eb_sphere_limiter)
+setup_test(test_eb_sphere_cfl_warning)
+set_tests_properties(test_eb_sphere_slope.${buildl}
+                     test_eb_sphere_limiter.${buildl}
+                     test_eb_sphere_cfl_warning.${buildl}
+                     PROPERTIES LABELS "weighted-srd;cubed-sphere" TIMEOUT 150)
 # the one panel rotation (V3 S step (1))
 setup_test(test_panel_rotation)
 setup_test(test_cp5_nghost)
@@ -394,6 +409,7 @@ endfunction()
 
 snapy_add_python_test(test_eb_advection TIMEOUT 180 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_moist TIMEOUT 120 LABELS "python;weighted-srd")
+snapy_add_python_test(test_eb_gravity TIMEOUT 120 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_distributed TIMEOUT 120 LABELS "python;weighted-srd")
 snapy_add_python_test(test_mesh_exchange LABELS "python;exchange")
 snapy_add_python_test(test_cubed_sphere_vertical_velocity_exchange
