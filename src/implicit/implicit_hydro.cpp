@@ -31,7 +31,8 @@ ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
   check_keys(intg, "integration",
              {"implicit-scheme", "implicit-advection-cfl", "shear-cfl",
               "implicit-precision", "implicit-fallback-fp64",
-              "implicit-directions", "execution", "execution-strict", "redo"},
+              "implicit-directions", "implicit-theta", "implicit-theta-x1",
+              "execution", "execution-strict", "redo"},
              "pyharp",
              {"type", "cfl", "tlim", "nlim", "ncycle_out", "verbose"});
   auto op =
@@ -40,7 +41,8 @@ ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
     TORCH_CHECK(!intg["implicit-advection-cfl"] && !intg["shear-cfl"] &&
                     !intg["implicit-precision"] &&
                     !intg["implicit-fallback-fp64"] &&
-                    !intg["implicit-directions"],
+                    !intg["implicit-directions"] && !intg["implicit-theta"] &&
+                    !intg["implicit-theta-x1"],
                 "integration/implicit-advection-cfl and shear-cfl bound an "
                 "implicit direction: set implicit-scheme or remove them");
     return nullptr;
@@ -82,6 +84,15 @@ ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
                 "integration/implicit-advection-cfl must be > 0, got ",
                 op->advection_cfl(), " (use a large value to relax the bound)");
     op->shear_cfl(read_finite("shear-cfl", 0.0));
+    // theta: the implicit weight of the correction operator, in (0, 1];
+    // below 0.5 a linear sweep is no longer A-stable (allowed, for tests)
+    for (auto [key, value] :
+         {std::pair<char const*, double*>{"implicit-theta", &op->theta()},
+          {"implicit-theta-x1", &op->theta_x1()}}) {
+      *value = read_finite(key, *value);
+      TORCH_CHECK(*value > 0. && *value <= 1., "integration/", key,
+                  " must be in (0, 1], got ", *value);
+    }
     TORCH_CHECK(op->shear_cfl() >= 0.,
                 "integration/shear-cfl must be >= 0, got ", op->shear_cfl(),
                 " (0 switches the bound off)");
