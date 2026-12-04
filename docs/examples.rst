@@ -6,45 +6,27 @@ This section provides complete working examples of Snapy simulations.
 Basic Examples
 --------------
 
-1D Shock Tube (Sod Problem)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sod Shock Around an Embedded Cylinder
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Classic 1D shock tube test:
+The Sod diaphragm at :math:`x_1=0` passes through the center of a stationary
+cylinder of radius 0.1. The gas starts at rest, with density and pressure
+:math:`(1, 1)` on the left and :math:`(0.125, 0.1)` on the right.
+The driver represents the cylinder as a slip wall on a 256 by 256 Cartesian
+grid and advances the cut cells with weighted state redistribution.
 
-.. code-block:: python
+From the repository root with a configured Release build, run
 
-    import snapy
-    import torch
+.. code-block:: console
 
-    # Configuration
-    options = snapy.MeshBlockOptions.from_yaml("shock.yaml")
-    block = snapy.MeshBlock(options)
+    $ cmake --build build --target shock.release
+    $ cd build/bin
+    $ ./shock.release shock.yaml
 
-    # Initial conditions: Sod shock tube
-    nx1 = 100
-    hydro_w = torch.zeros((5, 1, 1, nx1), dtype=torch.float64)
-
-    # Left state (high pressure)
-    hydro_w[snapy.kIDN, :, :, :nx1//2] = 1.0
-    hydro_w[snapy.kIPR, :, :, :nx1//2] = 1.0
-
-    # Right state (low pressure)
-    hydro_w[snapy.kIDN, :, :, nx1//2:] = 0.125
-    hydro_w[snapy.kIPR, :, :, nx1//2:] = 0.1
-
-    # Initialize
-    vars = {"hydro_w": hydro_w}
-    vars, time = block.initialize(vars)
-
-    # Time integration
-    max_time = 0.2
-    while time < max_time:
-        dt = block.max_time_step(vars)
-        vars = block.forward(dt, 0, vars)
-        time += dt
-
-    # Output
-    block.make_outputs(vars, time, final_write=True)
+The deck uses WENO5, HLLC and RK3 at CFL 0.9. It runs to :math:`t=1` and
+writes primitive fields to ``shock.out1.*.nc`` every 0.01 units of simulation
+time and restarts every 0.1. To run the PLM variant, set both reconstruction
+types in ``shock.yaml`` to ``plm``.
 
 2D Cold Bubble (Straka)
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -282,7 +264,7 @@ Configuration Files
 
 Example YAML configurations are provided in the ``examples/`` directory:
 
-* ``shock.yaml``: 1D shock tube
+* ``shock.yaml`` models a Sod shock around an embedded cylinder.
 * ``straka.yaml``: 2D cold bubble
 * ``earth_moist.yaml``: Moist convection
 

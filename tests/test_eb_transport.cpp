@@ -4,6 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include <functional>
+#include <snap/eb/topography.hpp>
 #include <snap/hydro/sweep.hpp>
 #include <snap/mesh/mesh.hpp>
 #include <snap/output/output_type.hpp>
@@ -118,6 +119,73 @@ TEST(EmbeddedBoundary, single_block_periodic_face_metrics) {
   // The sloped wall gives two different, locally consistent apertures.
   b->set_embedded_boundary(make(0.005));
   EXPECT_THROW(b->prepare_embedded_boundary(), c10::Error);
+}
+
+TEST(EmbeddedBoundary, quadratic_velocity_on_an_inclined_height_field) {
+  auto m = mesh(1);
+  auto block = m->blocks.front();
+  auto c = block->pcoord;
+  const int i = c->il(), j = c->jl() + 2;
+  const double slope = 0.012, u = 1.5;
+  auto h = 0.02 + slope * c->x2f;
+  auto install = [&](const torch::Tensor &height) {
+    block->set_embedded_boundary(EBGeometry::from_height_field(
+        height.expand({c->x3f.numel(), -1}), c->x1f, c->x2f, c->x3f));
+  };
+  install(h);
+  HeightGraphVelocity recon(*block);
+  auto w = torch::zeros({5, 1, c->x2v.numel(), c->x1v.numel()}, h.options());
+  w[IVY].fill_(u);
+  auto q = [](auto s) { return 2. * s + 5. * s * s; };
+  auto integral = [](auto s) { return s * s * (1. + (5. / 3.) * s); };
+  // Independent two-point Gauss integration in x of the vertical integrals.
+  auto d = c->x1f[i + 1] - 0.5 * (h.slice(0, 0, -1) + h.slice(0, 1));
+  auto offset = slope * c->dx2f / (2. * std::sqrt(3.));
+  auto lo = d - offset, hi = d + offset, dz = c->dx1f[i + 1];
+  auto avg = 0.5 * (integral(lo) + integral(hi));
+  w[IVX].select(-1, i).copy_(slope * u + avg / d);
+  w[IVX].select(-1, i + 1).copy_(
+      slope * u + (0.5 * (integral(lo + dz) + integral(hi + dz)) - avg) / dz);
+  auto fit = recon.fit(w);
+  auto faces = torch::stack({w, w});
+  auto original = faces.clone();
+  recon.top_face(faces, fit);
+  EXPECT_TRUE(torch::equal(faces[IRT], original[IRT]));
+  EXPECT_NEAR(faces[ILT][IVX][0][j][i + 1].item<double>(),
+              slope * u + 0.5 * (q(lo[j]) + q(hi[j])).item<double>(), 1.e-12);
+  faces = original.clone();
+  recon.side_faces(faces, fit);
+  auto depth = (c->x1f[i + 1] - h[j]).item<double>();
+  for (int side : {ILT, IRT})
+    EXPECT_NEAR(faces[side][IVX][0][j][i].item<double>(),
+                slope * u + integral(depth) / depth, 1.e-12);
+  install(h + c->dx1f[i]);
+  EXPECT_THROW((HeightGraphVelocity(*block)), c10::Error);
+}
+
+TEST(EmbeddedBoundary, height_field_restart) {
+  auto m = mesh(1);
+  auto b = m->blocks.front();
+  auto c = b->pcoord;
+  auto h = (0.41 - 0.3 * c->x2f).expand({c->x3f.numel(), -1});
+  auto graph = EBGeometry::from_height_field(h, c->x1f, c->x2f, c->x3f);
+  b->set_embedded_boundary(graph);
+  // Every face of the box reflects, so the installed ghost layers are the
+  // mirror of the owned cells; the owned cells keep the graph's flags.
+  auto installed = b->eb_geometry()->flags.clone();
+  auto interior = b->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
+  EXPECT_TRUE(
+      torch::equal(installed.index(interior), graph.flags.index(interior)));
+  Variables checkpoint;
+  b->write_eb_restart(checkpoint);
+  auto restored = mesh(1);
+  auto next = restored->blocks.front();
+  next->read_eb_restart(checkpoint);
+  EXPECT_TRUE(torch::equal(next->eb_geometry()->height, h));
+  EXPECT_TRUE(torch::equal(next->eb_geometry()->flags, installed));
+  checkpoint.erase("eb.height");
+  next->read_eb_restart(checkpoint);
+  EXPECT_FALSE(next->eb_geometry()->height.defined());
 }
 
 TEST(EmbeddedBoundary, moving_block_reinstalls_its_geometry) {

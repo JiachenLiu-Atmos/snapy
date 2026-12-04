@@ -25,12 +25,6 @@ int main(int argc, char** argv) {
   auto pcoord = block->pcoord;
   auto peos = block->phydro->peos;
 
-  // coordinates
-  auto grids = torch::meshgrid({pcoord->x3v, pcoord->x2v, pcoord->x1v}, "ij");
-  auto x1v = grids[2];
-  auto x2v = grids[1];
-  auto x3v = grids[0];
-
   int nc1 = pcoord->options->nc1();
   int nc2 = pcoord->options->nc2();
   int nc3 = pcoord->options->nc3();
@@ -40,12 +34,14 @@ int main(int argc, char** argv) {
       {nvar, nc3, nc2, nc1},
       torch::TensorOptions().dtype(torch::kFloat64).device(device));
 
-  w[IDN] = torch::where(x1v < 0, 1.0, 0.125);
-  w[IPR] = torch::where(x1v < 0, 1.0, 0.1);
+  // The Sod diaphragm at x1 = 0 passes through the cylinder's center.
+  auto left = pcoord->x1v < 0.;
+  w[IDN].copy_(torch::where(left, 1.0, 0.125));
+  w[IPR].copy_(torch::where(left, 1.0, 0.1));
 
   std::map<std::string, torch::Tensor> vars;
 
-  // A circular cylinder extruded through the inactive x3 dimension.
+  // A radius-0.1 cylinder with a slip wall, extruded along x3.
   auto nodes = torch::meshgrid({pcoord->x3f, pcoord->x2f, pcoord->x1f}, "ij");
   auto phi = nodes[2].square() + nodes[1].square() - 0.01;
   block->set_embedded_boundary(

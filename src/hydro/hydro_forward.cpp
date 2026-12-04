@@ -15,6 +15,8 @@
 #include <snap/coord/gnomonic_equiangle.hpp>
 #include <snap/coord/x1_centroid.hpp>
 #include <snap/eb/geometry.hpp>
+#include <snap/eb/gravity.hpp>
+#include <snap/eb/sphere_transport.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/eos/species_sum.hpp>
 #include <snap/layout/exchange.hpp>
@@ -347,6 +349,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
                                       torch::Tensor const& out) {
   enum { DIM1 = 3, DIM2 = 2, DIM3 = 1 };
   auto eb = pmb->eb_geometry();
+  bool sphere_eb = eb && eb->panel >= 0;
   auto start = std::chrono::high_resolution_clock::now();
   // verbose: the time since the last report, then restart the clock
   auto report_time = [&](std::string const& label) {
@@ -455,15 +458,23 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
         perturb.density_delta + (w[IDN] - raw_primitive[IDN]);
   }
 
+  const auto* eg = eb && pgrav && options->grav()->grav1() != 0.
+                       ? pmb->eb_gravity()
+                       : nullptr;
+  auto recon_w = eg ? eg->normalized(w, *pmb) : w;
+  auto terrain = eg ? eg->terrain_velocity.get() : nullptr;
+  HeightGraphVelocity::Coefficients terrain_coeff;
+  if (terrain) terrain_coeff = terrain->fit(w);
   std::optional<CutCellReconstruction> cut;
   if (eb)
-    cut.emplace(*eb, w,
+    cut.emplace(*eb, recon_w,
                 std::max(precon1->pinterp1->stencils(),
                          precon23->pinterp1->stencils()) /
                         2 +
                     1,
                 std::array<torch::Tensor, 3>{
-                    pmb->pcoord->dx1f, pmb->pcoord->dx2f, pmb->pcoord->dx3f});
+                    pmb->pcoord->dx1f, pmb->pcoord->dx2f, pmb->pcoord->dx3f},
+                sphere_eb ? pmb : nullptr, true);
 
   // hydrostatic pressure correction
   torch::Tensor rho_grav = torch::zeros_like(w[IDN]);
@@ -495,7 +506,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   IdealMoistPerturbations const* split = split_flux ? &perturb : nullptr;
   // Total-pressure sweeps share one narrow primitive field. The vertical
   // hydrostatic reconstruction still takes its reference from the wide state.
-  auto face_w = fp32() && !split_flux ? w.to(torch::kFloat32) : w;
+  auto face_w = fp32() && !split_flux ? recon_w.to(torch::kFloat32) : recon_w;
   // a disabled direction's hydro flux is zero: its total is rewritten each
   // stage too, so the sources' posts (diffusion energy) never accumulate
   bool const off[3] = {options->disable_flux_x1(), options->disable_flux_x2(),
@@ -516,7 +527,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     // neighbor state. Gate each face on whether it is actually physical.
     // (Slab / single-rank: every block owns the whole x1 column, so both
     // faces are physical and behavior is unchanged — bit-identical.)
-    bool grav1 = options->grav() && (options->grav()->grav1() != 0);
+    bool grav1 = !eg && options->grav() && (options->grav()->grav1() != 0);
     bool phys_x1inner = pmb->options->is_physical_boundary(0, 0, -1);
     bool phys_x1outer = pmb->options->is_physical_boundary(0, 0, 1);
 
@@ -538,7 +549,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     // below are formulas for plain averages. They read the plain means instead
     // (x1_centroid.hpp, docs/derivations/x1-centroid-spherical.md); the
     // primitives themselves are not changed.
-    torch::Tensor wx1 = w;
+    torch::Tensor wx1 = recon_w;
     if (x1_centroid_exact_enabled() &&
         pmb->pcoord->options->type() == "spherical-polar") {
       if (!x1pm_ || x1pm_->stale(w)) {
@@ -613,6 +624,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     auto wlr1 =
         cut ? cut->faces(wtmp, DIM1, precon1->pinterp1->stencils() / 2 + 1)
             : wtmp;
+
+    if (terrain) terrain->top_face(wlr1, terrain_coeff);
+    if (eg) eg->restore(wlr1, 0);
 
     // Compute hydrostatic pressure correction
     if (options->grav() && (options->grav()->grav1() != 0) &&
@@ -777,6 +791,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     auto faces =
         reconstruct_faces(*this, dir, face_w, split, base,
                           fp32() && split && panel_faces ? &pressure : nullptr);
+    if (sphere_eb)
+      faces =
+          cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1);
     if (panel_faces) {
       send["hydro_wl:+"] = faces[ILT];
       send["hydro_wr:-"] = faces[IRT];
@@ -895,8 +912,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
       };
     }
     auto lr =
-        cut ? cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1)
+        cut && !sphere_eb
+            ? cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1)
             : faces;
+    if (terrain && dir.dim == DIM2) terrain->side_faces(lr, terrain_coeff);
+    if (eg) eg->restore(lr, 3 - dir.dim);
     solve_faces(*this, dir, lr, split, background, c2, covariance);
     if (dir.disabled) return false;
     if (dcov.defined()) add_cov(flux, dcov);
@@ -1035,7 +1055,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     return sphere_split->forward_split(prim, _flux1, _flux2, _flux3, p1,
                                        pressure_base2, pressure_base3);
   };
-  if ((!cov2 && !cov3) || pmb->pcoord->face_centroid_shift_zero()) {
+  if (sphere_eb) {
+    _div.set_data(sphere_flux_divergence(*this, w, {_flux1, _flux2, _flux3}));
+  } else if ((!cov2 && !cov3) || pmb->pcoord->face_centroid_shift_zero()) {
     _div.set_data(divergence(w));
   } else {
     int n1 = w.size(-1);
@@ -1094,6 +1116,10 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     auto norm = area.square().sum(0).sqrt();
     auto normal = area / torch::where(norm > 0., norm, 1.);
     auto wall = cut->wall_state();
+    if (eg) {
+      for (int row : {IDN, IPR}) wall[row].mul_(eg->wall_sigma);
+      if (eg->topography) eg->topography->apply(wall, w, *cut, *eg);
+    }
     if (picorr) _eb_wall_state = wall.clone();
     auto vn = (wall.narrow(0, IVX, 3) * normal).sum(0);
     // In the normal frame the stationary slip wall has opposite normal
@@ -1103,15 +1129,29 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     auto mirror = wall.clone();
     mirror[IVX].neg_();
     auto wall_flux = torch::zeros_like(wall);
-    priemann->forward(wall, mirror, DIM1, wall_flux);
+    if (sphere_eb)
+      priemann->orthonormal(wall, mirror, DIM1, wall_flux);
+    else
+      priemann->forward(wall, mirror, DIM1, wall_flux);
     auto traction = wall_flux[IVX] * area;
+    if (sphere_eb && w.size(-1) == 1)
+      traction += sphere_radial_wall_traction(*this, w);
     auto volume = pmb->pcoord->cell_volume().to(du.options());
-    auto wall_du = -dt * traction / torch::where(volume > 0., volume, 1.);
+    auto force = sphere_eb ? sphere_cart_to_momentum(*pmb, traction) : traction;
+    auto wall_du = -dt * force / torch::where(volume > 0., volume, 1.);
     du.narrow(0, IVX, 3).index(interior).add_(wall_du.index(interior));
-    for (int d = 0; d < 3; ++d)
-      if (freg.total(d + 1).defined())
-        freg.post_wall_pressure(d + 1,
-                                traction.narrow(0, d, 1).index(interior).sum());
+    if (sphere_eb) {
+      freg.post_wall_pressure(2, traction.index(interior).sum({1, 2, 3}));
+    } else
+      for (int d = 0; d < 3; ++d)
+        if (freg.total(d + 1).defined())
+          freg.post_wall_pressure(
+              d + 1, traction.narrow(0, d, 1).index(interior).sum());
+    if (eg) {
+      auto balanced = torch::zeros_like(du);
+      eg->add(balanced, w[IDN], {_flux1, _flux2, _flux3}, dt.value());
+      du.index(interior).add_(balanced.index(interior));
+    }
     _eb_transport = du.clone();
   }
 
@@ -1139,7 +1179,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   if (split_gravity && pgrav)
     pgrav->forward_split(forcing_du, w, dt,
                          perturb.density_delta.to(w.options()));
-  else if (pgrav)
+  else if (pgrav && !eg)
     pgrav->forward(forcing_du, w, temp, dt);
   StageState stage{w, temp, dt, wc1};
   for (auto const& r : sources.runs(SourcePhase::pre_implicit))
@@ -1171,8 +1211,8 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   // sedimentation. Implicit face mode consumes it before the solve; the
   // other modes add it after the solve.
   torch::Tensor gravity_energy_correction;
-  if (options->grav() && options->grav()->grav1() != 0. && _flux1.defined() &&
-      !options->disable_flux_x1()) {
+  if (!eg && options->grav() && options->grav()->grav1() != 0. &&
+      _flux1.defined() && !options->disable_flux_x1()) {
     auto grav1 = options->grav()->grav1();
     auto non_hydrostatic = options->grav()->non_hydrostatic();
     auto vertical_mass_flux1 = _flux1[IDN].clone();
@@ -1337,7 +1377,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     for (auto const& r : sources.runs(SourcePhase::post_implicit))
       sources.run(r, du, {w, temp, dt, wc2});
     if (!aam) {
-      pc->x1_mass_source_(du, w, m1, dt);
+      if (!sphere_eb) pc->x1_mass_source_(du, w, m1, dt);
     } else {
       // The explicit x1 faces are already in the flux form of step 5 (their
       // AAM flux carries r_f, which is -rho w u / r for the K component), so
@@ -1352,7 +1392,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
                       picorr ? picorr->correction() : torch::Tensor());
       du.narrow(0, IVY, 2) += src.narrow(0, IVY, 2);
     }
-  } else if (ptype == "gnomonic-equiangle") {
+  } else if (ptype == "gnomonic-equiangle" && !sphere_eb) {
     // no x1 mass-flux w (nc1 == 1, shallow water): m1 = rho w. Only the
     // gnomonic grid has an x1_mass_source_; the others add nothing
     auto src = torch::zeros_like(du);

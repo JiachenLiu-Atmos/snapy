@@ -139,6 +139,7 @@ struct PartOptions {
 class StageExecutor;
 class ChemistrySource;
 class EmbeddedBoundaryUpdate;
+struct EBGravity;
 struct SeamRotationCache;
 
 class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
@@ -185,10 +186,22 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   harp::Integrator pintg = nullptr;
   Coordinate pcoord = nullptr;
   void set_embedded_boundary(EBGeometry const& geometry);
+  //! the geometry the dynamics uses; null without geometry or while an
+  //! all-regular cubed-sphere geometry is suspended
   EBGeometry const* eb_geometry() const { return _eb.get(); }
+  //! geometry installed on this block, active or suspended
+  bool has_embedded_boundary() const { return _eb || _eb_regular; }
+  //! true if the installed cubed-sphere geometry cuts or covers a cell or a
+  //! face of this block, ghosts included
+  bool sphere_eb_cuts_cells() const;
+  //! a cubed-sphere geometry with no cut or covered cell on any panel takes
+  //! the regular gnomonic discretization: Mesh::initialize keeps the geometry
+  //! (restart, device moves) but the dynamics run without it
+  void suspend_regular_embedded_boundary();
   //! Flat indices into the full block tensor, owned fluid cells only.
   torch::Tensor const& eb_fluid_indices() const { return _eb_fluid_indices; }
   void prepare_embedded_boundary();
+  const EBGravity* eb_gravity() const;
   void write_eb_restart(Variables& data) const;
   void read_eb_restart(Variables const& data);
   Hydro phydro = nullptr;
@@ -350,9 +363,12 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
 
  private:
   std::shared_ptr<EBGeometry> _eb;
+  //! an installed all-regular cubed-sphere geometry while suspended
+  std::shared_ptr<EBGeometry> _eb_regular;
   torch::Tensor _eb_fluid_indices, _eb_neutral_w, _eb_neutral_u;
-  std::shared_ptr<EmbeddedBoundaryUpdate> _eb_update;
+  mutable std::shared_ptr<EmbeddedBoundaryUpdate> _eb_update;
   torch::Tensor redistribute(torch::Tensor hydro, torch::Tensor scalar);
+  void _reinstall_embedded_boundary();
 
   void _reset_policy(torch::Device device);
   //! one communication round; `exchange` splits a subdivided cubed-sphere

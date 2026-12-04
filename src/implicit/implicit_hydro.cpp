@@ -10,6 +10,7 @@
 #include <snap/snap.h>
 
 #include <snap/coord/coord_utils.hpp>
+#include <snap/eb/gravity.hpp>
 #include <snap/hydro/gravity_work_radial.hpp>
 #include <snap/hydro/hydro.hpp>
 #include <snap/input/check_keys.hpp>
@@ -448,6 +449,13 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
   int nc1 = w.size(-1);
 
   //// -------- Solve block-tridiagonal matrix --------- ////
+  auto eg = eb && grav1 != 0. ? phydro->pmb->eb_gravity() : nullptr;
+  auto face_lo = _gw.face_lo(), face_hi = _gw.face_hi();
+  if (eg) {
+    // Share the explicit face-to-fluid-centroid work; VIC averages two traces.
+    face_lo = (-.5 / grav1 * eg->work_low[0]).unsqueeze(0).contiguous();
+    face_hi = (.5 / grav1 * eg->work_high[0]).unsqueeze(0).contiguous();
+  }
   // one config for the solve iterators; Woodbury appends its z0, z1
   auto vic_config = [&]() {
     at::TensorIteratorConfig cfg;
@@ -465,8 +473,8 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
         .add_input(_b)
         .add_input(_c)
         .add_input(_delta)
-        .add_owned_input(_gw.face_lo().index(interior))
-        .add_owned_input(_gw.face_hi().index(interior))
+        .add_owned_input(face_lo.index(interior))
+        .add_owned_input(face_hi.index(interior))
         .add_owned_input(per_column(status_in));  // written per column
     return cfg;
   };
@@ -488,7 +496,7 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
   // tridiagonal part in the blocks and the two wall third points by Woodbury
   // (below), coupled to the solved minus the explicit density change; the
   // post-solve term books the rest, so the total stays g1 sigma^2 s[du - du0].
-  bool radial_exact = phydro->radial_exact_work();
+  bool radial_exact = !eg && phydro->radial_exact_work();
   auto in3 =
       phydro->pmb->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
   int nx1 = pcoord->options->nx1();
@@ -777,6 +785,21 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
       change[3].add_(phydro->peos->internal_energy_offset(_corr).index(in3));
       auto transfer = -change * volume.index(in3);
       transfer.narrow(0, 0, 3).sub_(dt * wall_rate);
+      if (eg) {
+        // Remove body sources when inferring the flux from the cell increment.
+        auto vol = volume.index(in3);
+        auto delta_rho =
+            torch::where(ok_col.unsqueeze(-1), vectors(_delta)[0], 0.);
+        transfer[0].add_(dt * delta_rho * grav1 * vol);
+        auto z = eb->cell_centroid[0].index(in3);
+        int is = pcoord->il(), ie = pcoord->iu() + 1;
+        auto moved = moved_total.slice(0, pcoord->kl(), pcoord->ku() + 1)
+                         .slice(1, pcoord->jl(), pcoord->ju() + 1);
+        auto lo = grav1 * (z - pcoord->x1f.slice(0, is, ie));
+        auto hi = grav1 * (pcoord->x1f.slice(0, is + 1, ie + 1) - z);
+        transfer[3].add_(lo * moved.slice(-1, is, ie) +
+                         hi * moved.slice(-1, is + 1, ie + 1));
+      }
       auto face = area.slice(0, pcoord->kl(), pcoord->ku() + 1)
                       .slice(1, pcoord->jl(), pcoord->ju() + 1)
                       .narrow(-1, pcoord->il(), nx1 + 1);
@@ -922,6 +945,8 @@ void ImplicitHydroImpl::book_remainder_(torch::Tensor du, int wsize,
     auto in3 =
         phydro->pmb->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
     auto volume = _gw.volume().index(in3);  // cached
+    auto eb = phydro->pmb->eb_geometry();
+    if (eb) volume = torch::where(volume > 0., volume, 1.);
     auto requested = _mass_corr[IVX];
     auto moved = moved_total - requested;
     auto projected =
@@ -936,10 +961,16 @@ void ImplicitHydroImpl::book_remainder_(torch::Tensor du, int wsize,
     auto explicit_mass = _du0[IDN].clone();
     if (wsize > ICY) explicit_mass += _du0.narrow(0, ICY, wsize - ICY).sum(0);
     auto phi = _gw.phi();  // cached grid-only potentials
+    if (eb) phi = phydro->pmb->eb_gravity()->phi.index(in3);
     auto projection_work =
         phi * (raw_mass - explicit_mass.index(in3) - projected);
     auto dp_lo = _gw.dp_lo();
     auto dp_hi = _gw.dp_hi();
+    if (eb) {
+      auto z = eb->cell_centroid[0].slice(-1, is, ie);
+      dp_lo = -grav1 * (pcoord->x1f.slice(0, is, ie) - z);
+      dp_hi = -grav1 * (pcoord->x1f.slice(0, is + 1, ie + 1) - z);
+    }
     auto clamp_work = -(dp_hi * moved.slice(-1, is + 1, ie + 1) -
                         dp_lo * moved.slice(-1, is, ie))
                            .slice(-2, pcoord->jl(), pcoord->ju() + 1)

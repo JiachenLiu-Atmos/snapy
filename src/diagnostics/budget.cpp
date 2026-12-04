@@ -4,6 +4,8 @@
 
 #include "budget.hpp"
 
+#include <snap/eb/sphere_transport.hpp>
+
 // C/C++
 #include <iomanip>
 #include <limits>
@@ -67,7 +69,12 @@ torch::Tensor BudgetConsumer::totals(MeshBlockImpl const& block,
                                      torch::Tensor const& u) {
   auto interior = block.part({0, 0, 0}, PartOptions().exterior(false));
   auto vol = block.pcoord->cell_volume();
-  return (u * vol).index(interior).sum({1, 2, 3});
+  auto totals = (u * vol).index(interior).sum({1, 2, 3});
+  if (block.eb_geometry() && block.eb_geometry()->panel >= 0) {
+    auto xyz = sphere_momentum_to_cart(block, u.narrow(0, IVX, 3));
+    totals.narrow(0, IVX, 3).copy_((xyz * vol).index(interior).sum({1, 2, 3}));
+  }
+  return totals;
 }
 
 std::vector<std::string> BudgetConsumer::row_names(MeshBlockImpl const& block) {
@@ -122,6 +129,15 @@ torch::Tensor BudgetConsumer::boundary(MeshBlockImpl const& block,
                  .narrow(2, win[1], win[4])
                  .narrow(3, win[2], win[5]);
     auto t = (s.to(kF64) * w.to(s.device())).sum({1, 2, 3});
+    if (block.eb_geometry() && block.eb_geometry()->panel >= 0) {
+      auto xyz = sphere_momentum_to_cart(
+                     block, reg.step_field(dim).narrow(0, IVX, 3), dim)
+                     .narrow(1, win[0], win[3])
+                     .narrow(2, win[1], win[4])
+                     .narrow(3, win[2], win[5]);
+      t.narrow(0, IVX, 3).copy_(
+          (xyz.to(kF64) * w.to(s.device())).sum({1, 2, 3}));
+    }
     out = out.defined() ? out + t : t;
   }
   if (!out.defined()) {
@@ -302,10 +318,13 @@ void print_cycle_line(
       add(ke_sum, (ke * vol).index(interior).sum({1, 2, 3}));
       if (hydro->options->grav() && hydro->options->grav()->grav1() != 0.) {
         auto grav1 = hydro->options->grav()->grav1();
-        auto pe = rho * (-grav1 * coord->x1v);
+        auto eb = block->eb_geometry();
+        auto pe = rho * (-grav1 * (eb ? eb->cell_centroid[0] -
+                                            coord->options->global_x1min()
+                                      : coord->x1v));
         // face-based gravity work books the work of the corrected potential
         // energy P, so log P: E + P is what that work conserves
-        if (hydro->radial_exact_work()) {
+        if (!eb && hydro->radial_exact_work()) {
           int is = coord->il(), ie = coord->iu() + 1;
           // across an x1 seam the ghost rho (exchanged after every stage) is
           // the neighbour's: P of a split column is one block's (#303); a
