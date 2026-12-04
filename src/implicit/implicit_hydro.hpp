@@ -58,7 +58,11 @@ struct ImplicitOptionsImpl {
   //! theta of the horizontal (x2, x3) line corrections: each stage solves
   //! (I + theta w2 dt J) x = du instead of (I + w2 dt J) x = du (w2 the
   //! stage weight, dt_corr in hydro_forward.cpp); 1 is backward Euler,
-  //! 0.5 Crank-Nicolson. Default 0.55 (horizontal implicit ruling)
+  //! 0.5 Crank-Nicolson. Default 0.55 (horizontal implicit ruling).
+  //! Validated range at 0.55: horizontal acoustic Courant number C <= 4
+  //! (Skamarock-Klemp: <= 45 deg phase, >= 0.5 amplitude per buoyancy period
+  //! vs explicit RK3 at cfl 0.9). Not enforced: max_time_step bounds the
+  //! implicit directions by advection only, so the caller's dt sets C
   ADD_ARG(double, theta) = 0.55;
   //! theta of the vertical (x1) correction; default 1, the correction as
   //! it always was (x1-only decks unchanged bit for bit)
