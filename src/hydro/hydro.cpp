@@ -200,6 +200,9 @@ void HydroImpl::reset() {
   if (pdiffusion && pdiffusion->options->implicit_radial() &&
       pdiffusion->options->kappa_iso() != 0.)
     req.step_field.push_back(1);
+  // sedimentation/split: apply_sedimentation posts its x1 settling flux with
+  // post_split too
+  if (psed && psed->options->split()) req.step_field.push_back(1);
   // R-5: lane I's kept x1 parts, posted by the implicit solve (I-4)
   if (picorr && nc1 > 1)
     for (auto const* key :

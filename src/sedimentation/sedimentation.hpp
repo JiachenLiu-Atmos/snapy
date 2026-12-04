@@ -62,6 +62,13 @@ struct SedHydroOptionsImpl {
   //! id of precipitating particles in hydro
   ADD_ARG(std::vector<int>, hydro_ids) = {};
 
+  //! sedimentation/split: keep the settling flux out of the dynamics' x1
+  //! flux; the caller applies it with HydroImpl::apply_sedimentation at its
+  //! own dt (settling divergence, its face gravity work, the positivity
+  //! clamp and the register's "sedimentation" part). Default false: in the
+  //! x1 flux, as before
+  ADD_ARG(bool, split) = false;
+
   //! submodules options
   ADD_ARG(EquationOfStateOptions, eos);
   ADD_ARG(SedVelOptions, sedvel);
