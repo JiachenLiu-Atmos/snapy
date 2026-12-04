@@ -329,23 +329,28 @@ double HydroImpl::max_time_step(torch::Tensor w) const {
 
   if (icorr) {
     auto adv = pmb->pintg->options->cfl() / icorr->advection_cfl();
+    // a direction of implicit-directions drops its acoustic limit (its
+    // sound waves are in the line correction): only its advective one stays.
+    // x1 is always listed (check_directions); a lone column keeps the
+    // acoustic limit as before
+    auto const& dirs = icorr->directions();
+    auto implicit = [&](int d) {
+      return std::find(dirs.begin(), dirs.end(), d) != dirs.end();
+    };
     if (cs.size(2) > 1) {
-      auto denom1 =
-          (!(icorr->scheme() & 1) || (cs.size(0) == 1 && cs.size(1) == 1))
-              ? (w[IVX].abs() + cs)
-              : w[IVX].abs() * adv;
+      auto denom1 = (!implicit(1) || (cs.size(0) == 1 && cs.size(1) == 1))
+                        ? (w[IVX].abs() + cs)
+                        : w[IVX].abs() * adv;
       dt_min[0] = (pmb->pcoord->center_width1() / denom1).index(sub3).min();
     }
 
     if (cs.size(1) > 1) {
-      auto denom2 = (!((icorr->scheme() >> 1) & 1)) ? (w[IVY].abs() + cs)
-                                                    : w[IVY].abs() * adv;
+      auto denom2 = !implicit(2) ? (w[IVY].abs() + cs) : w[IVY].abs() * adv;
       dt_min[1] = (pmb->pcoord->center_width2() / denom2).index(sub3).min();
     }
 
     if (cs.size(0) > 1) {
-      auto denom3 = (!((icorr->scheme() >> 2) & 1)) ? (w[IVZ].abs() + cs)
-                                                    : w[IVZ].abs() * adv;
+      auto denom3 = !implicit(3) ? (w[IVZ].abs() + cs) : w[IVZ].abs() * adv;
       dt_min[2] = (pmb->pcoord->center_width3() / denom3).index(sub3).min();
     }
 

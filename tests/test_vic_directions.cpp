@@ -7,6 +7,7 @@
 #include <torch/torch.h>
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <limits>
@@ -319,4 +320,48 @@ TEST(VicDirections, AdiStepConservesMass) {
   ASSERT_TRUE(c2.defined());
   EXPECT_GT(c2[IVY].abs().max().item<double>(), 0.);
   EXPECT_FALSE(b->phydro->picorr->status().item<bool>());
+}
+
+// The time step drops the acoustic Courant limit along every direction of
+// implicit-directions: dt follows the advective limit there (advection_cfl
+// dx / |v|), and the explicit directions keep (|v| + cs). An x1-only deck
+// keeps the horizontal acoustic limit.
+namespace {
+double step_dt(MeshBlock& b, double v2, double v3) {
+  auto c = b->pcoord->options;
+  auto w = torch::zeros({5, c->nc3(), c->nc2(), c->nc1()}, torch::kFloat64);
+  w[IDN].fill_(1.2);
+  w[IPR].fill_(1.e5);
+  w[IVY].fill_(v2);
+  w[IVZ].fill_(v3);
+  Variables vars{{"hydro_w", w}};
+  b->initialize(vars);
+  return b->max_time_step(vars);
+}
+}  // namespace
+
+TEST(VicDirections, TimeStepFollowsImplicitDirections) {
+  double cs = std::sqrt(1.4 * 1.e5 / 1.2), dx = 1., cfl = 0.5;
+  // unit cells (make_block): dx = 1 m; v = 10 m/s horizontally
+  double acoustic = cfl * dx / (10. + cs);  // the explicit horizontal limit
+  double advective = 1.0 * dx / 10.;        // advection_cfl dx / |v|
+  for (auto [dirs, nx3] : {std::pair<char const*, int>{"[1]", 1},
+                           {"[1, 2]", 1},
+                           {"[1, 2, 3]", 8},
+                           {"[1, 3]", 8}}) {
+    auto b = make_block(16, 32, nx3, 1, 9, dirs, 0., "dt");
+    double dt = step_dt(b, 10., nx3 > 1 ? 10. : 0.);
+    std::string d = dirs;
+    bool x2 = d.find('2') != std::string::npos;
+    bool x3 = d.find('3') != std::string::npos;
+    // the limit: the explicit horizontal directions' acoustic one, else the
+    // implicit ones' advective one
+    bool explicit_h = !x2 || (nx3 > 1 && !x3);
+    double expect = explicit_h ? acoustic : advective;
+    std::printf(
+        "[vic-directions] dt with implicit-directions %s (nx3 %d): %.6e "
+        "(acoustic %.6e, advective %.6e)\n",
+        dirs, nx3, dt, acoustic, advective);
+    EXPECT_NEAR(dt, expect, 1.e-12 * expect) << dirs;
+  }
 }
