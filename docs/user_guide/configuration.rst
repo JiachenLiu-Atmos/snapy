@@ -177,6 +177,21 @@ time-step bound, set an implicit scheme under ``integration``:
       implicit-scheme: 1          # 0 none, 1 vic-partial, 9 vic-full
       implicit-advection-cfl: 1.0 # optional, > 0: advective bound in x1
       shear-cfl: 0.0              # optional, >= 0; 0 switches it off
+      implicit-directions: [1]    # optional: [1], [1, 2], [1, 3] or [1, 2, 3]
+      implicit-theta: 0.55        # optional, (0, 1]: theta of the x2/x3 lines
+      implicit-theta-x1: 1.0      # optional, (0, 1]: theta of the x1 column
+
+``implicit-directions`` adds horizontal line corrections (ADI) after the x1 one,
+in every RK3 stage; a periodic line must lie in one block (it is solved
+cyclically). Each direction's operator is theta-weighted: a stage solves
+``(I + theta w2 dt J) x = du``. The horizontal theta (``implicit-theta``,
+default 0.55) and the vertical one (``implicit-theta-x1``, default 1, the
+correction as before) are separate. With the horizontal directions implicit,
+horizontal acoustic Courant number C <= 4 is the validated range for
+``implicit-theta: 0.55`` (Skamarock-Klemp linear gravity wave: at most 45 deg phase
+error and at least 0.5 amplitude kept per buoyancy period on every resolved branch,
+against explicit RK3 at cfl 0.9). It is not enforced: ``max_time_step`` bounds the
+implicit directions by advection only, so the caller's dt sets C.
 
 See :class:`~snapy.ImplicitOptions` for what each key does.
 
