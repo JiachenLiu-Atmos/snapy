@@ -55,6 +55,14 @@ struct ImplicitOptionsImpl {
   //! correction along, in order, each once (the ADI sweep); x1 always first.
   //! Default {1}: the vertical correction alone, as before
   ADD_ARG(std::vector<int>, directions) = { 1 };
+  //! theta of the horizontal (x2, x3) line corrections: each stage solves
+  //! (I + theta w2 dt J) x = du instead of (I + w2 dt J) x = du (w2 the
+  //! stage weight, dt_corr in hydro_forward.cpp); 1 is backward Euler,
+  //! 0.5 Crank-Nicolson. Default 0.55 (horizontal implicit ruling)
+  ADD_ARG(double, theta) = 0.55;
+  //! theta of the vertical (x1) correction; default 1, the correction as
+  //! it always was (x1-only decks unchanged bit for bit)
+  ADD_ARG(double, theta_x1) = 1.0;
 };
 using ImplicitOptions = std::shared_ptr<ImplicitOptionsImpl>;
 

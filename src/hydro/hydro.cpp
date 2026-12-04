@@ -458,8 +458,18 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
     du = narrow_rhs;
     wi = wi.to(torch::kFloat32);
   }
-  auto correction = picorr->forward_stage(du, wi, peos->adiabatic_index(wi), dt,
-                                          &freg, post_dt);
+  // theta (integration/implicit-theta-x1, implicit-theta): each direction's
+  // operator uses theta times the stage's operator dt (dt, = dt_corr = w2 dt
+  // of hydro_forward.cpp), solving (I + theta w2 dt J) x = du; du and the
+  // register's post dt stay as they are. theta = 1 hands the same dt over
+  auto const& io = *options->icorr();
+  StepDt dt1 = io.theta_x1() == 1. ? dt : dt.scaled(io.theta_x1());
+  StepDt dth = io.theta() == 1. ? dt : dt.scaled(io.theta());
+  TORCH_CHECK(io.theta_x1() == 1. || !pmb->eb_geometry(),
+              "integration/implicit-theta-x1 != 1 is not supported with an "
+              "embedded boundary (its wall transfers use the stage dt)");
+  auto correction = picorr->forward_stage(du, wi, peos->adiabatic_index(wi),
+                                          dt1, &freg, post_dt);
   // V3 I-6: the predicated FP64 stage, always run with the FP32 solve and
   // its fallback: only the columns whose FP32 solve failed are solved again,
   // from rhs64 and wi64, and no host read decides it; the other columns keep
@@ -467,7 +477,7 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   torch::Tensor retry;
   if (solve_float && options->icorr()->fallback_fp64()) {
     retry = picorr->stage_failed();
-    picorr->forward_stage(rhs64, wi64, peos->adiabatic_index(wi64), dt, &freg,
+    picorr->forward_stage(rhs64, wi64, peos->adiabatic_index(wi64), dt1, &freg,
                           post_dt, retry);
     correction = picorr->merge_fp64(retry);
     picorr->count_fp64_columns(retry);
@@ -501,12 +511,12 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
       dsolve = du.to(torch::kFloat32);
       roundoff_d = du - dsolve;
     }
-    picorr->apply_direction(d, dsolve, wi, peos->adiabatic_index(wi), dt, &freg,
-                            post_dt);
+    picorr->apply_direction(d, dsolve, wi, peos->adiabatic_index(wi), dth,
+                            &freg, post_dt);
     if (solve_float && options->icorr()->fallback_fp64()) {
       retry_d = picorr->stage_failed(d);
-      picorr->apply_direction(d, rhs64_d, wi64, peos->adiabatic_index(wi64), dt,
-                              &freg, post_dt, retry_d);
+      picorr->apply_direction(d, rhs64_d, wi64, peos->adiabatic_index(wi64),
+                              dth, &freg, post_dt, retry_d);
       picorr->merge_fp64(d, retry_d);
       picorr->count_fp64_columns(d, retry_d);
       freg.monitor().count("implicit.fp64_columns", retry_d);
