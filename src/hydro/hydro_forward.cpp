@@ -409,20 +409,19 @@ torch::Tensor HydroImpl::face_gravity_work_(
   return face_gravity_work;
 }
 
-torch::Tensor HydroImpl::apply_sedimentation(torch::Tensor u, StepDt dt) {
-  TORCH_CHECK(psed && psed->options->split(),
-              "[Hydro] apply_sedimentation needs sedimentation/split: true");
+torch::Tensor HydroImpl::settling_increment_(torch::Tensor const& u,
+                                             StepDt dt, StepDt op_dt,
+                                             torch::Tensor* flux_out) {
   auto du = torch::zeros_like(u);
   if (!psed->settles()) return du;
   int ny = u.size(0) - ICY;
-  auto interior = pmb->part({0, 0, 0}, PartOptions().exterior(false));
   auto w = peos->compute("U->W", {u.clone()});
 
   // the settling flux, as the dynamics' post() computes it, in a register of
   // its own (x1 only) so the positivity clamp can scale it and add its carry
   // as in step 4.C, with the whole flux as the settling part (fsed1)
   auto t = freg.total(1);
-  TORCH_CHECK(t.defined(), "[Hydro] apply_sedimentation needs the x1 flux");
+  TORCH_CHECK(t.defined(), "[Hydro] split sedimentation needs the x1 flux");
   FluxRegister local;
   local.reset(static_cast<int>(t.size(0)), {t.size(1), t.size(2), t.size(3)},
               {true, false, false}, t.scalar_type(), RegisterRequest{});
@@ -445,6 +444,7 @@ torch::Tensor HydroImpl::apply_sedimentation(torch::Tensor u, StepDt dt) {
         .apply(local, in, "hydro_sed", "positivity.withhold");
   }
 
+  auto interior = pmb->part({0, 0, 0}, PartOptions().exterior(false));
   // the settling divergence
   du.index(interior).sub_(
       (dt * pmb->pcoord->divergence(flux, torch::Tensor(), torch::Tensor()))
@@ -467,19 +467,63 @@ torch::Tensor HydroImpl::apply_sedimentation(torch::Tensor u, StepDt dt) {
   // forward_into: the face work goes into du before _apply_implicit_correction).
   // The solve is linear in its right-hand side, so the split increment goes
   // through the same correction, linearised about the state this operator
-  // read, with its dt as the stage's operator dt (weight 1) and no posts to
-  // the register (post dt 0). Split mode only; split off is unchanged
+  // read, with op_dt as the operator dt and no posts to the register (post
+  // dt 0). Split mode only; split off is unchanged
   if (picorr) {
     TORCH_CHECK(!pmb->eb_geometry(),
-                "[Hydro] apply_sedimentation with the implicit correction "
+                "[Hydro] split sedimentation with the implicit correction "
                 "does not support an embedded boundary");
-    _apply_implicit_correction(du, w, dt, StepDt(0.));
+    _apply_implicit_correction(du, w, op_dt, StepDt(0.));
   }
+  if (flux_out) *flux_out = flux;
+  return du;
+}
+
+torch::Tensor HydroImpl::apply_sedimentation(torch::Tensor u, StepDt dt) {
+  TORCH_CHECK(psed && psed->options->split(),
+              "[Hydro] apply_sedimentation needs sedimentation/split: true");
+  TORCH_CHECK(!psed->options->per_stage(),
+              "[Hydro] apply_sedimentation with sedimentation/split-placement: "
+              "stage: the RK stages already apply the settling");
+  if (!psed->settles()) return torch::zeros_like(u);
+  // the operator dt is dt itself (weight 1): one increment outside the stages
+  torch::Tensor flux;
+  auto du = settling_increment_(u, dt, dt, &flux);
   // the interior only: the ghosts are refilled by the next step's boundaries
+  auto interior = pmb->part({0, 0, 0}, PartOptions().exterior(false));
   u.index(interior).add_(du.index(interior));
   if (freg.has_step_field(1))
-    freg.post_split(1, "sedimentation", flux.to(t.scalar_type()), 1., dt);
+    freg.post_split(1, "sedimentation", flux.to(freg.total(1).scalar_type()),
+                    1., dt);
   return du;
+}
+
+void HydroImpl::stage_sedimentation(torch::Tensor const& u, StepDt dt,
+                                    torch::Tensor& stage_du) {
+  if (!psed || !psed->options->per_stage() || !psed->settles()) return;
+  TORCH_CHECK(!pmb->eb_geometry(),
+              "[Hydro] sedimentation/split-placement: stage does not support "
+              "an embedded boundary");
+  // the stage's implicit operator dt, as forward_into weights the dynamics'
+  // correction (w2 dt for integrators of 3+ stages), so that per stage the
+  // split increment is the one the in-flux stage inverts
+  StepDt op_dt = dt;
+  if (pmb->pintg->stages.size() >= 3 && rk_stage >= 0 &&
+      rk_stage < static_cast<int>(pmb->pintg->stages.size()))
+    op_dt = dt.scaled(pmb->pintg->stages[rk_stage].wght2());
+  torch::Tensor flux;
+  auto du = settling_increment_(u, dt, op_dt, &flux);
+  // the stage tendency: the RK combine weights it as the dynamics' increment
+  auto interior = pmb->part({0, 0, 0}, PartOptions().exterior(false));
+  stage_du.index(interior).add_(du.index(interior).to(stage_du.scalar_type()));
+  // the register: the settling flux in this stage's x1 total, so the step
+  // field gets it with the stage weights (end_stage), as an in-flux settling
+  // flux; the x1 walls are prescribed again after the write
+  auto t = freg.total(1);
+  std::vector<int> rows(t.size(0));
+  for (int r = 0; r < static_cast<int>(rows.size()); ++r) rows[r] = r;
+  freg.add(1, "sedimentation", rows, flux.to(t.scalar_type()));
+  freg.apply_prescribed(1);
 }
 
 torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,

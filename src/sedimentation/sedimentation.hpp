@@ -59,6 +59,9 @@ struct SedHydroOptionsImpl {
   static std::shared_ptr<SedHydroOptionsImpl> from_yaml(
       std::string const& filename);
 
+  //! split mode with split-placement: stage
+  bool per_stage() const { return split() && split_placement() == "stage"; }
+
   //! id of precipitating particles in hydro
   ADD_ARG(std::vector<int>, hydro_ids) = {};
 
@@ -68,6 +71,16 @@ struct SedHydroOptionsImpl {
   //! clamp and the register's "sedimentation" part). Default false: in the
   //! x1 flux, as before
   ADD_ARG(bool, split) = false;
+
+  //! sedimentation/split-placement (split mode only): where the split
+  //! settling operator runs. "step" (default): the caller applies it with
+  //! HydroImpl::apply_sedimentation once per step, as before (Lie splitting
+  //! around the RK stages). "stage": every RK stage adds the split settling
+  //! increment of its input state, at the stage's dt and with the stage's
+  //! implicit operator dt, to the stage tendency, so the RK combine weights it
+  //! as the dynamics' own (HydroImpl::stage_sedimentation); the caller then
+  //! must not call apply_sedimentation
+  ADD_ARG(std::string, split_placement) = "step";
 
   //! submodules options
   ADD_ARG(EquationOfStateOptions, eos);
