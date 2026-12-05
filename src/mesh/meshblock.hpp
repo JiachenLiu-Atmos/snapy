@@ -93,6 +93,13 @@ struct MeshBlockOptionsImpl {
   ADD_ARG(bool, execution_strict) = false;
   //! Check accepted steps for retry causes (integration.redo).
   ADD_ARG(bool, redo) = true;
+  //! chemistry/dt_max [s] (m6, opt-in): the largest substep of the
+  //! registered chemistry step. 0 (the default) runs it once per step at the
+  //! step's dt, as before. With dt_max > 0 it runs n = ceil(dt/dt_max -
+  //! 1e-12) times at dt/n (MeshBlockImpl::chemistry_substeps), in the same
+  //! slot (the last op of the last RK stage). With sedimentation/subcycle the
+  //! same n sets the interleaved sedimentation + chemistry substeps
+  ADD_ARG(double, chemistry_dt_max) = 0.;
 
   //! output
   ADD_ARG(std::string, basename) = "";
@@ -269,6 +276,12 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   void stage_combine(Variables& vars, StepDt dt, int stage);
   void stage_saturation(Variables& vars, StepDt dt, int stage);
   void stage_chemistry(Variables& vars, StepDt dt, int stage);
+  //! the number of chemistry (and, with sedimentation/subcycle, settling)
+  //! substeps per step of length dt: n = ceil(dt/dt_max - 1e-12), at least 1;
+  //! 1 when chemistry/dt_max is 0
+  int chemistry_substeps(double dt) const;
+  //! sedimentation/subcycle is on (it needs sedimentation/split: true)
+  bool sed_subcycle() const;
   void stage_boundaries(Variables& vars, StepDt dt, int stage);
 
   //! V3 S-K4 (K.rst 3.6): the chemistry step after the last stage, from a
