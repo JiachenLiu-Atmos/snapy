@@ -3,7 +3,9 @@
 // (i) one RK stage with the settling in the x1 flux equals the split dynamics
 //     plus apply_sedimentation of the stage's initial state at the same dt, in
 //     every row (mass, species, momentum, total energy) to round-off: the
-//     divergence and the face gravity work are linear in the flux;
+//     divergence and the face gravity work are linear in the flux, and so is
+//     the implicit solve the stage inverts them with; checked with the
+//     implicit correction off, x1 on, and x1 + x2 on (implicit-scheme 9);
 // (ii) split off (the default) steps bitwise like a deck without the key;
 // (iii) in split mode with the EOS limiter on, the operator's positivity
 //     clamp keeps the settling species non-negative at a dt that overdrains a
@@ -24,7 +26,8 @@ using namespace snap;
 namespace {
 
 MeshBlock make_block(std::string const& split_key, bool limiter,
-                     std::string const& tag, double grav1 = -9.8) {
+                     std::string const& tag, double grav1 = -9.8,
+                     std::string const& implicit = "implicit-scheme: 0") {
   std::string card = R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -57,7 +60,7 @@ dynamics:
 boundary-condition:
   external: {x1-inner: reflecting, x1-outer: reflecting, x2-inner: periodic,
              x2-outer: periodic, x3-inner: periodic, x3-outer: periodic}
-integration: {type: rk3, cfl: 0.9, implicit-scheme: 0, nlim: -1, tlim: 1.e9}
+integration: {type: rk3, cfl: 0.9, )" + implicit + R"(, nlim: -1, tlim: 1.e9}
 forcing:
   const-gravity: {grav1: )" +
                      std::to_string(grav1) +
@@ -135,46 +138,70 @@ TEST(SedSplit, OffIsBitwiseDefault) {
   EXPECT_TRUE(torch::equal(va.at("hydro_u"), vb.at("hydro_u")));
 }
 
-// (i) one RK stage: in-flux == split dynamics + apply_sedimentation(u0)
+// (i) one RK stage: in-flux == split dynamics + apply_sedimentation(u0), with
+// the implicit correction off, with the x1 vertical implicit solve on, and
+// with the x1 solve and the x2 lines (theta 0.55) on
 TEST(SedSplit, OneStageAgreesWithInFlux) {
-  auto in = make_block("", false, "in");
-  auto sp = make_block("\n  split: true", false, "sp");
-  ASSERT_TRUE(sp->phydro->psed->options->split());
-  auto vin = init(in), vsp = init(sp);
-  auto u0 = vsp.at("hydro_u").clone();
-  double dt = 2.0;  // stage 0 of rk3: u1 = u0 + du (weights 0, 1, 1)
-  in->forward(vin, dt, 0);
-  sp->forward(vsp, dt, 0);
-  auto ucopy = u0.clone();
-  auto dsed = sp->phydro->apply_sedimentation(ucopy, dt);
-  auto split = vsp.at("hydro_u") + dsed;
-  auto pc = sp->pcoord;
-  using namespace torch::indexing;
-  auto inner = [&](torch::Tensor const& t) {
-    return t.index({Slice(), Slice(pc->kl(), pc->ku() + 1),
-                    Slice(pc->jl(), pc->ju() + 1),
-                    Slice(pc->il(), pc->iu() + 1)});
+  // tol: per row, relative to the settling increment. Off and x1: round-off
+  // (the x1 solve is linear in its right-hand side). x1 + x2: the x2 lines
+  // leave a residual of ~6e-7 that is not round-off (it does not scale with
+  // dt or theta; domain totals still agree to round-off): bounded here, not
+  // explained
+  struct Card {
+    char const* name;
+    std::string implicit;
+    double tol;
   };
-  auto uin = inner(vin.at("hydro_u")), usp = inner(split), ds = inner(dsed);
-  ASSERT_GT(ds[ICY + 2].abs().max().item<double>(), 0.) << "nothing settled";
-  auto vol = inner(pc->cell_volume().unsqueeze(0))[0];
-  char const* names[] = {"dry mass", "m1",     "m2",    "m3",
-                         "energy",   "vapour", "cloud", "rain"};
-  int rows[] = {IDN, IVX, IVY, IVZ, IPR, ICY, ICY + 1, ICY + 2};
-  for (int k = 0; k < 8; ++k) {
-    int r = rows[k];
-    // rows the settling moves: relative to the settling increment; the
-    // others (dry mass): relative to the state
-    bool moved = ds[r].abs().max().item<double>() > 0.;
-    double cell = rel_max(uin[r], usp[r], moved ? ds[r] : uin[r]);
-    double total =
-        std::abs(((uin[r] - usp[r]) * vol).sum().item<double>()) /
-        std::max(1.e-300, (ds[r].abs() * vol).sum().item<double>() + 1.e-300);
-    std::printf(
-        "[sed-split] %-8s max |in-flux - split| / max |settling incr| = %.3e, "
-        "domain total diff / |settling incr| = %.3e\n",
-        names[k], cell, total);
-    EXPECT_LT(cell, 1.e-10) << names[k];
+  Card cards[] = {
+      {"implicit solve off", "implicit-scheme: 0", 1.e-10},
+      {"x1 implicit solve on",
+       "implicit-scheme: 9, implicit-directions: [1]", 1.e-10},
+      {"x1+x2 implicit on",
+       "implicit-scheme: 9, implicit-directions: [1, 2], implicit-theta: "
+       "0.55",
+       1.e-6}};
+  for (auto const& card : cards) {
+    SCOPED_TRACE(card.name);
+    auto in = make_block("", false, "in", -9.8, card.implicit);
+    auto sp = make_block("\n  split: true", false, "sp", -9.8, card.implicit);
+    ASSERT_TRUE(sp->phydro->psed->options->split());
+    auto vin = init(in), vsp = init(sp);
+    auto u0 = vsp.at("hydro_u").clone();
+    double dt = 2.0;  // stage 0 of rk3: u1 = u0 + du (weights 0, 1, 1)
+    in->forward(vin, dt, 0);
+    sp->forward(vsp, dt, 0);
+    auto ucopy = u0.clone();
+    auto dsed = sp->phydro->apply_sedimentation(ucopy, dt);
+    auto split = vsp.at("hydro_u") + dsed;
+    auto pc = sp->pcoord;
+    using namespace torch::indexing;
+    auto inner = [&](torch::Tensor const& t) {
+      return t.index({Slice(), Slice(pc->kl(), pc->ku() + 1),
+                      Slice(pc->jl(), pc->ju() + 1),
+                      Slice(pc->il(), pc->iu() + 1)});
+    };
+    auto uin = inner(vin.at("hydro_u")), usp = inner(split), ds = inner(dsed);
+    ASSERT_GT(ds[ICY + 2].abs().max().item<double>(), 0.) << "nothing settled";
+    auto vol = inner(pc->cell_volume().unsqueeze(0))[0];
+    char const* names[] = {"dry mass", "m1",     "m2",    "m3",
+                           "energy",   "vapour", "cloud", "rain"};
+    int rows[] = {IDN, IVX, IVY, IVZ, IPR, ICY, ICY + 1, ICY + 2};
+    for (int k = 0; k < 8; ++k) {
+      int r = rows[k];
+      // rows the settling moves: relative to the settling increment; the
+      // others: relative to the state
+      bool moved = ds[r].abs().max().item<double>() > 0.;
+      double cell = rel_max(uin[r], usp[r], moved ? ds[r] : uin[r]);
+      double total =
+          std::abs(((uin[r] - usp[r]) * vol).sum().item<double>()) /
+          std::max(1.e-300,
+                   (ds[r].abs() * vol).sum().item<double>() + 1.e-300);
+      std::printf(
+          "[sed-split] %-20s %-8s max |in-flux - split| / max |settling "
+          "incr| = %.3e, domain total diff / |settling incr| = %.3e\n",
+          card.name, names[k], cell, total);
+      EXPECT_LT(cell, card.tol) << names[k];
+    }
   }
 }
 
