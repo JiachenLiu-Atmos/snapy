@@ -35,7 +35,12 @@ namespace {
 constexpr double kDt = 2.881844380403458;       // C = 4 in the m4 deck
 constexpr double kDtMax = 0.6484149855907781;   // C = 0.9 (the reference dt)
 
-std::string card(std::string const& sed_extra, std::string const& top_extra) {
+constexpr char const* kX1 = "implicit-scheme: 9, implicit-directions: [1]";
+constexpr char const* kX12 =
+    "implicit-scheme: 9, implicit-directions: [1, 2], implicit-theta: 0.55";
+
+std::string card(std::string const& sed_extra, std::string const& top_extra,
+                 std::string const& implicit = kX1) {
   return R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -67,7 +72,7 @@ dynamics:
 boundary-condition:
   external: {x1-inner: reflecting, x1-outer: reflecting, x2-inner: periodic,
              x2-outer: periodic, x3-inner: periodic, x3-outer: periodic}
-integration: {type: rk3, cfl: 0.9, implicit-scheme: 9, implicit-directions: [1], nlim: -1, tlim: 1.e9}
+integration: {type: rk3, cfl: 0.9, )" + implicit + R"(, nlim: -1, tlim: 1.e9}
 forcing:
   const-gravity: {grav1: -9.8}
 sedimentation:
@@ -101,8 +106,9 @@ std::string write(std::string const& text, std::string const& tag) {
 //! a block from the deck; with `chem` the deck's reactions are registered as
 //! the block's chemistry step
 MeshBlock make_block(std::string const& sed_extra, std::string const& top_extra,
-                     bool chem, std::string const& tag) {
-  auto path = write(card(sed_extra, top_extra), tag);
+                     bool chem, std::string const& tag,
+                     std::string const& implicit = kX1) {
+  auto path = write(card(sed_extra, top_extra, implicit), tag);
   MeshBlock b = nullptr;
   try {
     b = MeshBlock(MeshBlockOptionsImpl::from_yaml(path));
@@ -254,4 +260,116 @@ TEST(M6Subcycle, SubcycleWithoutSplitIsRefused) {
 TEST(M6Subcycle, NegativeDtMaxIsRefused) {
   auto msg = from_yaml_error(card("", "chemistry: {dt_max: -1.0}\n"), "neg");
   EXPECT_NE(msg.find("chemistry/dt_max"), std::string::npos) << "got: " << msg;
+}
+
+// ---------------------------------------------------------------------------
+// x1 + x2 implicit (implicit-directions [1, 2], implicit-theta 0.55), split
+// and sedimentation/subcycle (Xi, m6 item 6). In subcycle mode each substep's
+// apply_sedimentation(u, dt/n) passes its increment through the implicit
+// correction with dt/n as the operator dt, so the x1 column uses dt/n and the
+// x2 lines theta * dt/n (hydro_forward.cpp:472-477 -> hydro.cpp:469-541).
+namespace {
+
+//! interior total mass: dry density plus every species row, times volume
+double total_mass(MeshBlock& b, Variables const& v) {
+  auto pc = b->pcoord;
+  using namespace torch::indexing;
+  auto in = [&](torch::Tensor const& t) {
+    return t.index({Slice(pc->kl(), pc->ku() + 1), Slice(pc->jl(), pc->ju() + 1),
+                    Slice(pc->il(), pc->iu() + 1)});
+  };
+  auto u = v.at("hydro_u");
+  int ny = u.size(0) - ICY;
+  auto rho = u[IDN] + u.narrow(0, ICY, ny).sum(0);
+  return (in(rho) * in(pc->cell_volume())).sum().item<double>();
+}
+
+//! the split [1, 2] block stepped once, then by hand n x (settling dt/n;
+//! chemistry dt/n): the non-subcycled split path at n = 1
+torch::Tensor by_hand_x12(int n) {
+  auto b = make_block("\n  split: true", "", false, "x12hand" + std::to_string(n),
+                      kX12);
+  auto chem = make_chem(b);
+  auto v = init(b);
+  step(b, v, kDt);
+  double h = kDt / n;
+  for (int k = 0; k < n; ++k) {
+    b->phydro->apply_sedimentation(v.at("hydro_u"), h);
+    chem->forward(*b, v, h);
+  }
+  return interior(b, v).clone();
+}
+
+}  // namespace
+
+// (a) n = 1: subcycle equals the non-subcycled split path (settling dt, then
+// chemistry dt, after the step), bitwise: the same calls on the same state
+TEST(M6SubcycleX12, OneSubstepEqualsSplitPath) {
+  auto a = make_block("\n  split: true\n  subcycle: true", "", true, "x12n1",
+                      kX12);
+  auto v = init(a);
+  step(a, v, kDt);
+  auto got = interior(a, v);
+  auto ref = by_hand_x12(1);
+  EXPECT_TRUE(torch::equal(got, ref))
+      << "max |diff| " << (got - ref).abs().max().item<double>();
+}
+
+// (b) n = 5 via chemistry/dt_max: bitwise against 5 x (settling dt/5;
+// chemistry dt/5) by hand; then three steps with no redo cause, a finite
+// state, and the interior total mass conserved to 1e-12 (the split clamp
+// test's bound: walls reflect, x2 is periodic, no sink)
+TEST(M6SubcycleX12, FiveSubstepsMatchByHandAndConserveMass) {
+  auto a = make_block("\n  split: true\n  subcycle: true",
+                      "chemistry: {dt_max: 0.6484149855907781}\n", true,
+                      "x12n5", kX12);
+  ASSERT_EQ(a->chemistry_substeps(kDt), 5);
+  auto v = init(a);
+  double m0 = total_mass(a, v);
+  step(a, v, kDt);
+  auto got = interior(a, v).clone();
+  auto ref = by_hand_x12(5);
+  EXPECT_TRUE(torch::equal(got, ref))
+      << "max |diff| " << (got - ref).abs().max().item<double>();
+  EXPECT_FALSE(torch::equal(got, by_hand_x12(1)));
+  for (int s = 0; s < 3; ++s) {
+    if (s > 0) step(a, v, kDt);
+    EXPECT_EQ(a->check_redo(v), 0) << "step " << s;
+    EXPECT_TRUE(torch::isfinite(v.at("hydro_u")).all().item<bool>())
+        << "step " << s;
+    double m = total_mass(a, v);
+    std::printf("[m6-x12] n=5 step %d: total mass rel. change %.3e\n", s,
+                (m - m0) / m0);
+    EXPECT_LT(std::abs(m - m0) / m0, 1.e-12) << "step " << s;
+  }
+}
+
+// (c) the x2 lines act inside a substep, theta-weighted, at the substep dt:
+// one apply_sedimentation(u, dt/5) from the same state differs between
+// [1, 2] (theta 0.55), [1, 2] (theta 1) and [1]; and the library's substeps
+// are bitwise those dt/5 calls (test (b)). The operator dt inside one call
+// is not separately observable through the public API (the flux and the
+// correction share it)
+TEST(M6SubcycleX12, X2LinesActInsideASubstepWithTheta) {
+  double h = kDt / 5;
+  auto one = [&](std::string const& implicit, std::string const& tag) {
+    auto b = make_block("\n  split: true", "", false, tag, implicit);
+    auto v = init(b);
+    auto u = v.at("hydro_u").clone();
+    auto du = b->phydro->apply_sedimentation(u, h);
+    return interior(b, Variables{{"hydro_u", du}}).clone();
+  };
+  auto d055 = one(kX12, "x2t055");
+  auto d1 = one("implicit-scheme: 9, implicit-directions: [1, 2], "
+                "implicit-theta: 1.0",
+                "x2t1");
+  auto dx1 = one(kX1, "x2off");
+  ASSERT_GT(d055.abs().max().item<double>(), 0.) << "nothing settled";
+  double s = d055.abs().max().item<double>();
+  std::printf("[m6-x12] substep dt/5: max |d(theta .55) - d(x1 only)| / max "
+              "|d| = %.3e, max |d(theta .55) - d(theta 1)| / max |d| = %.3e\n",
+              (d055 - dx1).abs().max().item<double>() / s,
+              (d055 - d1).abs().max().item<double>() / s);
+  EXPECT_FALSE(torch::equal(d055, dx1)) << "the x2 lines did not act";
+  EXPECT_FALSE(torch::equal(d055, d1)) << "theta did not enter the x2 lines";
 }
