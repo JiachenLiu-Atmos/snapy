@@ -462,6 +462,19 @@ torch::Tensor HydroImpl::apply_sedimentation(torch::Tensor u, StepDt dt) {
     du[IPR].slice(-1, is, ie) +=
         face_gravity_work_(mass, dt).to(du.scalar_type());
   }
+  // the implicit correction: in-flux, a stage inverts its whole increment with
+  // the settling divergence and its face gravity work in it (step 7 of
+  // forward_into: the face work goes into du before _apply_implicit_correction).
+  // The solve is linear in its right-hand side, so the split increment goes
+  // through the same correction, linearised about the state this operator
+  // read, with its dt as the stage's operator dt (weight 1) and no posts to
+  // the register (post dt 0). Split mode only; split off is unchanged
+  if (picorr) {
+    TORCH_CHECK(!pmb->eb_geometry(),
+                "[Hydro] apply_sedimentation with the implicit correction "
+                "does not support an embedded boundary");
+    _apply_implicit_correction(du, w, dt, StepDt(0.));
+  }
   // the interior only: the ghosts are refilled by the next step's boundaries
   u.index(interior).add_(du.index(interior));
   if (freg.has_step_field(1))
