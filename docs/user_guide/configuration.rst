@@ -195,6 +195,38 @@ implicit directions by advection only, so the caller's dt sets C.
 
 See :class:`~snapy.ImplicitOptions` for what each key does.
 
+Chemistry and Sedimentation Substeps
+------------------------------------
+
+The chemistry step registered on a block (``MeshBlock.set_chemistry``) runs
+once per step at the step's dt, as the last operation of the last RK stage.
+Two opt-in keys substep it in that same slot:
+
+.. code-block:: yaml
+
+    chemistry:
+      dt_max: 0.6484149855907781  # optional, [s], >= 0; 0 (default) = off
+    sedimentation:
+      split: true                 # required by subcycle
+      subcycle: true              # optional, default false
+
+``chemistry.dt_max`` runs the chemistry step ``n = ceil(dt/dt_max - 1e-12)``
+times at ``dt/n`` instead of once at ``dt`` (for example ``n = 5`` and
+``dt/n = 0.5763688760806917`` s at ``dt = 2.881844380403458`` s,
+``dt_max = 0.6484149855907781`` s). With in-flux sedimentation (``split``
+false or absent) only the chemistry is substepped; settling stays in the RK
+stages.
+
+``sedimentation.subcycle`` needs ``sedimentation.split: true`` and is refused
+otherwise. The library then applies the split settling itself, interleaved
+with the chemistry step: ``n x (apply_sedimentation(u, dt/n); chemistry(dt/n))``
+with ``n`` from ``chemistry.dt_max`` (``n = 1`` if it is 0). The ghost cells are
+refilled once before the first substep. A driver must not also call
+``apply_sedimentation`` when ``subcycle`` is on.
+
+With neither key the step is unchanged. Both keys make the chemistry slot an
+eager segment (host dt) under ``integration.execution: cuda-graph``.
+
 Output Configuration
 --------------------
 
