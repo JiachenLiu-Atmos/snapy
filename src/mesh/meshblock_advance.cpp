@@ -236,6 +236,12 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
       fut_scalar_ds.add_((P - P_above) / vol);
     }
   }
+  // (3.B') sedimentation/split-placement: stage: the split settling
+  // increment of this stage's input state joins the stage tendency, so the RK
+  // combine weights it as the dynamics' (after the scalar step, which read the
+  // dynamics' implicit mass correction; this solve rewrites it)
+  if (phydro->psed && phydro->psed->options->per_stage())
+    phydro->stage_sedimentation(hydro_u, dt, _stage_du);
   if (_eb) {
     auto const& weight = pintg->stages[stage];
     double substep = weight.wght2() / weight.wght1();

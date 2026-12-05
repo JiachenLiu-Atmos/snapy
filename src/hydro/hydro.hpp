@@ -187,6 +187,15 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! (post_split, x1). Returns the increment it added to u.
   torch::Tensor apply_sedimentation(torch::Tensor u, StepDt dt);
 
+  //! sedimentation/split-placement: stage: one RK stage's split settling.
+  //! The increment of apply_sedimentation from the stage's input state u
+  //! (not changed) at the stage's dt, its implicit correction with the
+  //! stage's operator dt, added to the stage tendency stage_du (interior),
+  //! and the settling flux added to the stage's x1 register total. A no-op
+  //! unless the placement is "stage"
+  void stage_sedimentation(torch::Tensor const& u, StepDt dt,
+                           torch::Tensor& stage_du);
+
   //! dry-density increment the forcings added this stage (du[IDN])
   torch::Tensor forcing_dry_increment() const { return _forcing_dry; }
 
@@ -317,6 +326,13 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! radial_exact_work(); shared by the dynamics and apply_sedimentation
   torch::Tensor face_gravity_work_(torch::Tensor const& vertical_mass_flux1,
                                    StepDt dt);
+
+  //! the split settling increment of the state u (not changed) at dt: the
+  //! settling flux (clamped when the EOS limiter is on), its x1 divergence,
+  //! the settled mass's face gravity work and the implicit correction with
+  //! the operator dt op_dt (no register posts); the flux in *flux_out
+  torch::Tensor settling_increment_(torch::Tensor const& u, StepDt dt,
+                                    StepDt op_dt, torch::Tensor* flux_out);
 
   //! the well-balanced x1 reference and its caches
   X1Reference x1_reference_;

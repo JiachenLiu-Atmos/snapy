@@ -715,6 +715,10 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
         "an x1 split (pz > 1): its relays inside the stage are not cut into "
         "segments yet (P2, P3)");
   if (pmb->eb_geometry()) why.push_back("embedded boundary geometry is set");
+  if (pmb->phydro->psed && pmb->phydro->psed->options->per_stage())
+    why.push_back(
+        "sedimentation/split-placement is stage (no capture test covers the "
+        "split settling operator yet)");
   auto source_reasons = pmb->phydro->sources.capture_reasons();
   why.insert(why.end(), source_reasons.begin(), source_reasons.end());
   // an outflow (radiating) ghost fill checks its inputs on the host (#314):

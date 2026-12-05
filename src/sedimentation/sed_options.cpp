@@ -22,6 +22,16 @@ SedHydroOptions SedHydroOptionsImpl::from_yaml(std::string const& filename) {
 
   op->sedvel() = SedVelOptionsImpl::from_yaml(config["sedimentation"]);
   op->split() = config["sedimentation"]["split"].as<bool>(false);
+  if (config["sedimentation"]["split-placement"]) {
+    op->split_placement() =
+        config["sedimentation"]["split-placement"].as<std::string>();
+    TORCH_CHECK(op->split_placement() == "step" ||
+                    op->split_placement() == "stage",
+                "[sedimentation] split-placement is 'step' or 'stage', not '",
+                op->split_placement(), "'");
+    TORCH_CHECK(op->split(),
+                "[sedimentation] split-placement needs split: true");
+  }
 
   auto eos = EquationOfStateOptionsImpl::from_yaml(filename);
 
@@ -48,7 +58,7 @@ SedHydroOptions SedHydroOptionsImpl::from_yaml(std::string const& filename) {
 SedVelOptions SedVelOptionsImpl::from_yaml(YAML::Node const& node) {
   check_keys(node, "sedimentation",
              {"radius", "density", "const-vsed", "a-diameter", "a-epsilon-LJ",
-              "a-mass", "upper-limit", "split"});
+              "a-mass", "upper-limit", "split", "split-placement"});
   auto op = SedVelOptionsImpl::create();
 
   // the three per-particle keys, one reader (D13): every name first, then
