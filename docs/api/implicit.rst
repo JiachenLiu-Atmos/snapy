@@ -105,3 +105,16 @@ ImplicitOptions
 
       :return: Vertical theta (default 1.0, the correction as before)
       :rtype: float
+
+   .. method:: stage_weights() -> list[float]
+               stage_weights(value: list[float]) -> ImplicitOptions
+
+      Get or set the factor ``f_s`` of the correction's operator dt in each RK
+      stage: stage ``s`` solves ``(I + theta f_s dt J) x = du`` (every
+      direction, with its own theta). From YAML it is
+      ``integration/implicit-stage-weights``: one value in (0, 1] per
+      integrator stage, the count checked at the first stage.
+
+      :return: The factors (default empty: ``w2`` of the stage for integrators
+               of 3+ stages, 1 otherwise)
+      :rtype: list[float]

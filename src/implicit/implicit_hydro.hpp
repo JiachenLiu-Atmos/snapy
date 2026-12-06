@@ -67,6 +67,12 @@ struct ImplicitOptionsImpl {
   //! theta of the vertical (x1) correction; default 1, the correction as
   //! it always was (x1-only decks unchanged bit for bit)
   ADD_ARG(double, theta_x1) = 1.0;
+  //! per-stage factor of the correction's operator dt (dt_corr in
+  //! hydro_forward.cpp): stage s solves (I + theta f_s dt J) x = du, one
+  //! factor in (0, 1] per integrator stage (integration/
+  //! implicit-stage-weights). Empty (the default): the built-in rule, f_s =
+  //! w2 of stage s for integrators of 3+ stages and 1 otherwise, as before
+  ADD_ARG(std::vector<double>, stage_weights) = {};
 };
 using ImplicitOptions = std::shared_ptr<ImplicitOptionsImpl>;
 

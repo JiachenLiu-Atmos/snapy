@@ -180,6 +180,7 @@ time-step bound, set an implicit scheme under ``integration``:
       implicit-directions: [1]    # optional: [1], [1, 2], [1, 3] or [1, 2, 3]
       implicit-theta: 0.55        # optional, (0, 1]: theta of the x2/x3 lines
       implicit-theta-x1: 1.0      # optional, (0, 1]: theta of the x1 column
+      implicit-stage-weights: [1., 0.25, 0.6666666666666666]  # optional: f_s per stage
 
 ``implicit-directions`` adds horizontal line corrections (ADI) after the x1 one,
 in every RK3 stage; a periodic line must lie in one block (it is solved
@@ -192,6 +193,12 @@ horizontal acoustic Courant number C <= 4 is the validated range for
 error and at least 0.5 amplitude kept per buoyancy period on every resolved branch,
 against explicit RK3 at cfl 0.9). It is not enforced: ``max_time_step`` bounds the
 implicit directions by advection only, so the caller's dt sets C.
+
+``implicit-stage-weights`` sets the factor ``f_s`` of the operator dt in each
+stage, so stage ``s`` solves ``(I + theta f_s dt J) x = du``; it takes one value
+in (0, 1] per integrator stage. Without it ``f_s`` is the stage's ``w2`` for
+integrators of three or more stages (rk3: 1, 1/4, 2/3) and 1 otherwise, as
+before; spelling that rule out steps bit for bit like leaving the key out.
 
 See :class:`~snapy.ImplicitOptions` for what each key does.
 

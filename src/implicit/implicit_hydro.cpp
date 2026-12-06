@@ -32,7 +32,8 @@ ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
              {"implicit-scheme", "implicit-advection-cfl", "shear-cfl",
               "implicit-precision", "implicit-fallback-fp64",
               "implicit-directions", "implicit-theta", "implicit-theta-x1",
-              "execution", "execution-strict", "redo"},
+              "implicit-stage-weights", "execution", "execution-strict",
+              "redo"},
              "pyharp",
              {"type", "cfl", "tlim", "nlim", "ncycle_out", "verbose"});
   auto op =
@@ -42,7 +43,8 @@ ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
                     !intg["implicit-precision"] &&
                     !intg["implicit-fallback-fp64"] &&
                     !intg["implicit-directions"] && !intg["implicit-theta"] &&
-                    !intg["implicit-theta-x1"],
+                    !intg["implicit-theta-x1"] &&
+                    !intg["implicit-stage-weights"],
                 "integration/implicit-advection-cfl and shear-cfl bound an "
                 "implicit direction: set implicit-scheme or remove them");
     return nullptr;
@@ -92,6 +94,34 @@ ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
       *value = read_finite(key, *value);
       TORCH_CHECK(*value > 0. && *value <= 1., "integration/", key,
                   " must be in (0, 1], got ", *value);
+    }
+    // stage weights: one factor of the operator dt per integrator stage, in
+    // (0, 1] like theta; the count is checked against the integrator at the
+    // first stage (hydro_forward.cpp), which this reader does not know
+    if (intg["implicit-stage-weights"]) {
+      auto node = intg["implicit-stage-weights"];
+      TORCH_CHECK(node.IsSequence() && node.size() > 0,
+                  "integration/implicit-stage-weights must be a list with "
+                  "one weight per integrator stage, such as [1, 0.25, 0.6667]");
+      std::vector<double> weights;
+      for (auto const& item : node) {
+        TORCH_CHECK(item.IsScalar(),
+                    "integration/implicit-stage-weights entries must be "
+                    "finite numbers");
+        double parsed = 0.;
+        try {
+          parsed = item.as<double>();
+        } catch (YAML::Exception const&) {
+          TORCH_CHECK(false,
+                      "integration/implicit-stage-weights entries must be "
+                      "finite numbers, got '", item.Scalar(), "'.");
+        }
+        TORCH_CHECK(std::isfinite(parsed) && parsed > 0. && parsed <= 1.,
+                    "integration/implicit-stage-weights entries must be in "
+                    "(0, 1], got ", parsed);
+        weights.push_back(parsed);
+      }
+      op->stage_weights() = weights;
     }
     TORCH_CHECK(op->shear_cfl() >= 0.,
                 "integration/shear-cfl must be >= 0, got ", op->shear_cfl(),

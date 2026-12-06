@@ -32,7 +32,9 @@ void bind_implicit(py::module &m) {
       .ADD_OPTION(double, snap::ImplicitOptionsImpl, shear_cfl)
       .ADD_OPTION(std::vector<int>, snap::ImplicitOptionsImpl, directions)
       .ADD_OPTION(double, snap::ImplicitOptionsImpl, theta)
-      .ADD_OPTION(double, snap::ImplicitOptionsImpl, theta_x1);
+      .ADD_OPTION(double, snap::ImplicitOptionsImpl, theta_x1)
+      .ADD_OPTION(std::vector<double>, snap::ImplicitOptionsImpl,
+                  stage_weights);
 
   ADD_SNAP_MODULE(ImplicitHydro, ImplicitOptions)
       .def(py::init<snap::ImplicitOptions, torch::nn::Module *>(),
