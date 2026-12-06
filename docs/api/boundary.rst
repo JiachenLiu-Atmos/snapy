@@ -39,8 +39,10 @@ extrude the level set through both vertices of the inactive axis.
 For Cartesian terrain beneath a height graph, use
 ``from_height_field(height, x1f, x2f, x3f)``. Here x1 is vertical and
 ``height[k, j]`` is the elevation at horizontal vertex ``(x2f[j], x3f[k])``.
-With dry vertical gravity, the solver reconstructs the pressure perturbation
+With vertical gravity, the solver reconstructs the pressure perturbation
 at the wall from two fluid-volume averages and the normal momentum equation.
+It uses the total density and pressure, so it also holds where the
+composition of a moist atmosphere varies along the wall.
 The wall acceleration includes the local terrain curvature and horizontal
 wind. Where the upper fluid stencil is unavailable or the reconstructed
 state is inadmissible, the solver uses its limited wall reconstruction.
@@ -51,7 +53,7 @@ For smooth two-dimensional ridges, the Agnesi example sets
 the stationary slip condition :math:`w-u H_x=0` at terrain height :math:`H(x)`.
 Two fluid-volume averages determine a quadratic in height above the terrain
 for :math:`w-u H_x`. Its face averages supply vertical velocity to the
-Riemann solver next to the wall. This option requires dry Cartesian embedded
+Riemann solver next to the wall. This option requires Cartesian embedded
 gravity, uniform x2 spacing with at least two ghost cells, and an
 x3-independent height field wholly inside the lowest x1 row. Every terrain
 vertex, including those in ghost columns, must lie below the row's top face.
@@ -101,9 +103,18 @@ settings in :doc:`../user_guide/configuration`. Mapped embedded boundaries
 require explicit transport. Both use total-state dynamics with the
 ideal-gas, ideal-moist, or moist-mixture EOS. Explicit transport and vertical
 implicit schemes 1 and 9 support experimental vertical gravity for Cartesian
-FP64 dry ideal-gas dynamics with a positive isothermal reference state,
-second-order conversion, and both flux covariance options disabled. Gravity
-requires a resolved, nonperiodic vertical direction and zero passive scalars.
+FP64 dynamics with any of these three EOS types and any number of vapor and
+condensate species, second-order conversion, and both flux covariance options
+disabled. Gravity requires a resolved, nonperiodic vertical direction and
+zero passive scalars. The well-balanced reference is a dry isothermal
+hydrostatic state with reference-state ``Pref`` at the bottom of the domain
+and the temperature ``eb-background-temperature`` under ``dynamics``. When
+that key is 0 (the default), ``reference-state`` ``Tref`` is used, so it must
+be set for moist decks whose ``Tref`` is the thermodynamic reference 0.
+Vapor and condensates are departures from this reference: the potential
+energy, the gravitational work and the redistribution limiter use the total
+density (dry plus species), and a moist column at rest is balanced to
+truncation error.
 Embedded diffusive fluxes remain unsupported. Assign geometry to every block
 of a decomposed mesh, including blocks containing
 only fluid. Restarts store geometry and resume the accepted state. Input

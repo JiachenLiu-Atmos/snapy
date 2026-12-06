@@ -334,6 +334,18 @@ class EmbeddedBoundaryUpdate {
     }
     op_ = std::make_unique<WeightedStateRedistribution>(
         g, data[1], periodic, periods_, inner_lo_, inner_hi_);
+    if (gravity) {
+      // Static reference on the redistribution stencil: rows IDN and IPR
+      // hold rho0 and energy0, and the last row the potential phi.
+      auto ref = torch::zeros({hydro_rows_ + 1, eb.volume_fraction.size(0),
+                               eb.volume_fraction.size(1),
+                               eb.volume_fraction.size(2)},
+                              c->x1f.options());
+      ref[IDN].copy_(gravity->rho0);
+      ref[IPR].copy_(gravity->energy0);
+      ref[hydro_rows_].copy_(gravity->phi);
+      reference_ = extend(block, box(ref, lo_, hi_), blocks_, false, periods_);
+    }
   }
   Tensor apply(MeshBlockImpl const& block, Tensor state) const {
     auto owned = box(state, lo_, hi_);
@@ -360,22 +372,35 @@ class EmbeddedBoundaryUpdate {
     if (gravity) {
       // Redistribute departures in conservative (rho, m, E + rho*phi)
       // variables. A static reference remains a fixed point even in a sliver.
+      // rho*phi uses the total density; species rows depart from zero. The
+      // joint limiter tests the absolute states rebuilt from reference_.
       const auto& ref = *gravity;
       auto departure = owned.clone();
       auto phi = box(ref.phi, lo_, hi_);
       departure[IDN].sub_(box(ref.rho0, lo_, hi_));
-      departure[IPR].add_(departure[IDN] * phi - box(ref.energy0, lo_, hi_));
+      departure[IPR].add_(ref.total_mass(departure) * phi -
+                          box(ref.energy0, lo_, hi_));
       auto full = extend(block, departure, blocks_, false, periods_);
-      auto change = box(op_->apply(full), inner_lo_, inner_hi_) - departure;
-      change[IPR].sub_(change[IDN] * phi);
+      Tensor bad;
+      auto change = box(op_->apply(full, hydro_rows_, &bad, min_energy_,
+                                   reference_),
+                        inner_lo_, inner_hi_) -
+                    departure;
+      change[IPR].sub_(ref.total_mass(change) * phi);
       owned.add_(change);
       auto rho = owned[IDN];
+      auto mass = ref.total_mass(owned);
       auto ie = owned[IPR] - 0.5 * owned.narrow(0, IVX, 3).square().sum(0) /
-                                 torch::where(rho > 0., rho, 1.);
+                                 torch::where(mass > 0., mass, 1.);
+      auto floor = rho * min_energy_[0];
+      auto negative = rho <= 0.;
+      for (int i = ICY; i < hydro_rows_; ++i) {
+        floor = floor + owned[i] * min_energy_[1 + i - ICY];
+        negative = negative | (owned[i] < 0.);
+      }
       auto fluid = box(block.eb_geometry()->volume_fraction, lo_, hi_) > 0.;
-      return (fluid & (~owned.isfinite().all(0) | (rho <= 0.) |
-                       (ie <= rho * min_energy_[0])))
-          .any();
+      return bad | (fluid & (~owned.isfinite().all(0) | negative | (ie <= floor)))
+                       .any();
     }
     auto full = extend(block, owned, blocks_, false, periods_);
     Tensor bad;
@@ -388,7 +413,7 @@ class EmbeddedBoundaryUpdate {
   std::unique_ptr<SphereExchange> sphere_;
   bool sphere_cut_ = false;
   int hydro_rows_;
-  Tensor min_energy_;
+  Tensor min_energy_, reference_;
   Bounds lo_, hi_, inner_lo_, inner_hi_;
   std::array<int, 3> blocks_;
   std::array<double, 3> periods_;
@@ -458,8 +483,7 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
     const auto& e = phydro->peos->options;
     TORCH_CHECK(
         !sphere && gravity->grav2() == 0. && gravity->grav3() == 0. &&
-            gravity->non_hydrostatic() == 1. && type == "ideal-gas" &&
-            phydro->peos->nvar() == ICY && !pscalar->nvar() &&
+            gravity->non_hydrostatic() == 1. && !pscalar->nvar() &&
             !phydro->fp32() && phydro->options->conversion_order() == 2 &&
             !phydro->flux_covariance() && !phydro->x1_mass_covariance() &&
             options->coord()->nx1() > 1 && !disabled[0] &&
@@ -467,14 +491,15 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
             (!disabled[2] || options->coord()->global_nx3() == 1) &&
             !options->layout()->periodic_z() &&
             Exchange(this).kind(0) != FaceKind::periodic,
-        "experimental embedded gravity requires dry Cartesian FP64 "
-        "dynamics, "
+        "experimental embedded gravity requires Cartesian FP64 dynamics, "
         "vertical gravity, nonperiodic x1, second-order conversion and no flux "
         "covariance or passive scalars");
     TORCH_CHECK(
-        e->thermo() && e->thermo()->Tref() > 0. && e->thermo()->Pref() > 0.,
-        "embedded gravity requires positive isothermal reference-state Tref "
-        "and Pref");
+        e->thermo() && eb_background_temperature(*this) > 0. &&
+            e->thermo()->Pref() > 0.,
+        "embedded gravity requires a positive isothermal background "
+        "temperature (dynamics eb-background-temperature, or reference-state "
+        "Tref when it is 0) and a positive reference-state Pref");
   }
   TORCH_CHECK(
       !phydro->options->diffusion(),

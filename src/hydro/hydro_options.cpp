@@ -105,6 +105,7 @@ HydroOptions HydroOptionsImpl::clone() const {
   op->face_event_counts() = face_event_counts();
   op->perturbation_flux() = perturbation_flux();
   op->level_set_velocity() = level_set_velocity();
+  op->eb_background_temperature() = eb_background_temperature();
   op->precision() = precision();
   op->conserve_axial_momentum() = conserve_axial_momentum();
   if (grav()) op->grav() = grav()->clone();

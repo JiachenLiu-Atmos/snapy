@@ -6,14 +6,34 @@
 namespace snap {
 using torch::Tensor;
 
+double eb_background_temperature(MeshBlockImpl const& b) {
+  double t = b.phydro->options->eb_background_temperature();
+  if (t != 0.) return t;
+  auto const& th = b.phydro->peos->options->thermo();
+  return th ? th->Tref() : 0.;
+}
+
+Tensor EBGravity::total_mass(Tensor const& u) const {
+  if (nvar <= ICY) return u[IDN];
+  return u[IDN] + u.narrow(0, ICY, nvar - ICY).sum(0);
+}
+
 EBGravity::EBGravity(MeshBlockImpl const& b) {
   const auto& eb = *b.eb_geometry();
   auto c = b.pcoord;
   auto eos = b.phydro->peos;
   auto th = eos->options->thermo();
   g = b.phydro->options->grav()->grav1();
-  rt = eos->gas_constant_dry() * th->Tref();
+  rt = eos->gas_constant_dry() * eb_background_temperature(b);
   pref = th->Pref();
+  nvar = eos->nvar();
+  // Internal energy of the dry reference at sigma = 1, through the EOS: a
+  // moist type adds its dry u0 offset, and an isothermal state's energy is
+  // proportional to its density. For ideal-gas this is pref / (gammad - 1).
+  auto w0 = torch::zeros({nvar, 1, 1, 1}, c->x1f.options());
+  w0[IDN].fill_(pref / rt);
+  w0[IPR].fill_(pref);
+  double e0 = eos->compute("W->I", {w0}).flatten()[0].item<double>();
   if (eb.height.defined())
     topography = std::make_shared<HeightGraphPressure>(b);
   if (b.phydro->options->level_set_velocity() &&
@@ -23,7 +43,7 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
   phi = -g * (eb.cell_centroid[0] - z0);
   sigma = (-phi / rt).exp();
   rho0 = (pref / rt) * sigma;
-  energy0 = (pref / (eos->options->gammad() - 1.)) * sigma;
+  energy0 = e0 * sigma;
   wall_sigma = (g * (eb.wall_centroid[0] - z0) / rt).exp();
   auto volume = c->cell_volume().reshape_as(phi);
   auto inv =
@@ -81,7 +101,8 @@ void EBGravity::add(Tensor du, Tensor const& rho,
   du[IVX].add_(dt * g * (rho - rho0));
   for (int d = 0; d < 3; ++d) {
     if (!flux[d].defined() || !work_low[d].defined()) continue;
-    auto mass = flux[d][IDN];
+    // The work of the total mass flux, as the regular path books it.
+    auto mass = total_mass(flux[d]);
     du[IPR].add_(dt *
                  (work_high[d] * mass.roll(-1, 2 - d) - work_low[d] * mass));
   }
