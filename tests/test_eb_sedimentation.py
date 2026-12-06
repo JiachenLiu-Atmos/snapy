@@ -235,6 +235,60 @@ class SlopedTerrain(unittest.TestCase):
                 self.check(scheme)
 
 
+class ReinstalledGeometry(unittest.TestCase):
+    """Installing another geometry on a block rebuilds the kernel's open-face
+    and flag tables. The block allocates the new geometry before it frees the
+    replaced one, so a few installs between steps can put the last one at the
+    address the tables were built from: a cache keyed on the address alone
+    then keeps the old tables (the new terrain's closed faces carry settling,
+    or open faces are sealed), which Jiheng's review saw in 8 of 40 swaps
+    and this sweep reproduces in a few of its 120."""
+
+    def settle(self, block, eb, where=""):
+        """One step on the installed geometry eb; the closed-face count."""
+        w = hydrostatic_state(block, eb)
+        w[:, eb.flags == 2] = math.nan
+        fields, _ = block.initialize({"hydro_w": w})
+        run(block, fields, 1, 0.5 * block.max_time_step(fields))
+        vsed = block.buffer("hydro.sed.vsed")
+        nc1 = vsed.shape[-1]
+        closed = eb.face_fraction[0][..., :nc1] <= 0.0
+        self.assertTrue(torch.isfinite(vsed).all())
+        # every closed face is sealed, every open face above the first
+        # interior cell carries the settling velocity
+        self.assertEqual(vsed[:, closed].abs().max().item(), 0.0, where)
+        z, y, x = block.part((0, 0, 0), False)[1:]
+        inner = (slice(None), z, y, slice(x.start + 1, x.stop))
+        open_inner = (~closed & (eb.flags != 2))[inner[1:]]
+        self.assertEqual(vsed[inner][:, open_inner].abs().min().item(), 2.0, where)
+        return int(closed.sum())
+
+    def test_swap(self):
+        with TemporaryDirectory() as d:
+            for trial in range(10):
+                block = make_block(d)
+                coord = block.module("coord")
+                z, x, y = [coord.buffer(f"x{i}f") for i in (1, 2, 3)]
+                _, xx = torch.meshgrid(y, x, indexing="ij")
+                surface = 215.0 + 137.0 * torch.cos(math.pi * xx / 2400.0)
+                ridge = snapy.EmbeddedBoundaryGeometry.from_height_field(surface, z, x, y)
+                flat = flat_floor(block, 0.0)
+                try_install(block, flat)
+                floor = self.settle(block, flat)
+                for installs in range(1, 7):
+                    for name, geometry, closed in (("ridge", ridge, None),
+                                                   ("flat", flat, floor)):
+                        for _ in range(installs):
+                            block.set_embedded_boundary(geometry)
+                        n = self.settle(block, geometry,
+                                        f"trial {trial}, {name} x{installs}")
+                        # the ridge closes faces beyond those below the floor
+                        if closed is None:
+                            self.assertGreater(n, floor)
+                        else:
+                            self.assertEqual(n, closed)
+
+
 class CoveredStorage(unittest.TestCase):
     """A fully covered block and a block with NaN in covered cells pass
     check_redo with sedimentation on."""

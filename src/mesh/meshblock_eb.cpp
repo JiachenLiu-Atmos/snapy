@@ -561,6 +561,7 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
   // A device move passes the currently installed geometry back into this
   // setter. Keep it alive until validation and all derived tensors are ready.
   _eb = std::move(next);
+  ++_eb_generation;
   _eb_regular.reset();
   _eb_fluid_indices = std::move(indices);
   _eb_neutral_w = std::move(neutral_w);
@@ -586,6 +587,7 @@ void MeshBlockImpl::suspend_regular_embedded_boundary() {
               "only an all-regular cubed-sphere geometry can be suspended");
   _eb_regular = std::move(_eb);
   _eb.reset();
+  ++_eb_generation;
   _eb_fluid_indices = torch::Tensor();
   _eb_neutral_w = torch::Tensor();
   _eb_neutral_u = torch::Tensor();

@@ -82,10 +82,13 @@ SedKernelArgs& SedHydroImpl::kernel_args(torch::Tensor const& like) {
   };
   auto dt = like.scalar_type();
   // the embedded geometry: its open x1 faces and cell flags, keyed on the
-  // installed geometry (a new one is a new object; none clears them)
+  // installed geometry and the block's install count (a new geometry is a
+  // new object, but it can reuse the freed address of the one it replaced;
+  // none clears them)
   auto eb = phydro->pmb->eb_geometry();
+  auto generation = phydro->pmb->eb_generation();
   bool geometry_current =
-      eb == a.geometry &&
+      eb == a.geometry && generation == a.generation &&
       (!eb || (here(a.open1, dt) && here(a.flags, torch::kUInt8)));
   if (here(a.radius, dt) && here(a.density, dt) && here(a.const_vsed, dt) &&
       here(a.cosine_cell_kj, dt) && here(a.hydro_ids, torch::kLong) &&
@@ -93,6 +96,7 @@ SedKernelArgs& SedHydroImpl::kernel_args(torch::Tensor const& like) {
     return a;
   auto o = like.options();
   a.geometry = eb;
+  a.generation = generation;
   if (eb) {
     // face i of the kernel is the lower x1 face of cell i: the first nc1 of
     // the nc1 + 1 faces along x1
