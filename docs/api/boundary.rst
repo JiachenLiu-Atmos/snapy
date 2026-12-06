@@ -114,7 +114,11 @@ be set for moist decks whose ``Tref`` is the thermodynamic reference 0.
 Vapor and condensates are departures from this reference: the potential
 energy, the gravitational work and the redistribution limiter use the total
 density (dry plus species), and a moist column at rest is balanced to
-truncation error.
+truncation error. Sedimentation runs on cut cells: the settling flux is
+sealed at closed faces, so the terrain surface keeps what settles in the
+lowest fluid cell of each column like the flat floor, covered cells never
+donate, and the settling mass flux enters the gravitational work with the
+other species mass fluxes.
 Embedded diffusive fluxes remain unsupported. Assign geometry to every block
 of a decomposed mesh, including blocks containing
 only fluid. Restarts store geometry and resume the accepted state. Input
