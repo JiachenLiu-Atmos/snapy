@@ -212,6 +212,18 @@ class SlopedTerrain(unittest.TestCase):
             after = totals()
             u = fields["hydro_u"][(slice(None), *interior)]
             self.assertTrue(torch.equal(u[:, covered], u0[:, covered]))
+            # The kernel's own trace: the settling velocity it adds at each
+            # face. A closed face (the terrain surface, faces between covered
+            # cells) carries none, and a covered placeholder never reaches it.
+            # The prognostic state above is safe on either kernel, because a
+            # closed face has zero open area; this is what the kernel change
+            # itself does.
+            vsed = block.buffer("hydro.sed.vsed")
+            closed = eb.face_fraction[0][..., : vsed.shape[-1]] <= 0.0
+            self.assertGreater(int(closed.sum()), 0)
+            self.assertTrue(torch.isfinite(vsed).all())
+            self.assertEqual(vsed[:, closed].abs().max().item(), 0.0)
+            self.assertEqual(vsed[:, ~closed & (eb.flags != 2)].abs().max().item(), 2.0)
             err = ((after - before) / before.abs().clamp_min(1e-300)).abs()
             print(f"ridge, scheme={scheme}: dry, water, energy+PE relative "
                   f"changes {err.tolist()}")
