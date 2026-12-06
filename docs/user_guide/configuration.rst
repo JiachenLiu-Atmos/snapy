@@ -262,9 +262,9 @@ For a static Cartesian embedded boundary, set ``integration.implicit-scheme``
 to ``1`` for the three-variable vertical implicit correction or ``9`` for
 the five-variable correction. Supply the cut-cell geometry before initialization.
 The vertical direction must have reflecting lower and upper boundaries and
-must fit on one block. Use HLLC or LMARS. For the dry Cartesian gravity
-configuration described in :doc:`../api/boundary`, both schemes accept
-constant vertical gravity. The implicit solve uses the fluid centroid and
+must fit on one block. Use HLLC or LMARS. For the Cartesian gravity
+configuration described in :doc:`../api/boundary` (ideal-gas, ideal-moist or
+moist-mixture), both schemes accept constant vertical gravity. The implicit solve uses the fluid centroid and
 open-face heights to compute the gravitational work of the mass it moves.
 For the Agnesi mountain-wave example, set ``x1-outer: reflecting`` under
 ``boundary-condition.external`` and select the scheme under ``integration``.

@@ -25,10 +25,16 @@ class WeightedStateRedistribution {
   //! When hydro_rows is supplied, limit reconstructed hydro and tracer states
   //! jointly. EOS floor energies are per unit species mass, dry species first.
   //! bad receives a scalar device flag for an inadmissible mean or fluid cell.
+  //! With a reference [hydro_rows + 1, z, y, x], state holds departures d of
+  //! the conserved state u from a static reference r: u = d + r on the hydro
+  //! rows, and u[IPR] -= phi * mass(d) with phi in the last row. The limiter
+  //! and the admissibility flag then act on u; redistribution stays linear in
+  //! d, so a static reference remains a fixed point.
   torch::Tensor apply(
       const torch::Tensor& state, int hydro_rows = 0,
       torch::Tensor* bad = nullptr,
-      const torch::Tensor& minimum_specific_internal_energy = {}) const;
+      const torch::Tensor& minimum_specific_internal_energy = {},
+      const torch::Tensor& reference = {}) const;
 
  private:
   std::vector<int64_t> shape_;
