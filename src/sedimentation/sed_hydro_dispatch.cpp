@@ -15,7 +15,7 @@ void sedimentation_flux(torch::Tensor w, torch::Tensor temp,
                         torch::Tensor vsed, torch::Tensor cosine_cell_kj,
                         torch::Tensor radius, torch::Tensor density,
                         torch::Tensor const_vsed, torch::Tensor hydro_ids,
-                        SedParams p) {
+                        torch::Tensor open1, torch::Tensor flags, SedParams p) {
   for (auto const& t : {w, temp, energy, flux, vsed, cosine_cell_kj, radius,
                         density, const_vsed}) {
     TORCH_CHECK(t.device() == w.device() && t.is_contiguous() &&
@@ -23,6 +23,18 @@ void sedimentation_flux(torch::Tensor w, torch::Tensor temp,
                 "[SedHydro] kernel inputs need one device, one dtype and "
                 "contiguous storage");
   }
+  TORCH_CHECK(!open1.defined() ||
+                  (open1.device() == w.device() && open1.is_contiguous() &&
+                   open1.scalar_type() == w.scalar_type() &&
+                   open1.numel() == w[0].numel()),
+              "[SedHydro] the x1 open-face fraction needs the kernel's device, "
+              "dtype, contiguous storage and one entry per cell");
+  TORCH_CHECK(!flags.defined() ||
+                  (flags.device() == w.device() && flags.is_contiguous() &&
+                   flags.scalar_type() == torch::kUInt8 &&
+                   flags.numel() == w[0].numel()),
+              "[SedHydro] the cell flags need the kernel's device, uint8, "
+              "contiguous storage and one entry per cell");
   TORCH_CHECK(w.dim() == 4 && flux.sizes() == w.sizes() &&
                   temp.numel() == w[0].numel() &&
                   energy.numel() >= (w.size(0) - ICY) * w[0].numel() &&
@@ -35,7 +47,7 @@ void sedimentation_flux(torch::Tensor w, torch::Tensor temp,
               "[SedHydro] kernel inputs have inconsistent shapes");
   at::native::call_sedimentation_flux(w.device().type(), w, temp, energy, flux,
                                       vsed, cosine_cell_kj, radius, density,
-                                      const_vsed, hydro_ids, p);
+                                      const_vsed, hydro_ids, open1, flags, p);
 }
 
 void sedimentation_flux_cpu(torch::Tensor w, torch::Tensor temp,
@@ -43,10 +55,11 @@ void sedimentation_flux_cpu(torch::Tensor w, torch::Tensor temp,
                             torch::Tensor vsed, torch::Tensor cos,
                             torch::Tensor radius, torch::Tensor density,
                             torch::Tensor const_vsed, torch::Tensor ids,
+                            torch::Tensor open1, torch::Tensor flags,
                             SedParams p) {
   AT_DISPATCH_FLOATING_TYPES(w.scalar_type(), "sedimentation_flux_cpu", [&] {
     auto a = sed_arrays<scalar_t>(w, temp, energy, flux, vsed, cos, radius,
-                                  density, const_vsed, ids);
+                                  density, const_vsed, ids, open1, flags);
     at::parallel_for(0, a.nc1 * a.nc2 * a.nc3, 0, [&](int64_t b, int64_t e) {
       for (int64_t f = b; f < e; ++f) sedimentation_flux_impl(a, p, int(f));
     });

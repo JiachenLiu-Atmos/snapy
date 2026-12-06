@@ -72,9 +72,13 @@ class FluxRegister;
 class HydroImpl;
 
 //! The kernel's tensors in the compute dtype and device, built on first use
-//! and again after a move (D8): (nparticle,) and cosine_cell_kj (nc3, nc2)
+//! and again after a move (D8): (nparticle,) and cosine_cell_kj (nc3, nc2);
+//! with an embedded boundary also the open fraction of each cell's lower x1
+//! face and the cell flags, rebuilt when the installed geometry changes
 struct SedKernelArgs {
   torch::Tensor radius, density, const_vsed, hydro_ids, cosine_cell_kj;
+  torch::Tensor open1, flags;
+  void const* geometry = nullptr;
 };
 
 class SedHydroImpl : public torch::nn::Cloneable<SedHydroImpl> {
