@@ -252,5 +252,88 @@ class CoveredStorage(unittest.TestCase):
                     self.assertEqual(block.check_redo(fields), 0)
 
 
+class EarthCrmRidge(unittest.TestCase):
+    """The examples/earth_crm.yaml physics (nucleation, coagulation,
+    evaporation, constant settling of the precipitate) over the Agnesi ridge:
+    the run completes with no limiter redo, conserves dry mass and total
+    water, and leaves covered storage alone."""
+
+    def test_ridge(self):
+        import kintera as kt
+        here = Path(__file__).resolve().parent
+        with open(here / "../examples/earth_crm.yaml") as f:
+            cfg = yaml.safe_load(f)
+        cfg["geometry"] = {
+            "type": "cartesian",
+            "bounds": {"x1min": 0.0, "x1max": 10.0e3, "x2min": -10.0e3,
+                       "x2max": 10.0e3, "x3min": -0.5, "x3max": 0.5},
+            "cells": {"nx1": 40, "nx2": 32, "nx3": 1, "nghost": 3},
+        }
+        cfg["dynamics"].update({"flux-covariance": False, "x1-mass-covariance": False,
+                                "conversion-order": 2, "eb-background-temperature": 290.0})
+        cfg["integration"].update({"cfl": 0.45, "ncycle_out": 0})
+        cfg["boundary-condition"]["external"].update({"x3-inner": "reflecting",
+                                                      "x3-outer": "reflecting"})
+        cfg.pop("outputs", None)
+        cfg.pop("problem", None)
+        with TemporaryDirectory() as d:
+            path = Path(d) / "earth_crm_ridge.yaml"
+            path.write_text(yaml.safe_dump(cfg))
+            block = snapy.MeshBlock(snapy.MeshBlockOptions.from_yaml(str(path)))
+            block.set_chemistry(kt.KineticsOptions.from_yaml(str(path)))
+            coord = block.module("coord")
+            z, x, y = [coord.buffer(f"x{i}f") for i in (1, 2, 3)]
+            _, xx = torch.meshgrid(y, x, indexing="ij")
+            surface = 600.0 * 2000.0**2 / (xx**2 + 2000.0**2)  # Agnesi ridge
+            eb = snapy.EmbeddedBoundaryGeometry.from_height_field(surface, z, x, y)
+            try_install(block, eb)
+            interior = block.part((0, 0, 0), False)[1:]
+            alpha = eb.volume_fraction[interior]
+            covered = (eb.flags == 2)[interior]
+            # the embedded gravity's reference (dry, 290 K, Pref at x1 = 0)
+            # with supersaturated vapor near the ground: the physics make
+            # cloud, precipitation and rain within the run
+            rd = gas_constant(block)
+            w = torch.zeros_like(block.buffer("hydro.D"))
+            w[snapy.kIPR] = PREF * torch.exp(GRAV * eb.cell_centroid[0] / (rd * 290.0))
+            w[snapy.kIDN] = w[snapy.kIPR] / (rd * 290.0)
+            w[snapy.kICY] = 0.015
+            w[snapy.kICY + 1] = 1.0e-4
+            w[snapy.kICY + 2] = 1.0e-5
+            w[:, eb.flags == 2] = math.nan
+            fields, _ = block.initialize({"hydro_w": w})
+            u0 = fields["hydro_u"][(slice(None), *interior)].clone()
+
+            def budget():
+                u = fields["hydro_u"][(slice(None), *interior)]
+                return torch.stack([(u[snapy.kIDN] * alpha).sum(),
+                                    (u[snapy.kICY:] * alpha).sum()])
+
+            before = budget()
+            redo = 0
+            for step in range(200):
+                dt = block.max_time_step(fields)
+                for stage in range(len(block.module("intg").stages)):
+                    block.forward(fields, dt, stage)
+                redo += block.check_redo(fields) != 0
+                block.inc_cycle()
+                u = fields["hydro_u"][(slice(None), *interior)]
+                self.assertTrue(torch.isfinite(u[:, ~covered]).all(), f"step {step}")
+            after = budget()
+            u = fields["hydro_u"][(slice(None), *interior)]
+            err = ((after - before) / before).abs()
+            rain = (u[snapy.kICY + 2] * alpha).sum().item() / (u[snapy.kICY:] * alpha).sum().item()
+            print(f"earth_crm ridge: redo steps {redo}, dry mass and total water relative "
+                  f"changes {err.tolist()}, precipitation share of water {rain:.3e}")
+            self.assertEqual(redo, 0)
+            self.assertTrue(torch.equal(u[:, covered], u0[:, covered]))
+            self.assertGreater(rain, 1.0e-3)  # the physics made precipitation
+            # The deck's conserved limiter patches the sliver cells of the ridge
+            # at a few 1e-9 per step; the drift is the same without settling
+            # (and without chemistry), so it is not a settling leak. The
+            # limiter-free budget is the ridge case above.
+            self.assertLess(err.max().item(), 1.0e-6)
+
+
 if __name__ == "__main__":
     unittest.main()
