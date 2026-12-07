@@ -81,6 +81,8 @@ std::shared_ptr<ProcessGroupContext> ProcessGroupContext::create(
   auto it = cache.find(key);
   if (it != cache.end()) {
     if (auto existing = it->second.lock()) {
+      if (existing->ucx_)
+        existing->_configure_ucx_progress(opts, /*shared=*/true);
       return existing;
     }
   }
@@ -286,12 +288,5 @@ CommWorkPtr ProcessGroupContext::end_coalescing() const {
   if (!supports_coalescing()) return nullptr;
   return std::make_shared<C10dWork>(ucx_->endCoalescing());
 }
-
-#ifndef USE_UCX
-void ProcessGroupContext::_init_ucx() {
-  throw std::runtime_error(
-      "backend=ucx requested, but snapy was built without UCX support");
-}
-#endif
 
 }  // namespace snap

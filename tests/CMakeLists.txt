@@ -340,6 +340,7 @@ if(UCX_FOUND)  # the same two ranks on Gloo, which Linux (UCX) would not reach
 endif()
 
 if(UCX_FOUND)
+  setup_parallel_test(test_ucx_progress_default 2)
   add_test(
     NAME test_exchange_ucx
     COMMAND torchrun

@@ -43,6 +43,8 @@ Start from a deck with the geometry and physics you want. For example, [shock.ya
 - Set `integration.execution` to `auto`, `eager` or `cuda-graph`. In Python, `block.execution_capability(vars)` reports capture eligibility for the configured block and its initialized variables.
 - Set `dynamics.flux-covariance` (default `true`) for the x2/x3 face-flux correction and `dynamics.x1-mass-covariance` (default `false`) for the reconstructed x1 velocity correction. Use the same settings on every block. The x1 correction needs at least three x1 cells per block.
 
+With commux 0.2.2 or newer, Snapy's UCX backend busy-polls for one CUDA block per process and uses a 1 ms timed wait for multiple blocks or a CPU layout. Set `COMMUX_ACTIVE_PROGRESS=0` to force timed waiting on a CPU-constrained job or `1` to force busy polling. If a CPU or multi-block layout reuses an existing worker, its automatic mode stays timed for that worker's lifetime.
+
 The [option tables](src/options/) document keys and defaults for geometry, layout, output, hydro and individual forcings. CMake generates their C++ readers during configuration. Physics modules such as the [equations of state](src/eos/) also read their own options.
 
 ## Build and run from source
@@ -58,7 +60,7 @@ On macOS, use `brew install netcdf nco`. From the repository root, install the P
 ```bash
 python -m pip install numpy pyyaml wheel setuptools-scm pytest netcdf4 \
   'torch==2.10.0' 'kintera==2.6.14' 'pyharp>=2.7.17' \
-  'commux>=0.1.4; platform_system == "Linux"' \
+  'commux>=0.2.2; platform_system == "Linux"' \
   'pinc>=0.2.0; platform_system == "Linux"'
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCUDA=OFF -DNETCDF=ON -DBUILD_TESTS=ON
 cmake --build build --parallel 3

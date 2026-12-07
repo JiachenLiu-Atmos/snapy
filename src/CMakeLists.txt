@@ -55,6 +55,11 @@ file(GLOB src_files
     layout/*.cpp
     )
 
+if(NOT UCX_FOUND)
+  list(REMOVE_ITEM src_files "${CMAKE_CURRENT_SOURCE_DIR}/layout/process_group_ucx.cpp")
+  list(APPEND src_files layout/stubs/process_group_ucx.cpp)
+endif()
+
 add_library(${namel}_${buildl}
     SHARED
     ${src_files}

@@ -53,6 +53,7 @@ class ProcessGroupContext {
   void _init();
   void _init_gloo();
   void _init_ucx();
+  void _configure_ucx_progress(LayoutOptions const& opts, bool shared);
   void _init_external(c10::intrusive_ptr<c10d::ProcessGroup> pg);
 
   LayoutOptions options_;

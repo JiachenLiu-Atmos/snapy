@@ -1,9 +1,6 @@
-#include <configure.h>
-
-#ifdef USE_UCX
-
 #include <commux/process_group_ucx.hpp>
 #include <cstdlib>
+#include <iostream>
 
 #include "layout.hpp"
 #include "process_group.hpp"
@@ -30,9 +27,24 @@ void ProcessGroupContext::_init_ucx() {
   }
   ucx_ = c10::make_intrusive<commux::ProcessGroupUCX>(
       store, options_->process_rank(), options_->process_world_size());
+  _configure_ucx_progress(options_, /*shared=*/false);
   owns_process_group_ = true;
 }
 
-}  // namespace snap
+void ProcessGroupContext::_configure_ucx_progress(LayoutOptions const& opts,
+                                                  bool shared) {
+  bool active = opts->device() == "cuda" && opts->blocks_per_process() == 1;
+  // A cached worker can serve several meshes. Keep its default timed once a
+  // multi-block or CPU layout shares it, regardless of mesh creation order.
+  if (shared && active) return;
+  auto& group = static_cast<commux::ProcessGroupUCX&>(*ucx_);
+  bool previous = group.active_progress();
+  group.set_active_progress_default(active);
+  if (opts->verbose() && (!shared || previous != group.active_progress())) {
+    std::cout << "[Process " << opts->process_rank() << "] UCX progress mode: "
+              << (group.active_progress() ? "busy polling" : "timed wait")
+              << "\n";
+  }
+}
 
-#endif
+}  // namespace snap
