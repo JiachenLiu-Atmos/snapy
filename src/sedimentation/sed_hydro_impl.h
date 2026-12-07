@@ -13,12 +13,17 @@ namespace snap {
 
 //! The kernel's arrays, x1 last: w, the EOS temperature and species energy
 //! (rho y e, rows ICY..), cosine_cell_kj, the particles' radius, density,
-//! const_vsed and hydro rows, and the flux and vsed it adds into
+//! const_vsed and hydro rows, and the flux and vsed it adds into. With an
+//! embedded boundary, open1 is the open fraction of each x1 face (face i is
+//! the lower face of cell i) and flags the cell flags (2: covered); both are
+//! null without one, and the kernel is then the regular one, bit for bit.
 template <typename T>
 struct SedArrays {
   T const *w, *temp, *energy, *cosine, *radius, *density, *const_vsed;
   T *flux, *vsed;
   int64_t const* ids;
+  T const* open1;
+  uint8_t const* flags;
   int np, nc3, nc2, nc1;
 };
 
@@ -28,12 +33,24 @@ SedArrays<T> sed_arrays(torch::Tensor w, torch::Tensor temp,
                         torch::Tensor energy, torch::Tensor flux,
                         torch::Tensor vsed, torch::Tensor cos,
                         torch::Tensor radius, torch::Tensor density,
-                        torch::Tensor const_vsed, torch::Tensor ids) {
-  return {w.data_ptr<T>(),          temp.data_ptr<T>(),   energy.data_ptr<T>(),
-          cos.data_ptr<T>(),        radius.data_ptr<T>(), density.data_ptr<T>(),
-          const_vsed.data_ptr<T>(), flux.data_ptr<T>(),   vsed.data_ptr<T>(),
-          ids.data_ptr<int64_t>(),  int(radius.size(0)),  int(w.size(1)),
-          int(w.size(2)),           int(w.size(3))};
+                        torch::Tensor const_vsed, torch::Tensor ids,
+                        torch::Tensor open1 = {}, torch::Tensor flags = {}) {
+  return {w.data_ptr<T>(),
+          temp.data_ptr<T>(),
+          energy.data_ptr<T>(),
+          cos.data_ptr<T>(),
+          radius.data_ptr<T>(),
+          density.data_ptr<T>(),
+          const_vsed.data_ptr<T>(),
+          flux.data_ptr<T>(),
+          vsed.data_ptr<T>(),
+          ids.data_ptr<int64_t>(),
+          open1.defined() ? open1.data_ptr<T>() : nullptr,
+          flags.defined() ? flags.data_ptr<uint8_t>() : nullptr,
+          int(radius.size(0)),
+          int(w.size(1)),
+          int(w.size(2)),
+          int(w.size(3))};
 }
 
 //! Adds to x1 face `face` the flux leaving cell `cell` of the particles moving
@@ -43,6 +60,8 @@ template <typename T>
 DISPATCH_MACRO void sedimentation_donor_impl(SedArrays<T> const& a,
                                              SedParams const& p, int cell,
                                              int face, bool rising) {
+  // a covered cell holds placeholder storage, never a donor state
+  if (a.flags && a.flags[cell] == 2) return;
   int n = a.nc1 * a.nc2 * a.nc3, j = (cell / a.nc1) % a.nc2;
   T pi = T(p.pi), kboltz = T(p.kboltz), gas_mass = T(p.gas_mass);
   T rho = a.w[IDN * n + cell], pres = a.w[IPR * n + cell], tem = a.temp[cell];
@@ -92,13 +111,16 @@ DISPATCH_MACRO void sedimentation_donor_impl(SedArrays<T> const& a,
 
 //! The flux at x1 face `flat` (between cells i-1 and i) from each particle's
 //! upwind cell: i if it settles, i-1 if it rises. Faces at or below il and
-//! above iu are sealed.
+//! above iu are sealed, and so is a closed embedded face (open1 == 0): the
+//! terrain surface, like the flat floor, lets nothing through, so precipitate
+//! collects in the lowest fluid cell of its column.
 template <typename T>
 DISPATCH_MACRO void sedimentation_flux_impl(SedArrays<T> const& a,
                                             SedParams const& p, int flat) {
   int i = flat % a.nc1;
   for (int q = 0; q < a.np; ++q) a.vsed[q * a.nc1 * a.nc2 * a.nc3 + flat] = 0;
   if (i <= p.il || i > p.iu) return;
+  if (a.open1 && !(a.open1[flat] > T(0))) return;
   for (int up = 0; up < (i > 0 ? 2 : 1); ++up)
     sedimentation_donor_impl(a, p, flat - up, flat, up == 1);
 }

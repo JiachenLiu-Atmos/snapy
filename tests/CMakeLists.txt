@@ -139,6 +139,7 @@ set_tests_properties(test_yamlcpp_cstdint_patch PROPERTIES
 )
 
 setup_test(test_sedimentation_guards)
+setup_test(test_sedimentation_cutcell)
 setup_test(test_balance_column)
 setup_test(test_hydro_ref_x1)
 setup_test(test_uranus_cycle1_abort)
@@ -412,6 +413,7 @@ snapy_add_python_test(test_eb_moist TIMEOUT 120 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_gravity TIMEOUT 120 LABELS "python;weighted-srd")
 # embedded gravity with ideal-moist and moist-mixture (zero vapor, moist rest, wall pressure)
 snapy_add_python_test(test_eb_moist_gravity TIMEOUT 300 LABELS "python;weighted-srd")
+snapy_add_python_test(test_eb_sedimentation TIMEOUT 300 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_distributed TIMEOUT 120 LABELS "python;weighted-srd")
 snapy_add_python_test(test_mesh_exchange LABELS "python;exchange")
 snapy_add_python_test(test_cubed_sphere_vertical_velocity_exchange

@@ -189,6 +189,10 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! the geometry the dynamics uses; null without geometry or while an
   //! all-regular cubed-sphere geometry is suspended
   EBGeometry const* eb_geometry() const { return _eb.get(); }
+  //! counts the geometry installs and suspensions on this block. With the
+  //! pointer it keys caches derived from the geometry: a replaced geometry
+  //! can be freed and its address reused by the next one
+  uint64_t eb_generation() const { return _eb_generation; }
   //! geometry installed on this block, active or suspended
   bool has_embedded_boundary() const { return _eb || _eb_regular; }
   //! true if the installed cubed-sphere geometry cuts or covers a cell or a
@@ -363,6 +367,7 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
 
  private:
   std::shared_ptr<EBGeometry> _eb;
+  uint64_t _eb_generation = 0;
   //! an installed all-regular cubed-sphere geometry while suspended
   std::shared_ptr<EBGeometry> _eb_regular;
   torch::Tensor _eb_fluid_indices, _eb_neutral_w, _eb_neutral_u;

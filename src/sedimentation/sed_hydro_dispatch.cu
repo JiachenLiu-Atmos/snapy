@@ -19,12 +19,13 @@ void sedimentation_flux_cuda(torch::Tensor w, torch::Tensor temp,
                              torch::Tensor vsed, torch::Tensor cos,
                              torch::Tensor radius, torch::Tensor density,
                              torch::Tensor const_vsed, torch::Tensor ids,
+                             torch::Tensor open1, torch::Tensor flags,
                              SedParams p) {
   at::cuda::CUDAGuard device_guard(w.device());
   int threads = 128, blocks = (w[0].numel() + threads - 1) / threads;
   AT_DISPATCH_FLOATING_TYPES(w.scalar_type(), "sedimentation_flux_cuda", [&] {
     auto a = sed_arrays<scalar_t>(w, temp, energy, flux, vsed, cos, radius,
-                                  density, const_vsed, ids);
+                                  density, const_vsed, ids, open1, flags);
     call_sedimentation_flux_cuda<scalar_t>
         <<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(a, p);
   });
@@ -34,6 +35,5 @@ void sedimentation_flux_cuda(torch::Tensor w, torch::Tensor temp,
 }  // namespace snap
 
 namespace at::native {
-REGISTER_CUDA_DISPATCH(call_sedimentation_flux,
-                       &snap::sedimentation_flux_cuda);
+REGISTER_CUDA_DISPATCH(call_sedimentation_flux, &snap::sedimentation_flux_cuda);
 }  // namespace at::native
