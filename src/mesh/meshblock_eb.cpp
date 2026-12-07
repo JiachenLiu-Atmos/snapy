@@ -337,10 +337,10 @@ class EmbeddedBoundaryUpdate {
     if (gravity) {
       // Static reference on the redistribution stencil: rows IDN and IPR
       // hold rho0 and energy0, and the last row the potential phi.
-      auto ref = torch::zeros({hydro_rows_ + 1, eb.volume_fraction.size(0),
-                               eb.volume_fraction.size(1),
-                               eb.volume_fraction.size(2)},
-                              c->x1f.options());
+      auto ref =
+          torch::zeros({hydro_rows_ + 1, eb.volume_fraction.size(0),
+                        eb.volume_fraction.size(1), eb.volume_fraction.size(2)},
+                       c->x1f.options());
       ref[IDN].copy_(gravity->rho0);
       ref[IPR].copy_(gravity->energy0);
       ref[hydro_rows_].copy_(gravity->phi);
@@ -382,10 +382,10 @@ class EmbeddedBoundaryUpdate {
                           box(ref.energy0, lo_, hi_));
       auto full = extend(block, departure, blocks_, false, periods_);
       Tensor bad;
-      auto change = box(op_->apply(full, hydro_rows_, &bad, min_energy_,
-                                   reference_),
-                        inner_lo_, inner_hi_) -
-                    departure;
+      auto change =
+          box(op_->apply(full, hydro_rows_, &bad, min_energy_, reference_),
+              inner_lo_, inner_hi_) -
+          departure;
       change[IPR].sub_(ref.total_mass(change) * phi);
       owned.add_(change);
       auto rho = owned[IDN];
@@ -399,8 +399,9 @@ class EmbeddedBoundaryUpdate {
         negative = negative | (owned[i] < 0.);
       }
       auto fluid = box(block.eb_geometry()->volume_fraction, lo_, hi_) > 0.;
-      return bad | (fluid & (~owned.isfinite().all(0) | negative | (ie <= floor)))
-                       .any();
+      return bad |
+             (fluid & (~owned.isfinite().all(0) | negative | (ie <= floor)))
+                 .any();
     }
     auto full = extend(block, owned, blocks_, false, periods_);
     Tensor bad;

@@ -348,16 +348,16 @@ torch::Tensor limit_departures(const torch::Tensor& center,
   auto end = start + step;
   auto factor = chord_factor(start[IDN], end[IDN], safety);
   if (end.size(0) > ICY) {
-    auto partials = chord_factor(start.slice(0, ICY), end.slice(0, ICY), safety);
+    auto partials =
+        chord_factor(start.slice(0, ICY), end.slice(0, ICY), safety);
     factor = torch::minimum(factor, partials.amin(0));
   }
   factor = torch::minimum(factor, chord_factor(mass(start, hydro_rows),
                                                mass(end, hydro_rows), safety));
   auto f1 = factor.amin(-1, true);
-  auto energy_factor =
-      chord_factor(thermal_margin(start, hydro_rows, minima),
-                   thermal_margin(start + step * f1, hydro_rows, minima),
-                   safety);
+  auto energy_factor = chord_factor(
+      thermal_margin(start, hydro_rows, minima),
+      thermal_margin(start + step * f1, hydro_rows, minima), safety);
   return center + increment * f1 * energy_factor.amin(-1, true);
 }
 

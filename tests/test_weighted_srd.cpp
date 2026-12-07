@@ -149,16 +149,15 @@ TEST(WeightedStateRedistribution,
 }
 // Departures d from a static reference r (moist embedded gravity): the
 // absolute state is u = d + r on the hydro rows with u[IPR] -= phi mass(d).
-TEST(WeightedStateRedistribution,
-     reference_limiter_acts_on_absolute_states) {
+TEST(WeightedStateRedistribution, reference_limiter_acts_on_absolute_states) {
   auto g = line(torch::arange(6, torch::kFloat64) - 0.8);
   auto vf = g.volume_fraction;
   WeightedStateRedistribution srd(g, torch::ones_like(vf));
   auto z = g.cell_centroid[0];
   auto ref = torch::zeros({7, 1, 1, 5}, torch::kFloat64);
-  ref[0].copy_(2. * (-0.1 * z).exp());   // rho0
-  ref[4].fill_(100.);                     // energy0
-  ref[6].copy_(3. * z);                   // phi
+  ref[0].copy_(2. * (-0.1 * z).exp());  // rho0
+  ref[4].fill_(100.);                   // energy0
+  ref[6].copy_(3. * z);                 // phi
   auto mass = [](torch::Tensor v) { return v[0] + v[5]; };
   auto absolute = [&](torch::Tensor d) {
     auto u = d.clone();
