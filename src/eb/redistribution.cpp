@@ -326,6 +326,41 @@ torch::Tensor limit_members(const torch::Tensor& center,
   return center + increment * energy_factor.amin(-1, true);
 }
 
+// Departures d -> absolute states u with the reference rows r gathered to
+// the same cells: u = d + r (hydro rows) and u[IPR] -= phi * mass(d).
+torch::Tensor absolute(const torch::Tensor& d, const torch::Tensor& r,
+                       int hydro_rows) {
+  auto u = d.clone();
+  u.narrow(0, 0, hydro_rows).add_(r.narrow(0, 0, hydro_rows));
+  u[IPR].sub_(r[hydro_rows] * mass(d, hydro_rows));
+  return u;
+}
+
+// limit_members for departures: the chords run between absolute states,
+// and the scaled departure increment is returned.
+torch::Tensor limit_departures(const torch::Tensor& center,
+                               const torch::Tensor& increment,
+                               const torch::Tensor& r, int hydro_rows,
+                               const torch::Tensor& minima, double safety) {
+  auto start = absolute(center.expand_as(increment), r, hydro_rows);
+  auto step = increment.clone();
+  step[IPR].sub_(r[hydro_rows] * mass(increment, hydro_rows));
+  auto end = start + step;
+  auto factor = chord_factor(start[IDN], end[IDN], safety);
+  if (end.size(0) > ICY) {
+    auto partials =
+        chord_factor(start.slice(0, ICY), end.slice(0, ICY), safety);
+    factor = torch::minimum(factor, partials.amin(0));
+  }
+  factor = torch::minimum(factor, chord_factor(mass(start, hydro_rows),
+                                               mass(end, hydro_rows), safety));
+  auto f1 = factor.amin(-1, true);
+  auto energy_factor = chord_factor(
+      thermal_margin(start, hydro_rows, minima),
+      thermal_margin(start + step * f1, hydro_rows, minima), safety);
+  return center + increment * f1 * energy_factor.amin(-1, true);
+}
+
 }  // namespace
 
 WeightedStateRedistribution::WeightedStateRedistribution(
@@ -555,7 +590,8 @@ WeightedStateRedistribution::WeightedStateRedistribution(
 
 torch::Tensor WeightedStateRedistribution::apply(
     const torch::Tensor& state, int hydro_rows, torch::Tensor* bad,
-    const torch::Tensor& minimum_specific_internal_energy) const {
+    const torch::Tensor& minimum_specific_internal_energy,
+    const torch::Tensor& reference) const {
   TORCH_CHECK((state.dim() == 3 || state.dim() == 4) &&
                   state.is_floating_point() &&
                   state.sizes().slice(state.dim() - 3).vec() == shape_,
@@ -573,12 +609,27 @@ torch::Tensor WeightedStateRedistribution::apply(
            minimum_specific_internal_energy.device() == state.device()),
       "WSRD minimum energies require one entry per hydro species on the state "
       "device");
+  TORCH_CHECK(!reference.defined() ||
+                  (hydro_rows && reference.size(0) == hydro_rows + 1 &&
+                   reference.sizes().slice(1).vec() == shape_ &&
+                   reference.device() == state.device()),
+              "WSRD reference requires hydro rows plus a potential row with "
+              "the geometry shape on the state device");
   auto flat = state.reshape({-1, shape_[0] * shape_[1] * shape_[2]});
   auto minima = minimum_specific_internal_energy;
+  torch::Tensor ref_flat;
+  if (reference.defined())
+    ref_flat = reference.reshape({reference.size(0), -1}).to(state.dtype());
+  // fluid cells of a [components, cells] tensor as absolute states
+  auto fluid_states = [&](const torch::Tensor& t) {
+    auto d = t.index_select(1, fluid_);
+    if (!ref_flat.defined()) return d;
+    return absolute(d, ref_flat.index_select(1, fluid_), hydro_rows);
+  };
   if (bad) *bad = torch::zeros({}, state.options().dtype(torch::kBool));
   if (!targets_.defined()) {
     if (hydro_rows && bad)
-      *bad = inadmissible(flat.index_select(1, fluid_), hydro_rows, minima);
+      *bad = inadmissible(fluid_states(flat), hydro_rows, minima);
     return state;
   }
   auto values = gather(flat, q_cells_).to(q_weight_.scalar_type());
@@ -606,7 +657,20 @@ torch::Tensor WeightedStateRedistribution::apply(
   auto factor = torch::where(nonzero, (delta / safe).clamp(0, 1), 1.);
   auto increment = factor.amin({0, 2}, true) * reconstructed;
   auto limited = center + increment;
-  if (hydro_rows) {
+  if (hydro_rows && ref_flat.defined()) {
+    // Each member's reconstruction lands on that member cell; rebuild its
+    // absolute state from the member's own reference.
+    double eps = state.scalar_type() == torch::kFloat64 ? 2.22e-16 : 1.20e-7;
+    auto members = q_cells_.index_select(0, owner_rows_)
+                       .narrow(1, 0, increment.size(-1))
+                       .contiguous();
+    auto r = gather(ref_flat.to(center.scalar_type()), members);
+    limited = limit_departures(center, increment, r, hydro_rows, minima,
+                               1. - 16. * eps);
+    if (bad)
+      *bad = inadmissible(absolute(center.expand_as(increment), r, hydro_rows),
+                          hydro_rows, minima);
+  } else if (hydro_rows) {
     double eps = state.scalar_type() == torch::kFloat64 ? 2.22e-16 : 1.20e-7;
     limited =
         limit_members(center, increment, hydro_rows, minima, 1. - 16. * eps);
@@ -615,8 +679,7 @@ torch::Tensor WeightedStateRedistribution::apply(
   auto output = (gather(limited.flatten(1), edge_rows_) * edge_weight_).sum(-1);
   auto result = flat.index_copy(1, targets_, output.to(state.scalar_type()));
   if (hydro_rows && bad)
-    *bad =
-        *bad | inadmissible(result.index_select(1, fluid_), hydro_rows, minima);
+    *bad = *bad | inadmissible(fluid_states(result), hydro_rows, minima);
   return result.reshape_as(state);
 }
 }  // namespace snap

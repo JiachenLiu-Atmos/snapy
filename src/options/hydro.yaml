@@ -61,8 +61,19 @@ options:
     default: false
     doc: >-
       Reconstruct vertical velocity at open faces next to a shallow 2-D
-      height field using the stationary level-set condition. For dry
-      Cartesian embedded gravity on uniform horizontal spacing.
+      height field using the stationary level-set condition. For Cartesian
+      embedded gravity (ideal-gas, ideal-moist or moist-mixture) on uniform
+      horizontal spacing.
+  - name: eb_background_temperature
+    key: eb-background-temperature
+    type: double
+    default: 0.
+    doc: >-
+      Temperature [K] of the dry isothermal hydrostatic background that
+      Cartesian embedded gravity balances (with reference-state Pref at the
+      bottom of the domain). 0 uses reference-state Tref, so dry decks are
+      unchanged; moist decks whose Tref is the thermodynamic reference (0)
+      set it here.
   - name: face_event_counts
     key: face-event-counts
     type: bool

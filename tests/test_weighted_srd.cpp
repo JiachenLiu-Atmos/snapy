@@ -147,4 +147,53 @@ TEST(WeightedStateRedistribution,
   EXPECT_GE(out[5].min().item<double>(), 0.);
   EXPECT_TRUE(torch::allclose(out[6], 2. * out[5], 1e-13, 1e-13));
 }
+// Departures d from a static reference r (moist embedded gravity): the
+// absolute state is u = d + r on the hydro rows with u[IPR] -= phi mass(d).
+TEST(WeightedStateRedistribution, reference_limiter_acts_on_absolute_states) {
+  auto g = line(torch::arange(6, torch::kFloat64) - 0.8);
+  auto vf = g.volume_fraction;
+  WeightedStateRedistribution srd(g, torch::ones_like(vf));
+  auto z = g.cell_centroid[0];
+  auto ref = torch::zeros({7, 1, 1, 5}, torch::kFloat64);
+  ref[0].copy_(2. * (-0.1 * z).exp());  // rho0
+  ref[4].fill_(100.);                   // energy0
+  ref[6].copy_(3. * z);                 // phi
+  auto mass = [](torch::Tensor v) { return v[0] + v[5]; };
+  auto absolute = [&](torch::Tensor d) {
+    auto u = d.clone();
+    u.narrow(0, 0, 6).add_(ref.narrow(0, 0, 6));
+    u[4].sub_(ref[6] * mass(d));
+    return u;
+  };
+  // A static reference is a fixed point and is admissible.
+  torch::Tensor bad;
+  auto zero = torch::zeros({7, 1, 1, 5}, torch::kFloat64);
+  EXPECT_TRUE(torch::equal(srd.apply(zero, 6, &bad, {}, ref), zero));
+  EXPECT_FALSE(bad.item<bool>());
+  // Negative density departures are admissible when rho0 + d > 0; without
+  // the reference the same numbers would be flagged. The species row is
+  // absolute and its unlimited reconstruction crosses zero.
+  auto d = torch::zeros({7, 1, 1, 5}, torch::kFloat64);
+  d[0].fill_(-0.5);
+  d[5].copy_(z - 1.);
+  d[6].copy_(2. * d[5]);  // a tracer
+  EXPECT_GT(absolute(d)[4].min().item<double>(), 0.);
+  srd.apply(d, 6, &bad);
+  EXPECT_TRUE(bad.item<bool>());
+  EXPECT_LT(srd.apply(d)[5].min().item<double>(), 0.);
+  auto out = srd.apply(d, 6, &bad, {}, ref);
+  EXPECT_FALSE(bad.item<bool>());
+  auto u = absolute(out);
+  EXPECT_GE(u[5].min().item<double>(), 0.);
+  EXPECT_GT(u[0].min().item<double>(), 0.);
+  EXPECT_TRUE(torch::allclose(out[6], 2. * out[5], 1e-13, 1e-13));
+  // The departure budgets are those of the input (linear in d).
+  EXPECT_TRUE(torch::allclose((out * vf).sum({1, 2, 3}),
+                              (d * vf).sum({1, 2, 3}), 1e-13, 1e-13));
+  // An absolute density below zero is inadmissible.
+  d[0].copy_(-1.5 * ref[0]);
+  d[5].fill_(0.);
+  srd.apply(d, 6, &bad, {}, ref);
+  EXPECT_TRUE(bad.item<bool>());
+}
 }  // namespace

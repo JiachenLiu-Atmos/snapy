@@ -119,13 +119,25 @@ class HydroOptions:
     @overload
     def level_set_velocity(self) -> bool:
         """Reconstruct vertical velocity at open faces next to a shallow 2-D
-        height field using the stationary level-set condition. For dry
-        Cartesian embedded gravity on uniform horizontal spacing. Deck key
-        `dynamics/level-set-velocity`."""
+        height field using the stationary level-set condition. For Cartesian
+        embedded gravity (ideal-gas, ideal-moist or moist-mixture) on
+        uniform horizontal spacing. Deck key `dynamics/level-set-velocity`."""
         ...
 
     @overload
     def level_set_velocity(self, value: bool) -> "HydroOptions": ...
+
+    @overload
+    def eb_background_temperature(self) -> float:
+        """Temperature [K] of the dry isothermal hydrostatic background that
+        Cartesian embedded gravity balances (with reference-state Pref at
+        the bottom of the domain). 0 uses reference-state Tref, so dry decks
+        are unchanged; moist decks whose Tref is the thermodynamic reference
+        (0) set it here. Deck key `dynamics/eb-background-temperature`."""
+        ...
+
+    @overload
+    def eb_background_temperature(self, value: float) -> "HydroOptions": ...
 
     @overload
     def face_event_counts(self) -> bool:
