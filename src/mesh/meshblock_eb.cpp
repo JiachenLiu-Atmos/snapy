@@ -189,6 +189,11 @@ class EmbeddedBoundaryUpdate {
     }
     auto eos = block.phydro->peos;
     hydro_rows_ = eos->nvar();
+    // Species rows ICY.. list the vapors (thermo gas species after the dry
+    // one) before the condensates.
+    if (gravity && hydro_rows_ > ICY)
+      vapors_ =
+          static_cast<int>(eos->options->thermo()->vapor_ids().size()) - 1;
     const int constituents = 1 + hydro_rows_ - ICY;
     auto basis =
         torch::zeros({hydro_rows_, 1, 1, constituents}, c->x1f.options());
@@ -347,7 +352,8 @@ class EmbeddedBoundaryUpdate {
       reference_ = extend(block, box(ref, lo_, hi_), blocks_, false, periods_);
     }
   }
-  Tensor apply(MeshBlockImpl const& block, Tensor state) const {
+  Tensor apply(MeshBlockImpl const& block, Tensor state,
+               Tensor stage = {}) const {
     auto owned = box(state, lo_, hi_);
     if (sphere_) {
       if (sphere_cut_) warn_sphere_cut_cell_cfl(block.pintg->options->cfl());
@@ -371,19 +377,32 @@ class EmbeddedBoundaryUpdate {
     }
     if (gravity) {
       // Redistribute departures in conservative (rho, m, E + rho*phi)
-      // variables. A static reference remains a fixed point even in a sliver.
-      // rho*phi uses the total density; species rows depart from zero. The
-      // joint limiter tests the absolute states rebuilt from reference_.
+      // variables. A reference fixed during the call remains a fixed point
+      // even in a sliver, and redistribution stays conservative. rho*phi uses
+      // the total density; condensate rows depart from zero. The joint
+      // limiter tests the absolute states rebuilt from the reference.
       const auto& ref = *gravity;
       auto departure = owned.clone();
       auto phi = box(ref.phi, lo_, hi_);
-      departure[IDN].sub_(box(ref.rho0, lo_, hi_));
-      departure[IPR].add_(ref.total_mass(departure) * phi -
-                          box(ref.energy0, lo_, hi_));
+      Tensor reference = reference_;
+      if (vapors_ > 0) {
+        // A dry reference would mix the vapor and energy of a moist column
+        // across heights (#407). Take the moist reference with the vapor of
+        // the stage input instead; halo members use their owner's reference.
+        auto r = moist_reference(
+            block, ref, box(stage.defined() ? stage : state, lo_, hi_));
+        departure.narrow(0, 0, hydro_rows_).sub_(r.narrow(0, 0, hydro_rows_));
+        departure[IPR].add_(ref.total_mass(departure) * phi);
+        reference = extend(block, r, blocks_, false, periods_);
+      } else {
+        departure[IDN].sub_(box(ref.rho0, lo_, hi_));
+        departure[IPR].add_(ref.total_mass(departure) * phi -
+                            box(ref.energy0, lo_, hi_));
+      }
       auto full = extend(block, departure, blocks_, false, periods_);
       Tensor bad;
       auto change =
-          box(op_->apply(full, hydro_rows_, &bad, min_energy_, reference_),
+          box(op_->apply(full, hydro_rows_, &bad, min_energy_, reference),
               inner_lo_, inner_hi_) -
           departure;
       change[IPR].sub_(ref.total_mass(change) * phi);
@@ -411,9 +430,39 @@ class EmbeddedBoundaryUpdate {
   }
 
  private:
+  // Owned-box reference rows of a moist EOS for the conserved state u: the
+  // dry reference rho0 split by the vapor mass fractions Y of u (dry row
+  // rho0 (1 - sum Y), vapor rows rho0 Y, condensates 0), the EOS energy at
+  // (rho0, pref * sigma, Y) and the potential phi. A column at rest whose
+  // total density and pressure are the dry reference's has zero departure.
+  Tensor moist_reference(MeshBlockImpl const& block, EBGravity const& ref,
+                         Tensor u) const {
+    auto rho0 = box(ref.rho0, lo_, hi_);
+    auto mass = ref.total_mass(u);
+    auto positive = mass > 0.;
+    auto vapor = torch::where(
+        positive, u.narrow(0, ICY, vapors_) / torch::where(positive, mass, 1.),
+        0.);
+    auto w =
+        torch::zeros({hydro_rows_, rho0.size(0), rho0.size(1), rho0.size(2)},
+                     rho0.options());
+    w[IDN].copy_(rho0);
+    w[IPR].copy_(rho0 * ref.rt);  // pref * sigma
+    w.narrow(0, ICY, vapors_).copy_(vapor);
+    auto r = torch::zeros(
+        {hydro_rows_ + 1, rho0.size(0), rho0.size(1), rho0.size(2)},
+        rho0.options());
+    r[IDN].copy_(rho0 * (1. - vapor.sum(0)));
+    r.narrow(0, ICY, vapors_).copy_(rho0 * vapor);
+    r[IPR].copy_(block.phydro->peos->compute("W->I", {w}));
+    r[hydro_rows_].copy_(box(ref.phi, lo_, hi_));
+    return r;
+  }
+
   std::unique_ptr<SphereExchange> sphere_;
   bool sphere_cut_ = false;
   int hydro_rows_;
+  int vapors_ = 0;  // vapor rows of a moist EOS with embedded gravity
   Tensor min_energy_, reference_;
   Bounds lo_, hi_, inner_lo_, inner_hi_;
   std::array<int, 3> blocks_;
@@ -614,13 +663,13 @@ const EBGravity* MeshBlockImpl::eb_gravity() const {
   return _eb_update ? _eb_update->gravity.get() : nullptr;
 }
 
-Tensor MeshBlockImpl::redistribute(Tensor hydro, Tensor scalar) {
+Tensor MeshBlockImpl::redistribute(Tensor hydro, Tensor scalar, Tensor stage) {
   prepare_embedded_boundary();
   if (!scalar.defined()) {
-    return _eb_update->apply(*this, hydro);
+    return _eb_update->apply(*this, hydro, stage);
   }
   auto state = torch::cat({hydro, scalar}, 0);
-  auto bad = _eb_update->apply(*this, state);
+  auto bad = _eb_update->apply(*this, state, stage);
   hydro.copy_(state.narrow(0, 0, hydro.size(0)));
   scalar.copy_(state.narrow(0, hydro.size(0), scalar.size(0)));
   return bad;
