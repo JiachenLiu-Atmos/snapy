@@ -577,6 +577,9 @@ snapy_add_python_test(test_graph_outflow_refused TIMEOUT 300 LABELS "python;hydr
 snapy_add_python_test(test_sk3_capture_moist TIMEOUT 600 LABELS "python;hydro;eos;fp32-science")
 # V3 C4: an implicit scheme captures; one capture per stage serves every dt
 snapy_add_python_test(test_graph_implicit_dt TIMEOUT 900 LABELS "python;hydro;implicit")
+# rk3s4 in the capture allow-list: four stages capture and replay at every dt,
+# strict, bitwise against eager, with the vertical implicit correction on
+snapy_add_python_test(test_graph_rk3s4_strict TIMEOUT 900 LABELS "python;hydro;implicit")
 # V3 C: the chemistry slot as an eager segment beside captured ones, and the
 # vertical implicit correction (with its predicated FP64 retry) under graph
 snapy_add_python_test(test_graph_chemistry_slot TIMEOUT 600 LABELS "python;hydro;eos")
@@ -607,6 +610,7 @@ set_tests_properties(
   test_graph_builtin_forcing_python test_graph_radial_dt_python test_graph_capture_lifts_python test_graph_outflow_refused_python
   test_graph_eos_limiter_dry_python
   test_sk3_capture_moist_python test_graph_implicit_dt_python
+  test_graph_rk3s4_strict_python
   test_graph_chemistry_slot_python test_graph_mesh_chemistry_python
   test_graph_implicit_python test_graph_stretched_x1_python
   test_graph_positivity_meters_match_eager_python

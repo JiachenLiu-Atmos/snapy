@@ -694,10 +694,21 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   if (!capture_riemann.count(hydro->riemann()->type()))
     why.push_back("riemann solver is " + hydro->riemann()->type() +
                   "; capture allows lmars, hllc");
+  // the integrators a capture test covers: rk2 and rk3
+  // (tests/test_stage_executor_capture.py and the graph = eager tests) and
+  // rk3s4 (tests/test_graph_rk3s4_strict.py: four stages, dt changing
+  // between steps, the vertical implicit correction on). Nothing on the
+  // capture path depends on the stage count: graphs are keyed per (block,
+  // stage, segment), the flux register sizes its slots from the integrator's
+  // stages (grow_slots_), the hydro step scales the implicit correction by
+  // the stage weight it reads by index, and the last-stage work keys off
+  // stages.size(). rk1 (euler) is refused, named, until a test covers it
+  static std::set<std::string> const capture_integrators = {"rk2", "rk3",
+                                                            "rk3s4"};
   auto const& integrator = op->intg()->type();
-  if (integrator != "rk2" && integrator != "rk3")
+  if (!capture_integrators.count(integrator))
     why.push_back("integration type is " + integrator +
-                  "; capture allows rk2, rk3");
+                  "; capture allows rk2, rk3, rk3s4");
   // N blocks (B2): the blocks of one process capture. Their exchanges inside
   // a stage (conversion-order 4's primitive ghosts, the positivity limiters'
   // theta sync) are cuts (B3: pack and unpack captured, the rendezvous on the
