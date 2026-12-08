@@ -9,7 +9,12 @@
 // (ii) split off (the default) steps bitwise like a deck without the key;
 // (iii) in split mode with the EOS limiter on, the operator's positivity
 //     clamp keeps the settling species non-negative at a dt that overdrains a
-//     cell without it, and conserves the column's water.
+//     cell without it, and conserves the column's water;
+// (iv) split-placement: stage (each RK stage adds the split settling of its
+//     input state to its tendency) equals the in-flux RK3 step to round-off,
+//     where the default once-per-step placement does not;
+// (v), (vi) the per-stage placement refuses the caller's operator, and the
+//     key takes "step" or "stage" in split mode only.
 
 #include <gtest/gtest.h>
 #include <torch/torch.h>
@@ -27,7 +32,8 @@ namespace {
 
 MeshBlock make_block(std::string const& split_key, bool limiter,
                      std::string const& tag, double grav1 = -9.8,
-                     std::string const& implicit = "implicit-scheme: 0") {
+                     std::string const& implicit = "implicit-scheme: 0",
+                     std::string const& dynamics_extra = "") {
   std::string card = R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -56,7 +62,7 @@ dynamics:
   reconstruct:
     vertical: {type: weno5, scale: false, shock: false}
     horizontal: {type: weno5, scale: false, shock: false}
-  riemann-solver: {type: lmars}
+  riemann-solver: {type: lmars})" + dynamics_extra + R"(
 boundary-condition:
   external: {x1-inner: reflecting, x1-outer: reflecting, x2-inner: periodic,
              x2-outer: periodic, x3-inner: periodic, x3-outer: periodic}
@@ -246,4 +252,121 @@ TEST(SedSplit, OperatorNeedsSplitMode) {
   auto v = init(a);
   auto u = v.at("hydro_u").clone();
   EXPECT_THROW(a->phydro->apply_sedimentation(u, 1.0), c10::Error);
+}
+
+// (iv) sedimentation/split-placement: stage. One whole RK3 step (three
+// stages): every stage adds the split settling increment of its input state
+// to its tendency, with the stage's implicit operator dt. The default
+// once-per-step placement (split dynamics, then apply_sedimentation) is first
+// order (Lie) and must differ from the in-flux step by far more than the
+// per-stage one, or this test gates nothing. Cards:
+// - implicit correction off, flux-covariance off: per-stage == in-flux to
+//   round-off (the settling divergence and its face gravity work are linear
+//   in the flux, so the stages see the same states);
+// - x1 on (bound 2e-2), and x1 + x2 on with theta 0.55 (bound 5e-2),
+//   flux-covariance off: not round-off. The VIC constituent pass (vic_constituent_column) is
+//   donor-upwinded on the sign of each face transfer and clamps by what the
+//   donor holds, so it is not linear in its right-hand side: one solve of the
+//   summed increment (in-flux) and two solves (dynamics, then settling) differ
+//   once the column moves (stage 0 from rest agrees to round-off, test (i)).
+// flux-covariance is off in every card: with it on (the default), the
+// in-flux settling flux also goes through step 4.C's species positivity pass
+// (fsed1), which a split settling flux never sees, in either placement.
+// In every card and every row the settling moves, the per-stage difference
+// must be at least 20x smaller than the once-per-step one.
+TEST(SedSplit, PerStagePlacementMatchesInFluxStep) {
+  struct Card {
+    char const* name;
+    std::string implicit;
+    double tol;
+  };
+  Card cards[] = {
+      {"implicit solve off", "implicit-scheme: 0", 1.e-9},
+      {"x1 implicit solve on",
+       "implicit-scheme: 9, implicit-directions: [1]", 2.e-2},
+      {"x1+x2 implicit on",
+       "implicit-scheme: 9, implicit-directions: [1, 2], implicit-theta: "
+       "0.55",
+       5.e-2}};
+  std::string const nocov = "\n  flux-covariance: false";
+  double dt = 2.0;
+  for (auto const& card : cards) {
+    SCOPED_TRACE(card.name);
+    auto in = make_block("", false, "in4", -9.8, card.implicit, nocov);
+    auto st = make_block("\n  split: true\n  split-placement: stage", false,
+                         "st4", -9.8, card.implicit, nocov);
+    auto lie = make_block("\n  split: true", false, "lie4", -9.8,
+                          card.implicit, nocov);
+    auto vin = init(in), vst = init(st), vlie = init(lie);
+    for (int s = 0; s < 3; ++s) {
+      in->forward(vin, dt, s);
+      st->forward(vst, dt, s);
+      lie->forward(vlie, dt, s);
+    }
+    // the settling's whole effect on the step: in-flux minus the dynamics
+    // without it (the Lie block before its once-per-step operator)
+    auto dyn = vlie.at("hydro_u").clone();
+    auto ulie = vlie.at("hydro_u");
+    lie->phydro->apply_sedimentation(ulie, dt);
+    auto pc = st->pcoord;
+    using namespace torch::indexing;
+    auto inner = [&](torch::Tensor const& t) {
+      return t.index({Slice(), Slice(pc->kl(), pc->ku() + 1),
+                      Slice(pc->jl(), pc->ju() + 1),
+                      Slice(pc->il(), pc->iu() + 1)});
+    };
+    auto uin = inner(vin.at("hydro_u")), ust = inner(vst.at("hydro_u"));
+    auto ul = inner(ulie), sed = inner(vin.at("hydro_u") - dyn);
+    ASSERT_GT(sed[ICY + 2].abs().max().item<double>(), 0.) << "nothing settled";
+    char const* names[] = {"dry mass", "m1",     "m2",    "m3",
+                           "energy",   "vapour", "cloud", "rain"};
+    int rows[] = {IDN, IVX, IVY, IVZ, IPR, ICY, ICY + 1, ICY + 2};
+    double worst_stage = 0., worst_lie = 0.;
+    for (int k = 0; k < 8; ++k) {
+      int r = rows[k];
+      bool moved = sed[r].abs().max().item<double>() > 0.;
+      auto const& scale = moved ? sed[r] : uin[r];
+      double stage = rel_max(uin[r], ust[r], scale);
+      double step = rel_max(uin[r], ul[r], scale);
+      worst_stage = std::max(worst_stage, stage);
+      if (moved) worst_lie = std::max(worst_lie, step);
+      std::printf(
+          "[sed-split] %-20s %-8s RK3 step, max |in-flux - X| / max |settling "
+          "effect|: per-stage %.3e, once-per-step %.3e\n",
+          card.name, names[k], stage, step);
+      EXPECT_LT(stage, card.tol) << names[k];
+      if (moved) EXPECT_LT(20. * stage, step) << names[k];
+    }
+    std::printf(
+        "[sed-split] %-20s worst row: per-stage %.3e, once-per-step %.3e\n",
+        card.name, worst_stage, worst_lie);
+    EXPECT_GT(worst_lie, 10. * card.tol)
+        << "once-per-step placement agrees with in-flux: this test gates "
+           "nothing";
+  }
+}
+
+// (v) per-stage placement: the stages apply the settling, so the caller's
+// once-per-step operator is refused (it would settle twice)
+TEST(SedSplit, PerStageRefusesTheCallerOperator) {
+  auto b = make_block("\n  split: true\n  split-placement: stage", false,
+                      "stref");
+  auto v = init(b);
+  auto u = v.at("hydro_u").clone();
+  EXPECT_THROW(b->phydro->apply_sedimentation(u, 1.0), c10::Error);
+}
+
+// (vi) split-placement takes "step" or "stage", and only in split mode
+TEST(SedSplit, PlacementKeyIsChecked) {
+  EXPECT_THROW(make_block("\n  split: true\n  split-placement: sometimes",
+                          false, "bad"),
+               c10::Error);
+  EXPECT_THROW(make_block("\n  split-placement: stage", false, "nosplit"),
+               c10::Error);
+  // "step" is the default: the caller's operator still runs
+  auto b = make_block("\n  split: true\n  split-placement: step", false,
+                      "stepkey");
+  auto v = init(b);
+  auto u = v.at("hydro_u").clone();
+  EXPECT_NO_THROW(b->phydro->apply_sedimentation(u, 1.0));
 }
