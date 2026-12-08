@@ -1162,13 +1162,18 @@ Sihe reports 35 passes for each of the reported CPU and CUDA
 `python -m pytest tests/test_perturbation_increments.py`.
 The 35-case matrix includes CPU and CUDA parametrizations.
 With CUDA hidden, reviewers collected and passed 19 CPU cases.
+[Pinned test parametrizations](https://github.com/cshsgy/kintera-270/blob/78ae1ce4184c202f958dafdec9c6daede63c9d9e/tests/test_perturbation_increments.py#L102-L196) ·
+[Sihe’s test report](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573)
+
 Xinyue’s CUDA second-solve maxima were about 4.66e-17 / 3.11e-18
 for shallow and 3.54e-16 / 3.59e-18 for deep (auto / KKT).
-In that review the largest relative CPU/CUDA difference was
-about 1.4%, for deep/auto.
-[Pinned test parametrizations](https://github.com/cshsgy/kintera-270/blob/78ae1ce4184c202f958dafdec9c6daede63c9d9e/tests/test_perturbation_increments.py#L102-L196) ·
-[Sihe’s test report](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573) ·
-[Xinyue’s CUDA and CPU comparison](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247077801)
+[Xinyue’s reported CUDA maxima](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247077801)
+
+Zoey’s CPU and RTX 5090 comparison found the largest relative
+difference in deep/auto, about 1.4% (3.488e-16 on CPU and
+3.536e-16 on CUDA).
+[Zoey’s review](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247024944) ·
+[Zoey’s measurement table](https://github.com/chengcli/kintera/pull/164#discussion_r4845778086)
 
 CANOE-74 puts the FP32-vs-FP64 increment unit test with Kintera.
 Zoey’s SNAPy PR owns the Bryan integration test, the full-step
