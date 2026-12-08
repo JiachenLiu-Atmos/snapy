@@ -33,14 +33,14 @@ inputs. The Bryan integration test belongs to Zoey’s SNAPy PR.
 [Cheng’s rulings as recorded in Sihe’s review](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573) ·
 [Kintera implementation](https://github.com/chengcli/kintera/pull/164)
 
-**CANOE-77.** Lane 1 builds one explicit, bubble-free, one-dimensional
+**CANOE-77.** Build one explicit, bubble-free, one-dimensional
 hydrostatic reference on the global vertical or radial grid. All
-blocks and panels use the same column. The deck’s reference profile
-(temperature or potential temperature and species mixing ratios by
-height) determines the cell dry-air and species densities. A problem
-setup may pass its environment column through the same interface.
-Cheng’s pressure recurrence, reference-plus-departure initialization,
-and #367 restart contract are specified in L1.7.
+blocks and panels use the same column. The deck supplies temperature
+or dry potential temperature and species mass fractions of total
+density by height. A problem setup may pass its environment column
+through the same interface. L1.7 describes the recurrence,
+reference-plus-departure initialization and #367 restart contract.
+Lane 5 owns the radial recurrence at the shared builder entry (L5.1).
 
 **CANOE-78.** In round 1, the face fallout flux uses each settling
 species’ upwind-cell reference density plus its stored departure.
@@ -68,12 +68,29 @@ round 1 with Zoey’s derivation as its specification.
 reference column. Precompute the metric arrays in FP64 and cast
 them once in lane 2’s cache. The spherical face-mass gravity
 work belongs to the new-key path. Preserve the existing key-off
-and legacy spherical paths. The new mode refuses a single radial
-cell, a legacy-key combination, and axial-momentum conservation
-with a specific reason for each. Revisit axial momentum after
-[#400](https://github.com/chengcli/snapy/issues/400). Scope any
-non-Cartesian key-off work to a separate issue.
+and legacy spherical paths. Refuse a one-cell radial block, a
+legacy-key combination, and axial-momentum conservation with a
+specific reason for each. Scope any non-Cartesian key-off work
+to a separate issue.
 [Cheng’s kickoff ruling nhz-20261208-1150-3](https://app.slack.com/archives/C0C2D3PCW20/p1796752632487159)
+
+**CANOE-82.** Use the face-pressure mean to close the cell density
+before moist equilibration. Demand-build any reference face density
+or fallback enthalpy in FP64 and cast once. Deck θ means dry
+potential temperature, and species entries mean mass fractions of
+total density. Lane 1’s 700 lines cover the stock energy rows.
+If Straka Gate 2 finds an energy-flux error, bring Cheng the
+measurements and the split’s line cost. Count the split against
+the roughly 2,000-line campaign total if it goes ahead. Lane 5
+adds the radial recurrence at the same builder entry.
+[Cheng’s CANOE-82 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969)
+
+**CANOE-85.** With the new spherical key on, identify and refuse
+any block with `nx1 == 1`, regardless of the global radial extent.
+Refuse both `transport` and `exact` axial-momentum modes until
+[#400](https://github.com/chengcli/snapy/issues/400) is settled
+under [CANOE-84](https://fridica.atlassian.net/browse/CANOE-84).
+[Cheng’s CANOE-85 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898630439)
 
 ## Common conservative form
 
@@ -433,43 +450,77 @@ when the branch is consistent with the original momentum equation.
 **Reference and discretization conditions**
 
 - **C1 (discrete hydrostatic balance at faces):** p_h,f(i+½) − p_h,f(i−½) = −g ρ_h,c(i) Δz_i. Build p_h,f by this recurrence in FP64 from one boundary value. Then the omitted bracket in L1.1 is exactly the stock well-balanced x1 residual, which `src/hydro/hydro_forward.cpp:579-587` assumes zero ("the unclamped scan satisfies grad(p0)=g*rho0"). **Xinyue’s prototype:** recurrence residual max|δp_h/δz + gρ_h| = 8.0e-14 Pa/m in FP64. After casting p_h,f to FP32 it is 3.5e-5 Pa/m, i.e. 1 ulp of 1e5 Pa over 200 m. The perturbation form never differences p_h inside a stage, so this FP32 residual never enters a tendency.
-- **C2:** ρ_h,c, ρ_h,f, p_h,c, p_h,f > 0 and finite (wave speeds, the HLLC clamp at −p_h,f).
+- **C2:** The reference pressures and densities used in the solver
+  must be positive and finite (wave speeds and the HLLC clamp at
+  $-p_{h,f}$). Construct $\rho_{h,f}$ only if a reader needs it (L1.7).
 - **C3 (hypothesis, Straka equivalence):** with C1 and the same face states, the u = 0 total-form WB scheme and this scheme give the same momentum tendency to rounding. Not yet tested against snapy's WB path.
 
-#### L1.7 Shared hydrostatic reference and restart (CANOE-77)
+#### L1.7 Shared hydrostatic reference and restart (CANOE-77/82)
 
-On fresh setup, lane 1 builds the column once on the **global vertical
-or radial grid**. Distribute the same values to every block and panel,
-using the matching global indices for cells, ghosts and faces. Obtain
-the cell densities of dry air and every vapor and cloud from the
-deck’s reference-state profile of temperature or potential
-temperature and species mixing ratios against height. The same
-builder entry takes an explicit setup-supplied environment column
-under CANOE-77. CANOE-80 selects a single deck-supplied radial
-profile for the round 1 cubed-sphere path.
-The column is bubble-free and independent of the evolving initial
-state. The initial physical state is $U_h+U'$, with the disturbance
-supplied as $U'$ and the departure rows stored directly.
+Build the bubble-free column once on the global grid and index it
+consistently for every block and panel, including ghosts and faces.
+Lane 1 supplies the vertical recurrence. Lane 5 adds the radial
+recurrence to the same builder entry for the global deck column
+on the cubed sphere (L5.1). The initial physical state is
+$U_h+U'$, with the disturbance supplied and stored as $U'$.
 
-Starting from the reference pressure anchor, apply Cheng’s C1
-recurrence in FP64, with $\Delta z_i$ replaced by $\Delta r_i$ on the
-radial grid.
+**Deck profiles (A3/A4).** Document `reference-column` θ as
+dry potential temperature, $\theta=T(p_{\rm ref}/p)^{\kappa_d}$,
+with the dry exponent $\kappa_d=R_d/c_{p,d}$ and the deck’s
+reference pressure $p_{\rm ref}$. A deck with a different
+temperature convention supplies $T$ against height or passes its
+own column through the same builder entry. Document the species
+entries as **mass fractions of total density**,
+$q_i=\rho_i/\rho$, as in the SNAPy primitive rows. This is the
+meaning of “mixing ratios” in CANOE-77. The cell density includes
+dry air and all reference species.
+[Cheng’s deck-key ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969) ·
+[Primitive species layout](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/eos/moist_base.hpp#L23-L30) ·
+[Baseline dry-density conversion](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/eos/moist_base.cpp#L73-L83)
+
+**Face-mean closure (A1).** Starting from the boundary pressure
+anchor, solve the FP64 C1 recurrence with the cell pressure
+given by the arithmetic mean of the two adjacent face pressures:
 
 $$
-p_{h,f}(i+\tfrac12)-p_{h,f}(i-\tfrac12)
-  = -g\,\rho_{h,c}(i)\,\Delta z_i .
+\begin{aligned}
+p_{h,f,i+1/2}-p_{h,f,i-1/2}
+  &= -g\,\rho_{h,c,i}\,\Delta z_i,\\
+\bar p_{h,i} &= \tfrac12(p_{h,f,i-1/2}+p_{h,f,i+1/2}).
+\end{aligned}
 $$
 
-Here $g>0$ is downward, and $\rho_{h,c}$ includes dry air and the
-reference species mass. Save the reference with the #367 anomaly
-metadata, including its grid identity and the stored departure rows.
-On restart restore the saved column and accepted departure state,
-then refresh derived working caches. The pinned #367 path saves
-physical totals, exact stored anomalies, the FP64 reference and
-species reference, and grid faces. Its metadata rejects reference
-grid mismatches. The older anomaly path can reconstruct a missing
-single-block reference from restored state. The perturbation mode
-requires the explicit saved column and reports its absence.
+Use $\bar p_{h,i}$ with the deck profile and EOS to fix
+$\rho_{h,c,i}$. Stop the iteration on a repeat or a two-value cycle.
+Cheng accepts the reported one-ulp pressure difference from the
+per-cell iteration and retains the **two-ulp test bound**. The local
+72-cell stretched-grid observation is reported. The pushed
+implementation and test output are still due.
+[Cheng’s A1 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969) ·
+[Baseline face-gradient balance](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/hydro/hydro_forward.cpp#L577-L587)
+
+Apply this closure before the one-time moist
+`equilibrate_reference` call. Keep the builder’s total cell
+density and both face pressures bitwise through equilibration.
+Store the cell-centre EOS pressure and temperature of the
+equilibrated rows. Report the maximum over the column of
+$|p_{h,c}^{\rm EOS}-\bar p_h|/|\bar p_h|$. Cheng’s ruling states
+that this difference vanishes only for an already equilibrated
+profile. This is a thermodynamic diagnostic. C1 continues to
+use the retained density and face pressures. Kintera’s mass test
+allows round-off, so verify the builder’s bitwise requirement
+separately.
+[Cheng’s moist A1 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969) ·
+[Pinned Kintera equilibration entry](https://github.com/cshsgy/kintera-270/blob/78ae1ce4184c202f958dafdec9c6daede63c9d9e/src/thermo/thermo_y.cpp#L387-L401) ·
+[Kintera mass check](https://github.com/cshsgy/kintera-270/blob/78ae1ce4184c202f958dafdec9c6daede63c9d9e/tests/test_perturbation_increments.py#L182-L192)
+
+Save the FP64 reference with the #367 anomaly metadata, including
+the grid identity and stored departure rows. On restart, restore
+that saved column and accepted departure state and refresh the
+derived working caches. The pinned #367 path saves physical totals,
+exact stored anomalies, the FP64 reference and species reference,
+and grid faces. Its metadata rejects reference grid mismatches.
+The perturbation mode requires the explicit saved column.
 
 Proposed refusal messages
 
@@ -483,42 +534,44 @@ Proposed refusal messages
 [Metadata and grid checks](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/output/restart.cpp#L320-L352) ·
 [Existing restore and fallback](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/mesh/meshblock_restart.cpp#L147-L189)
 
-**Separate builder decisions.** Cheng is treating the cell-centre
-pressure as a face mean, omission of `rho_h,f`, dry $\kappa$ for
-$\theta$ in a moist column, species mass fractions of total density,
-and fallback line accounting as the open **CANOE-82** ruling
-under lane 1’s CANOE-67 Epic.
-Xinyue’s reported one-ulp `p_c` observation on the 72-cell
-stretched grid and its interpretation have not been verified.
-The current builder stays as it is pending that ruling. The
-table below records the earlier array design.
-[Builder ruling status](https://app.slack.com/archives/C0C2D3PCW20/p1796752632660009)
+**Deferred face values (A2).** Omit the x1 face-density array
+until a reader needs it. If the stage path needs face density
+or the energy-flux fallback needs face enthalpy, form it in
+FP64 from this same column and cast it once to the working dtype.
+Horizontal faces of the uniform column use the matching cell-row
+reference. The x1 interpolation and boundary treatment remain
+open. Xinyue’s lane 1 handoff (L1.7, line 125 of the attachment)
+lists evaluation of the analytic profile and interpolation as options.
+Record the agreed rule
+for each x1 quantity here when its reader is identified.
+[Cheng’s A2 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969)
 
-**Reference arrays**
-
-| array | where | used by | dtype |
+| Reference quantity | Where | Use | Precision |
 |---|---|---|---|
-| ρ_h,c | cells (x1 column, broadcast) | ρ = ρ_h,c + ρ' for **u** and ½ρ\|u\|², x2/x3 face totals | FP64 master, cast once |
-| ρ_i,h,c | cells (dry air and each vapor and cloud) | EOS, saturation, limiter totals and CANOE-78’s donor fallout | FP64 master, saved with the shared column |
-| p_h,c | cells | x2/x3 face totals (c, h); output and T' only | FP64 master, cast once |
-| ρ_h,f | x1 faces | x1 face totals (c, h) | FP64 master, cast once |
-| p_h,f | x1 faces, from C1 | x1 face totals, `reference_pressure` | FP64 master, cast once |
+| $\rho_{h,c}$ | Global x1 cell column | Total density and hydrostatic balance | FP64 master, cast once for dynamics |
+| $\rho_{i,h,c}$ | Cell dry-air and species rows | EOS, saturation, limiter totals and CANOE-78 donor fallout | FP64 master, saved with the column |
+| $p_{h,c}$, $T_{h,c}$ | Cells | Deck closure, EOS and diagnostics | FP64 master, cast once for dynamics |
+| $p_{h,f}$ | x1 faces | C1 balance and Riemann reference pressure | FP64 master, cast once for dynamics |
+| $\rho_{h,f}$, $h_{h,f}$ | x1 faces when a reader needs them | Face totals or fallback flux | Form from the FP64 column, then cast once |
 
-$h_h=\gamma p_h/((\gamma-1)\rho_h)$ is derived from the
-reference. If Gate 2 calls for the fallback in L2.4, lane 2 proposes caching
-working copies of the cell and face enthalpies and their
-differences alongside the reference. For a uniform x2/x3 reference the arrays are one column (as `set_reference` already compresses, `src/hydro/hydro.cpp:571-574`). ρ_h,f choice (open): the analytic or interpolated profile. It affects the reconstructed total density, inertia, wave speeds, and enthalpy away from rest.
-
-**Point (b), follow-up.** Xinyue’s initial estimate concerned
-rounding with the stock energy flux. Her subsequent prototype
-check supports the corrected enthalpy departure in L2.4 in FP64.
-Her later FP32 report is transcribed in L1.11. Start with the stock
-energy rows and use the enthalpy-departure fallback if SNAPy Straka
-Gate 2 identifies an energy-flux error.
+**Stock energy rows first (A5).** Start with the stock Riemann
+energy rows. The enthalpy-departure split in L2.4 is a possible
+fallback and is unbooked. If Straka Gate 2 identifies an energy-flux
+error, bring Cheng the measurements and the split’s line cost.
+Count any approved split against the roughly 2,000-line campaign
+total. L1.10 and L1.11 report the standalone prototypes, while
+SNAPy Gate 2 remains pending.
+[Cheng’s A5 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969)
 
 #### L1.8 Gates (lane 1 thresholds, stated before the run)
 
 - **Rest (gate 1, Cartesian):** max over cells, rows and stages of |dU/dt| **== 0.0 exactly**, and max|U| == 0.0 after 100 RK3 steps. The matrix is {FP64, FP32} × {LMARS, HLLC} × {WENO5, PLM} × {CPU, CUDA} × {1 block, x1×x2 = 2×2 blocks}. Any nonzero value fails. Because this gate is exact by construction, a second check rides with it: the C1 residual of the built reference is ≤ 1e-12 Pa/m in FP64 (measured 8e-14 Pa/m on a 200 m grid).
+- **Reference closure (CANOE-82 A1).** Keep the 2-ulp pressure
+  bound against the per-cell iteration. Exercise repeat and
+  two-value-cycle termination. For a moist column, check bitwise
+  preservation of cell density and face pressures after equilibration
+  and report the maximum relative EOS pressure difference from the
+  face mean (L1.7).
 - **Key off (Gate 7).** With `perturbation` unset, compare the
   retained path with the kickoff main. Lane 2 records the matched
   two-build state hashes in the PR body and retains the existing
@@ -528,13 +581,17 @@ Gate 2 identifies an energy-flux error.
 
 #### L1.9 Implementation plan and line budget (700 net src lines)
 
-Xinyue estimates these net source lines from the baseline source read.
+Xinyue estimates these net source lines from the baseline read.
+CANOE-82 A5 assigns lane 1’s 700 lines to the stock energy rows.
+The split is unbooked under this lane budget. Lane 5 owns the
+radial recurrence at the shared entry.
+[Cheng’s line-budget ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969)
 
 | file | change | est. net lines |
 |---|---|---|
 | `src/hydro/hydro_options.{hpp,cpp}` | `perturbation` key, YAML/env, verbose line | +20 |
 | `src/hydro/hydro.{hpp,cpp}` | admission (ideal-gas/ideal-moist-dry, Cartesian, grav1, lmars/hllc, not with `anomaly`/`perturbation-flux`/EB); register the column in `Fp64Store`; accessors | +45 |
-| `src/hydro/perturbation_reference.hpp` (new) | the static column: ρ_h,c, p_h,c, ρ_h,f, p_h,f; C1 recurrence in FP64; cast-once accessors (lane 2 caches them) | +80 |
+| `src/hydro/perturbation_reference.hpp` (new) | static cell column and face pressures, Cartesian C1 and A1 closure in FP64; cast-once accessors for readers | +80 |
 | `src/mesh/meshblock.cpp` | build the global CANOE-77 column from the explicit deck profile or setup environment, initialize the physical state as reference plus departure, and retain the departure rows | +50 |
 | `src/eos/ideal_gas.cpp` (+ `equation_of_state.cpp` dispatch) | `U'->W`/`W->U'` for ideal-gas; floors on totals | +45 |
 | `src/hydro/hydro_forward.cpp` | new branch: skip `total_u`/scan; −ρ' gravity via `forward_split`; reuse face work; no `background_force1` | +90 |
@@ -552,10 +609,9 @@ First-phase boundary coverage is reflecting vertical walls and the supported
 horizontal periodic or reflecting fills. Lane 1 supplies the shared
 reference and dry-air and constituent densities for lane 3. The reference
 is restored from #367 metadata on restart. For moist decks, CANOE-79 requires a
-one-time FP64 equilibration on fresh setup and a validated
-reference-increment cache. Sihe proposes the Kintera entry
-point and the builder call in Kintera §3.4a. Sihe and Xinyue
-must coordinate that call and cache preparation. [Ghost exchange in totals at the baseline](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/mesh/meshblock_exchange.cpp#L286-L307)
+one-time FP64 equilibration on fresh setup after the A1 closure.
+Keep the FP64 reference master and validate the reference-increment
+cache (Kintera §3.4a). [Ghost exchange in totals at the baseline](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/mesh/meshblock_exchange.cpp#L286-L307)
 
 #### L1.10 Standalone Torch prototype (Xinyue)
 
@@ -631,10 +687,10 @@ FP32 path in that earlier comparison.
 With `dynamics.perturbation: true` and `precision: float32`,
 Sihe proposes FP32 working storage and compute for the explicit state,
 RK backups, primitives and flux register. Keep FP64 reference masters
-and cache FP32 copies at setup. The lane 1 builder supplies cell and
-face density, pressure, hydrostatic enthalpy, and the reference fields
-used by admitted consumers. Cache the differences needed for work and
-reference enthalpy transport after forming them at FP64. Reference
+and cache FP32 copies at setup. The lane 1 builder supplies the
+cell reference and face pressures. Under A2 it derives x1 face
+density or fallback face enthalpy only when a reader requires it.
+Form reference differences in FP64 before caching working copies. Reference
 replacement and restart must refresh or invalidate the cache. For
 CANOE-80 the same lane 2 cache holds spherical metrics precomputed
 once in FP64 and cast once to the working dtype. The key-off path
@@ -792,10 +848,12 @@ with the split. Xinyue’s explanation is an **untested hypothesis**:
 rounding total-scale mass and momentum fluxes in FP32 could
 account for the remaining pressure error. The prototype has yet
 to isolate those terms. Gate 2 measures the full SNAPy path and
-longer drift. Lane 1 keeps the stock energy rows unless Gate 2
-identifies an energy-flux error. In that case it uses the
-corrected $h'$ split and checks the accepted Riemann and limited
-fluxes. The reported scales are prototype results and
+longer drift. Under CANOE-82 A5 lane 1’s 700 lines cover the stock
+energy rows. If Straka Gate 2 identifies an energy-flux error,
+bring Cheng the measurements and the corrected $h'$ split’s line
+cost. Count any approved split against the roughly 2,000-line
+campaign total, and check it through the accepted Riemann and
+limited fluxes. The reported scales are prototype results and
 per-contribution estimates. Acceptance thresholds remain open.
 [Updated §2.6 and Gate 2 condition](https://github.com/cshsgy/snapy/blob/11eb56d9537945f2eb29aa405ebcb95bc4fce9a3/docs/derivations/perturbation-form-lane2-section.md#L33-L45) ·
 [Stock LMARS energy flux](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/riemann/riemann_kernels.h#L197-L254) ·
@@ -896,7 +954,7 @@ reference cache (35), dtype plumbing (40), restart (30) and debug
 assertions (15). Sihe’s §2.9 lists the two retained tests and the
 separate key-off state-hash measurement in L2.3. Lane 2 needs lane 1’s
 stored rows, explicit reference and ideal-gas admission for Gate 3.
-The corrected face-energy split is the Gate 2 fallback. Lane 3 is
+The corrected face-energy split is the unbooked Gate 2 fallback (A5). Lane 3 is
 needed for the later moist FP32 path. The lane 4 tracer handoff
 remains open for the tracer-enabled comparison.
 [Sihe’s §2.9 budget and verification plan](https://github.com/cshsgy/snapy/blob/11eb56d9537945f2eb29aa405ebcb95bc4fce9a3/docs/derivations/perturbation-form-lane2-section.md#L75-L88)
@@ -1001,10 +1059,12 @@ Zoey’s derivation in SNAPy §3.2 is the specification.
 
 ##### Kintera 3.4a Reference setup and exact rest (CANOE-79)
 
-**Builder/Kintera handoff.** At setup lane 1 builds the explicit
-CANOE-77 column and calls
+**Builder/Kintera handoff.** At setup lane 1 applies the CANOE-82
+face-mean closure to the explicit CANOE-77 column, then calls
 `ThermoY::equilibrate_reference(rho_ref, e_ref)` once, before
-casting or saving the column. The pinned implementation accepts and
+casting or saving the column. It keeps total cell density and
+face pressures bitwise, stores the equilibrated EOS cell pressure
+and temperature, and reports the pressure diagnostic in L1.7. The pinned implementation accepts and
 returns FP64 reference rows, leaves dry air unchanged, and uses the
 same FP64 solve as option A. The builder keeps the hydrostatic
 recurrence compatible with the finalized column. Restart reuses the
@@ -1728,17 +1788,23 @@ measurements from revision 1. SNAPy tests and thresholds remain proposed.
 #### L5.1 The reference on the panels
 
 CANOE-80 applies the CANOE-77 builder to one explicit
-bubble-free radial profile supplied by the deck. Lane 1 builds
-the column once on the global radial grid, then shares it
-across all blocks and panels. Each block takes its global-index
-slice from the same column saved with the #367 restart metadata.
-[Cheng’s radial-reference ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796752632487159)
+bubble-free radial profile supplied by the deck. Lane 5 adds the
+radial recurrence to lane 1’s shared builder entry (CANOE-82 A5).
+Build the column once on the global radial grid and share it
+across blocks and panels. Each block takes its global-index slice
+from the same column saved with the #367 restart metadata.
+[Global radial-reference ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796752632487159) ·
+[Lane 5 recurrence assignment](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969)
 
 $$
 \rho_h = \rho_h(r),\qquad p_h = p_h(r),\qquad E_{h,\rm int} = \frac{p_h}{\gamma-1},
 $$
 
-Jiheng’s handoff describes cell and face arrays over the **global** x1 index. Lane 5 needs cell densities and pressures and the face pressures. The builder decision on storing ρ_h,f is pending with Cheng (L1.7). The face pressure p_h,f comes from lane 1's C1 recurrence in FP64. On the sphere the recurrence is the same as on the Cartesian grid, with Δr = `dx1f` and no area weighting (L5.2 shows why):
+Jiheng’s handoff describes cell and face arrays over the **global**
+x1 index. Use cell densities and pressures and the face pressures.
+Defer face density until a reader needs it (CANOE-82 A2, L1.7).
+Lane 5’s FP64 radial recurrence uses the same C1 form as the
+Cartesian grid, with Δr = `dx1f` and no area weighting (L5.2):
 
 $$
 \text{C1}_{\rm sphere}:\quad p_{h,f}(i+\tfrac12) - p_{h,f}(i-\tfrac12) = -g\,\rho_{h,c}(i)\,\Delta r_i .
@@ -1797,16 +1863,18 @@ Rule: every term that is quadratic in velocity uses totals. The split metric and
 
   because x_ov_rD is defined as that difference (`src/coord/gnomonic_equiangle.cpp:157-166`). p_h factors out, so the cancellation is an identity. It is not a balance between two discretizations. In the perturbation form the reference is simply never formed on x2/x3 faces or in the lateral source.
 - **Radial.** The flux divergence of the x1 pressure is Δ_r(A₁p_f)/V. The face-form source subtracts Δ_r(A₁p_f)/V − Δ_r p_f/Δr. The net radial pressure force is therefore the **plain face difference** −Δ_r p_f/Δr, with the 2p/r metric absorbed. This is linear in p_f, so the reference part is −Δ_r p_h,f/Δr − ρ_h,c g, which is zero by C1_sphere. It is dropped analytically, as lane 1 drops the Cartesian bracket. On main the split path already does this with `p1 = _face_pressure1 − pressure_base1` (`hydro_forward.cpp:1053-1056`).
-- **The cell form needs a cache, so the mode rejects it.** When `_face_pressure1` is undefined (nc1 = 1: `hydro.cpp:234-236`; shallow water: `hydro_forward.cpp:649-651`), the radial source is 2p_c/r (`:570`). That does not cancel the flux divergence of p_h,f exactly: the difference is truncation, not rounding. **Measured (prototype, FP64):** max|2p_h,c/r − [Δ(A₁p_h,f)/V − Δp_h,f/Δr]| = 1.36e-8 N m⁻³ on the test column below. Keeping that path would need a cached static residual. CANOE-80 refuses one radial cell. Jiheng’s interpretation for a one-cell block in an otherwise multi-cell grid is pending in L5.5.
+- **The cell form needs a cache, so the mode rejects it.** When `_face_pressure1` is undefined (nc1 = 1: `hydro.cpp:234-236`; shallow water: `hydro_forward.cpp:649-651`), the radial source is 2p_c/r (`:570`). That does not cancel the flux divergence of p_h,f exactly: the difference is truncation, not rounding. **Measured (prototype, FP64):** max|2p_h,c/r − [Δ(A₁p_h,f)/V − Δp_h,f/Δr]| = 1.36e-8 N m⁻³ on the test column below. Keeping that path would need a cached static residual. CANOE-85
+  confirms the refusal applies to any block with `nx1 == 1` under
+  the new key, regardless of the global radial extent (L5.5).
 
-**Axial momentum.** CANOE-80 refuses axial-momentum conservation
-with the new key. Which configured modes the refusal covers still
-needs confirmation (L5.5). Jiheng’s original consistency hypothesis relied on
-the lateral pressure flux of uniform $p_h$ summing to zero and the
-rotation axis giving no radial contribution. Pursue any extension of
-the exact closure after #400. The legacy spherical path retains its
-existing behavior.
-[Cheng’s axial-momentum ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796752632487159) ·
+**Axial momentum.** CANOE-85 confirms the CANOE-80 refusal
+covers both `transport` and `exact` under the new key until #400
+is settled under CANOE-84. Jiheng’s original consistency hypothesis
+relied on the lateral pressure flux of uniform $p_h$ summing to zero
+and the rotation axis giving no radial contribution. The legacy
+spherical path retains its existing behavior.
+[Cheng’s CANOE-85 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898630439) ·
+[CANOE-84](https://fridica.atlassian.net/browse/CANOE-84) ·
 [#400 CUDA graph axial-momentum closure](https://github.com/chengcli/snapy/issues/400)
 
 **Energy.** Lane 1's Scheme B (store E', add the face-mass work) carries over. Φ = −grav1·r depends on r only, so the PE flux through x2/x3 faces, and across panel seams, cancels against −Φ_iΔρ' as in L1.5. On x1 faces the identity is lane 1's with F/Δz replaced by A₁F/V. CANOE-80 enables this face-mass work on the sphere only with the new key. The implementation depends on lane 1’s accepted face-mass and energy flux conventions.
@@ -1902,10 +1970,10 @@ their key-off behavior. Jiheng proposes setup checks in
 
 | ID | Configuration with the new key | Diagnostic or scope |
 | --- | --- | --- |
-| S1 | One radial cell | Explain that the radial face-pressure form requires multiple radial cells. Jiheng proposes checking every block’s `nx1`, including when global `nx1 > 1`. Confirm that scope with Cheng. |
+| S1 | Any block has `nx1 == 1` | Name the offending radial block and condition even when global `nx1 > 1`. The radial face-pressure form needs more than one radial cell per block. |
 | S2 | `dynamics.anomaly: true` | Name the incompatible anomaly flag. |
 | S3 | `dynamics.perturbation-flux: true` | Name the incompatible legacy pressure-flux flag. |
-| S4 | Axial-momentum conservation requested | Name `conserve-axial-momentum`. Jiheng proposes refusing both `transport` and `exact`. Confirm that interpretation with Cheng. Revisit support after #400. |
+| S4 | `conserve-axial-momentum: transport` or `exact` | Name the option and refused mode. Both are refused until #400 is settled under CANOE-84. |
 | S5 | `gnomonic-equiangle` with a different layout | Jiheng’s admission proposal names the required `cubed-sphere` layout. |
 | S6 | Embedded boundaries on the sphere | Reuse lane 1’s proposed embedded-boundary refusal. |
 
@@ -1916,6 +1984,7 @@ for blocks smaller than the ghost width. Verify that the
 admission test can exercise the intended diagnostic. The pinned
 axial-momentum option lists `off`, `transport` and `exact`.
 [Cheng’s CANOE-80 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796752632487159) ·
+[Cheng’s CANOE-85 scope ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898630439) ·
 [Baseline legacy keys](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/hydro/hydro.cpp#L121-L137) ·
 [Coordinate block-size guard](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/coord/coordinate.cpp#L174-L185) ·
 [One-cell buffer extent](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/coord/coordinate.hpp#L45-L47) ·
@@ -1928,7 +1997,7 @@ axial-momentum option lists `off`, `transport` and `exact`.
 | # | Pinned baseline location | Jiheng’s proposed key-on change | Estimated net lines |
 | --- | --- | --- | --- |
 | 1 | `src/hydro/hydro.cpp:121-137` | Admit gnomonic plus cubed-sphere; report the applicable refusals in L5.5 | +25 |
-| 2 | Lane 1 builder, `src/coord/coordinate.cpp:420-443` | Build one deck column on the global radial grid and slice by global index | +20 |
+| 2 | Lane 1 builder, `src/coord/coordinate.cpp:420-443` | Add lane 5’s FP64 radial recurrence at the shared builder entry, and slice one global deck column by index | +20 |
 | 3 | `src/coord/gnomonic_equiangle.cpp:530-600` | Use total density for kinetic metrics and pressure departures for pressure metrics | +40 |
 | 4 | `gnomonic_equiangle.cpp:97-166`, `:272-300`, `:339-366`; `src/layout/cubed_sphere_layout.cpp:161-193` | Precompute metrics and exchange matrices once in FP64 and give lane 2 their working-dtype copies | +45 |
 | 5 | `src/hydro/hydro_forward.cpp:787-828`; `src/hydro/sweep.cpp:228-307` | Exchange departure face rows with the shared cell reference on lateral faces | +25 |
@@ -1952,8 +2021,9 @@ axial-momentum option lists `off`, `transport` and `exact`.
 - **T3. Refusals.** Jiheng proposes adding cases to lane 1’s
   `test_reference_column` parametrization and checking the
   reason named in each setup refusal. Verify the actual
-  parametrization on lane 1’s pushed head and confirm the
-  S1/S4 scopes before fixing those rows.
+  parametrization on lane 1’s pushed head. Cover a one-cell
+  block with a larger global radial grid and both axial-momentum
+  modes under CANOE-85, with the named reason for each refusal.
 - **T4. Legacy parity.** Compare key-off outputs bitwise with
   pinned main on CPU, including the legacy anomaly path and
   spherical gravity work. Run the existing `cubed-sphere`
@@ -1967,14 +2037,14 @@ axial-momentum option lists `off`, `transport` and `exact`.
   pressure operators at zero departures. With the new key off,
   skip creating the new cache.
 
-#### L5.8 Dependencies and open interpretations
+#### L5.8 Dependencies and follow-ups
 
-- **Lane 1 (Xinyue).** Supply the global deck column and its C1
-  face pressures, total density for kinetic metrics, a matching
-  Riemann reference, and the #367 restart contract. Confirm the
-  public x1 face-pressure representation and shared refusal test
-  layout. CANOE-82 still covers whether the builder stores
-  face density.
+- **Lane 1 (Xinyue).** Supply the shared builder entry, total
+  density for kinetic metrics, Riemann reference interface and #367
+  restart contract. Lane 5 adds the global radial recurrence and
+  its C1 face pressures. Confirm the public x1 face-pressure
+  representation and shared refusal test layout. Apply A2’s
+  demand-build rule if a reader requires x1 face density.
 - **Lane 2 (Sihe).** Supply the cast-once metric and rotation
   cache, FP32 `kHydroState`, and the off-rest FP32 accuracy
   threshold. The accepted face-mass and energy flux conventions
@@ -1989,10 +2059,10 @@ axial-momentum option lists `off`, `transport` and `exact`.
 - **Lane 4.** Jiheng’s revised dry-sphere scope adds no lane 4
   dependency. Confirm the tracer reference and exchange policy
   with the separate lane 4 handoff.
-- **Cheng (CANOE-85).** Confirm whether the one-cell ruling
-  applies to every radial block and whether axial-momentum
-  refusal covers both `transport` and `exact` (L5.5).
-  [Open ruling task](https://fridica.atlassian.net/browse/CANOE-85)
+- **CANOE-85.** The per-block refusal and both axial-momentum
+  modes are settled (L5.5). The named diagnostics still need
+  verification in the lane 5 implementation.
+  [CANOE-85 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898630439)
 
 The admission, cache, test and dependency updates follow
 Jiheng’s attached revision 2, lines 68–167. These are source-based
@@ -2036,9 +2106,10 @@ come from the revision-1 standalone model.
   at setup, during phase calls, and after restart. Kintera #164 is
   READY. Bump SNAPy’s minimum version after the release carrying
   it, then validate SNAPy’s two CANOE-78 moist Gate 1 variants.
-- Retain the corrected enthalpy-departure split as lane 1’s
-  Gate 2 fallback if the stock energy rows show an energy-flux error.
-  Check any fallback through the Riemann and limiter paths.
+- Run Straka Gate 2 with the stock energy rows. If it shows an
+  energy-flux error, bring Cheng the measurements and line cost.
+  Count any approved enthalpy split against the roughly 2,000-line
+  campaign total and check it through the Riemann and limiter paths.
   Obtain Xinyue’s exact prototype commands and validate paired
   SNAPy accuracy and timings. Lane 1 plans ideal-gas admission
   on the pushed stage-path head. Gate 3 still needs that full
@@ -2046,15 +2117,15 @@ come from the revision-1 standalone model.
 - Reconcile the candidate thresholds with the missing original kickoff and
   campaign gate specifications. Confirm fixtures, norms, backend coverage
   and fallback limits. Gate 3's quotation is preserved in lane 2.
-- Confirm Jiheng’s interpretations of the per-block one-cell
-  radial refusal and the `transport`/`exact` scope with Cheng under CANOE-85.
-  Check the ruled spherical cache, gravity work and legacy
-  parity. Revisit axial-momentum support after #400 and track
-  any non-Cartesian key-off changes separately.
-- Await Cheng’s CANOE-82 builder rulings on cell pressure,
-  face density, moist potential temperature, mass fractions and
-  fallback line accounting. The stretched-grid pressure
-  finding remains unverified. [Open builder ruling](https://fridica.atlassian.net/browse/CANOE-82)
+- Verify the CANOE-85 per-block and axial-momentum refusal
+  diagnostics, spherical cache, gravity work and legacy parity.
+  Revisit axial-momentum support after #400 is settled under
+  CANOE-84. Track non-Cartesian key-off changes separately.
+- Verify CANOE-82’s face-mean closure and two-ulp bound, and
+  report the moist EOS pressure diagnostic on lane 1’s pushed
+  implementation. Agree and document the x1 interpolation when a
+  face reader needs it. Lane 5 owns the radial recurrence.
+  [Builder ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969)
 
 Lane reviewers can review their own sections in the draft PR. The
 three-signer gate applies before READY. Assembly still awaits the first
