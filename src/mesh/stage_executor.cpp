@@ -203,7 +203,10 @@ bool StageExecutor::user_forcing(int block) const {
 }
 
 bool StageExecutor::chemistry_slot(int block) const {
-  return block_at(block)->_chemistry != nullptr;
+  // a registered chemistry step, or sedimentation/subcycle (m6), which runs
+  // the split settling in this slot even without one
+  return block_at(block)->_chemistry != nullptr ||
+         block_at(block)->sed_subcycle();
 }
 
 int StageExecutor::schedule_signature(int block) const {
@@ -314,7 +317,10 @@ void StageExecutor::build_schedule(int block) const {
   if (chem) {
     chemistry.capturable = false;
     chemistry.eager_reason =
-        "a chemistry step is registered (eager FP64 kinetics, V3 C2)";
+        block_at(block)->_chemistry != nullptr
+            ? "a chemistry step is registered (eager FP64 kinetics, V3 C2)"
+            : "sedimentation/subcycle runs the split settling in the "
+              "chemistry slot (eager, host dt)";
   }
   chemistry.reads_host_dt = chem;
   chemistry.run = [this, block](Variables& vars, StageContext const& ctx) {

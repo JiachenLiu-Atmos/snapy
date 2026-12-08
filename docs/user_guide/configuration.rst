@@ -180,6 +180,7 @@ time-step bound, set an implicit scheme under ``integration``:
       implicit-directions: [1]    # optional: [1], [1, 2], [1, 3] or [1, 2, 3]
       implicit-theta: 0.55        # optional, (0, 1]: theta of the x2/x3 lines
       implicit-theta-x1: 1.0      # optional, (0, 1]: theta of the x1 column
+      implicit-stage-weights: [1., 0.25, 0.6666666666666666]  # optional: f_s per stage
 
 ``implicit-directions`` adds horizontal line corrections (ADI) after the x1 one,
 in every RK3 stage; a periodic line must lie in one block (it is solved
@@ -193,7 +194,45 @@ error and at least 0.5 amplitude kept per buoyancy period on every resolved bran
 against explicit RK3 at cfl 0.9). It is not enforced: ``max_time_step`` bounds the
 implicit directions by advection only, so the caller's dt sets C.
 
+``implicit-stage-weights`` sets the factor ``f_s`` of the operator dt in each
+stage, so stage ``s`` solves ``(I + theta f_s dt J) x = du``; it takes one value
+in (0, 1] per integrator stage. Without it ``f_s`` is the stage's ``w2`` for
+integrators of three or more stages (rk3: 1, 1/4, 2/3) and 1 otherwise, as
+before; spelling that rule out steps bit for bit like leaving the key out.
+
 See :class:`~snapy.ImplicitOptions` for what each key does.
+
+Chemistry and Sedimentation Substeps
+------------------------------------
+
+The chemistry step registered on a block (``MeshBlock.set_chemistry``) runs
+once per step at the step's dt, as the last operation of the last RK stage.
+Two opt-in keys substep it in that same slot:
+
+.. code-block:: yaml
+
+    chemistry:
+      dt_max: 0.6484149855907781  # optional, [s], >= 0; 0 (default) = off
+    sedimentation:
+      split: true                 # required by subcycle
+      subcycle: true              # optional, default false
+
+``chemistry.dt_max`` runs the chemistry step ``n = ceil(dt/dt_max - 1e-12)``
+times at ``dt/n`` instead of once at ``dt`` (for example ``n = 5`` and
+``dt/n = 0.5763688760806917`` s at ``dt = 2.881844380403458`` s,
+``dt_max = 0.6484149855907781`` s). With in-flux sedimentation (``split``
+false or absent) only the chemistry is substepped; settling stays in the RK
+stages.
+
+``sedimentation.subcycle`` needs ``sedimentation.split: true`` and is refused
+otherwise. The library then applies the split settling itself, interleaved
+with the chemistry step: ``n x (apply_sedimentation(u, dt/n); chemistry(dt/n))``
+with ``n`` from ``chemistry.dt_max`` (``n = 1`` if it is 0). The ghost cells are
+refilled once before the first substep. A driver must not also call
+``apply_sedimentation`` when ``subcycle`` is on.
+
+With neither key the step is unchanged. Both keys make the chemistry slot an
+eager segment (host dt) under ``integration.execution: cuda-graph``.
 
 Output Configuration
 --------------------

@@ -1401,8 +1401,23 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     // V3 C4: dt_corr and the posts' dt are StepDt; in a captured stage they
     // are the block's device dt (scaled on the device, bitwise the host
     // product), so the solve reads no host dt and a dt change replays
+    // integration/implicit-stage-weights replaces the built-in rule below
+    // with its own factor per stage; without it the rule is unchanged
     StepDt dt_corr = dt;
-    if (pmb->pintg->stages.size() >= 3) {
+    auto const& stage_weights = options->icorr()->stage_weights();
+    if (!stage_weights.empty()) {
+      TORCH_CHECK(stage_weights.size() == pmb->pintg->stages.size(),
+                  "[Hydro] integration/implicit-stage-weights has ",
+                  stage_weights.size(), " weights for an integrator of ",
+                  pmb->pintg->stages.size(), " stages");
+      if (rk_stage >= 0 && rk_stage < static_cast<int>(stage_weights.size()))
+        dt_corr = dt.scaled(stage_weights[rk_stage]);
+      else
+        TORCH_WARN_ONCE(
+            "[Hydro] rk_stage was not published before the implicit "
+            "correction, so integration/implicit-stage-weights is not "
+            "applied and it runs with the FULL dt.");
+    } else if (pmb->pintg->stages.size() >= 3) {
       if (rk_stage >= 0 && rk_stage < pmb->pintg->stages.size()) {
         dt_corr = dt.scaled(pmb->pintg->stages[rk_stage].wght2());
       } else {

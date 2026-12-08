@@ -67,6 +67,8 @@ set_tests_properties(test_vic_directions.${buildl} PROPERTIES LABELS "implicit")
 setup_test(test_vic_cyclic)
 setup_test(test_vic_theta)
 setup_test(test_sed_split)
+setup_test(test_m6_subcycle)
+setup_test(test_implicit_stage_weights)
 set_tests_properties(test_vic_theta.${buildl} PROPERTIES LABELS "implicit")
 set_tests_properties(test_vic_cyclic.${buildl} PROPERTIES LABELS "implicit")
 set_tests_properties(test_eb_geometry.${buildl} test_weighted_srd.${buildl}

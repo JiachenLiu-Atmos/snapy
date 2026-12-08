@@ -111,6 +111,18 @@ class ImplicitOptions:
     @overload
     def theta_x1(self, value: float) -> "ImplicitOptions": ...
 
+    @overload
+    def stage_weights(self) -> list[float]:
+        """Per-stage factor f_s of the correction's operator dt
+        (integration/implicit-stage-weights): stage s solves
+        (I + theta f_s dt J) x = du. One value in (0, 1] per integrator
+        stage. Empty (default): f_s = w2 of the stage for 3+ stage
+        integrators, 1 otherwise."""
+        ...
+
+    @overload
+    def stage_weights(self, value: list[float]) -> "ImplicitOptions": ...
+
 class ImplicitHydro:
     """
     Implicit hydrodynamics solver.
