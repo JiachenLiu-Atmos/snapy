@@ -52,8 +52,8 @@ sedimentation off. [Cheng’s kickoff ruling nhz-20261208-1150-2](https://app.sl
 FP64 reference master to assemble FP64 totals and call the existing
 FP64 phase solve once per timestep after the last RK stage. Subtract
 the cached reference increment in FP64 and cast the species
-increments once. The round-one SNAPy caller applies those increments
-directly (see the inactive-cell caveat in §3.4a). Equilibrate the
+increments once. Under option (b), the SNAPy caller skips exact-zero
+increments and writes NaNs (Kintera §3.4a). Equilibrate the
 reference once at setup
 with the same solve and refuse a column whose own post-equilibration
 increment exceeds the setup refusal bound. Sihe’s proposed normalized
@@ -91,6 +91,30 @@ Refuse both `transport` and `exact` axial-momentum modes until
 [#400](https://github.com/chengcli/snapy/issues/400) is settled
 under [CANOE-84](https://fridica.atlassian.net/browse/CANOE-84).
 [Cheng’s CANOE-85 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898630439)
+
+**CANOE-90 (Q0 A).** Keep the physical bottom sealed for settling
+in round one with `dynamics.perturbation` on or off. Round one
+adds no sink key. Use a sealed deck with nonzero internal settling
+for the budget row. Moist Gate 1 keeps the CANOE-78 conditions.
+Lane 3 can proceed. File the surface-sink follow-up after its SNAPy
+PR merges and start from Zoey’s §3.3b.
+
+**Moist Gate 1 write-back, option (b).** Keep the gate bitwise.
+Skip exact-zero species increments and write NaN increments.
+The SNAPy lane 3 test must show a stored −0.0 survives a full
+step in an unchanged cell. Take the Kintera release carrying
+#165 as SNAPy’s dependency floor.
+
+**Campaign counting rule.** Count net lines under `src/`, additions
+minus removals against each lane’s base, excluding blank lines,
+comment-only lines, tests and docs. Each PR body includes the count
+and the command that produced it. The campaign roll-up applies the
+same rule against the 2,000-line budget.
+
+Cheng’s three rulings are recorded in Slack event `Ev0CQUDB1VC1`
+(21:09 EST, 2026-12-08).
+[CANOE-90](https://fridica.atlassian.net/browse/CANOE-90) ·
+[Sihe’s rev 3 write-back record](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L60-L72) · [Sihe’s rev 3 counting record](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L106-L122)
 
 ## Common conservative form
 
@@ -258,7 +282,7 @@ accumulation are FP64 even when its face solve is FP32.
 | EOS, reconstruction, face state and explicit Riemann arithmetic | FP32 increments and working coefficients | Preserve pressure, density and temperature increments through all cancellation-sensitive operations. Use the split physical totals for speeds, energy and guard decisions. |
 | Final face flux, volume update and discrete gravity work | FP32 hot path | Publish one rounded flux for a shared face. Use the same accepted mass transfer for density and work and cast geometry differences only after forming them. |
 | Explicit-stage positivity decisions | FP32 increment and reference-margin comparisons | Record ambiguous decisions and any precision escalation separately. Cheng to rule on the allowed guard and fallback boundary. Near-zero physical species require an absolute scale as well as relative error. |
-| Round 1 moist phase adjustment (CANOE-79) | FP64 totals, solve, and cached-increment subtraction | Pass the FP64 reference master and call the existing UV solver once per step after the last stage. Cast the returned increments once and apply them directly in round one. Pre-equilibrate the reference at setup and validate its cached increment. |
+| Round 1 moist phase adjustment (CANOE-79) | FP64 totals, solve, and cached-increment subtraction | Pass the FP64 reference master and call the existing UV solver once per step after the last stage. Cast the returned increments once, skip exact-zero updates and write NaNs. Pre-equilibrate the reference at setup and validate its cached increment. |
 | Implicit correction, forcing, other chemistry and restart I/O | Existing interface dtypes pending each applicable scope ruling | Use #367 metadata for the saved FP64 column and stored departures. Describe other adapters and report any per-stage widening. Existing readers may need physical totals, including energy and pressure. |
 | Diagnostics, reference comparison and global conservation reductions | FP64 | Sum cell-volume-weighted increments and explicitly signed flux/source terms from the same accepted states. Report kernel dtype traces and fallback counts independently. |
 
@@ -304,11 +328,11 @@ predeclared scale for rows with zero inventory.
 | Proposed gate | Acceptance to take to Cheng |
 | --- | --- |
 | Dry Cartesian Gate 1 | On a discrete-compatible, representable rest deck with no active physical sources other than gravity, require exactly zero face mass and stored momentum/perturbation increments at each explicit stage for LMARS and HLLC. Exercise both uniform and stretched grids for 100 steps. On a deliberately imbalanced deck, require the first-stage force to retain its sign and match the independently assembled signed reference residual within the local kernel budget. |
-| Moist Gate 1 | Require a condensate-free reference or sedimentation off. Under CANOE-79 option A with closure (ii), a discretely balanced reference with zero departures must give exact-zero tendencies and phase increments. The SNAPy CPU/CUDA full-step check is pending. See SNAPy §3.6. |
+| Moist Gate 1 | Require a condensate-free reference or sedimentation off. With CANOE-79 option A and closure (ii), require exact-zero tendencies and phase increments and bitwise preservation of stored rows after a full step, including a stored −0.0 in an unchanged cell. The SNAPy CPU/CUDA check is pending. See SNAPy §3.6. |
 | Kintera READY | Alongside the increment test, require the exact moist-reference rest test on CPU and CUDA in both FP32 and FP64 working dtypes. This tests closure (ii)’s returned species increments. SNAPy’s full-step check also covers transport, fallout and write-back. |
 | Local EOS and face kernels | Against FP64 on identical split inputs, require per-row absolute error at most $64u_{32}$ times the chosen kernel scale on well-conditioned cases, plus the propagated input/reference error. Sweep relative increments from $10^{-8}$ to $10^{-2}$ and include zero, both signs, and pressure increments below one total-state ulp. Use separate expected decisions for floor, near-phase-boundary and fallback cases. |
 | Dry moving flow and closed-domain budgets | Use a gravity-wave or acoustic deck with a fixed analysis window. Propose relative $L_2$ error $\le 2\times10^{-4}$ and normalized $L_\infty$ error $\le 10^{-3}$ for scored perturbations versus FP64. Propose normalized mass and gas-plus-potential energy residuals $\le 10^{-6}$ for one accepted step and $\le 10^{-5}$ over 100 steps. Include flux through any open boundary in the residual. |
-| Moist Bryan and constituent conservation | Exercise phase change, limiter activation and at least one nonzero settling case. Require finite state, admissible total species and heat capacity in every accepted stage, no unreported fallback, and constituent family and energy budget residuals $\le 2\times10^{-4}$ over a proposed 1000-step window. Score temperature, vertical velocity, vapor, and condensate against paired FP64 with per-field normalized $L_2\le10^{-3}$ outside guard transitions. Report phase/limiter events and guarded-cell errors separately. Final deck, window and tolerances need lane-3 review. |
+| Moist Bryan and constituent conservation | Exercise phase change, limiter activation and at least one sealed-bottom deck with nonzero internal settling. Require finite state, admissible total species and heat capacity in every accepted stage, no unreported fallback, and constituent family and energy budget residuals $\le 2\times10^{-4}$ over a proposed 1000-step window. Score temperature, vertical velocity, vapor, and condensate against paired FP64 with per-field normalized $L_2\le10^{-3}$ outside guard transitions. Report phase/limiter events and guarded-cell errors separately. Final deck, window and tolerances need lane-3 review. |
 | Panel seams and retained paths | Require a single accepted face transfer in a common basis and opposite signed mass and energy changes across a seam. Compare closed-sphere mass and energy to the same normalized 100-step budget and score rest and a moving case against paired FP64. Record a within-backend bitwise comparison of old/default results using their existing precision. Lane 5 to supply the geometry-aware pressure and momentum metrics and any curved-grid corrections. |
 | Dtype and performance | Require a dtype trace of state, EOS, reconstruction, face solve, flux, and RK storage, with counts and reasons for every wider fallback. Record synchronized, warmed CUDA timing and memory for both paths on the same deck and device. Lane 2 carries the reported Gate 3 target and pairing. The remaining campaign gates and results are pending. |
 
@@ -581,7 +605,10 @@ SNAPy Gate 2 remains pending.
 
 #### L1.9 Implementation plan and line budget (700 net src lines)
 
-Xinyue estimates these net source lines from the baseline read.
+Xinyue’s baseline-read numbers are estimates under the
+campaign’s net `src/` convention. Count additions minus removals
+against the lane base, excluding blank lines, comment-only lines,
+tests and docs. Put the count and command in the PR body.
 CANOE-82 A5 assigns lane 1’s 700 lines to the stock energy rows.
 The split is unbooked under this lane budget. Lane 5 owns the
 radial recurrence at the shared entry.
@@ -668,7 +695,8 @@ SNAPy Gate 2 is still pending.
 *Author: Sihe. Reviewers: Zoey (CUDA), Linfeng, and Tianhao (independent
 timing).* This is a source-based design proposal. The only lane 2 timing
 reported so far is the preliminary FP64 denominator below. The proposed
-change stacks on lane 1 and has a 300-net-source-line budget.
+change stacks on lane 1 and has a 300-net-`src/`-line budget under
+the campaign counting rule.
 [Sihe’s pinned lane 2 draft](https://github.com/cshsgy/snapy/blob/11eb56d9537945f2eb29aa405ebcb95bc4fce9a3/docs/derivations/perturbation-form-lane2-section.md)
 
 #### L2.1 Precision policy and reference cache
@@ -948,7 +976,10 @@ checks and the key-off PR-body measurement are listed in L2.3.
 
 #### L2.7 Estimated code budget and dependencies
 
-Sihe estimates 175 net source lines of the 300 budget. The estimate
+Sihe estimates 175 net `src/` lines of the 300-line budget.
+Count additions minus removals against the lane base, excluding
+blank lines, comment-only lines, tests and docs. The PR body
+includes the count and command. The estimate
 covers policy rows (25), graph admission (15), fused float RK (15),
 reference cache (35), dtype plumbing (40), restart (30) and debug
 assertions (15). Sihe’s §2.9 lists the two retained tests and the
@@ -983,7 +1014,7 @@ estimates and proposed interfaces await validation and ruling.
 
 *Author: Sihe. The pinned CANOE-79 handoff includes the revised
 setup refusal proposal and the corrected CPU FP64 measurements.*
-[Sihe’s pinned Markdown](https://github.com/cshsgy/snapy/blob/ad84d9f65f74c57b46c94883ac67147718a69bf6/docs/derivations/perturbation-form-kintera-section.md)
+[Sihe’s pinned Markdown](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md)
 
 ##### Kintera 3.1 Rows and the energy that is stored
 
@@ -1045,16 +1076,15 @@ departures to FP64 and forms the physical totals in FP64. Call
 the existing FP64 `equilibrate_uv` once per timestep after the
 last RK stage. Form the raw species increments and subtract the
 cached reference increments in FP64. Cast the returned increments
-once to the working dtype. The round-one caller applies the
-returned increment directly, with exact-zero increments at rest
-and the inactive-cell caveat in §3.4a. Dry air, total mass, momentum and
+once to the working dtype. The round-one caller uses option
+(b) for exact-zero skipping and NaN write-back (§3.4a). Dry air, total mass, momentum and
 energy retain the phase adjustment’s existing conservation
 contract.
 
 **Option B** is the FP32 departure-form follow-up after round 1.
 Zoey’s derivation in SNAPy §3.2 is the specification.
 [Cheng’s ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796752632487159) ·
-[Sihe’s revision 3, §3.4a](https://github.com/cshsgy/snapy/blob/ad84d9f65f74c57b46c94883ac67147718a69bf6/docs/derivations/perturbation-form-kintera-section.md#L60-L71) ·
+[Sihe’s revision 3, §3.4a](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L60-L72) ·
 [Existing final-stage phase entry](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/mesh/meshblock_advance.cpp#L401-L443)
 
 ##### Kintera 3.4a Reference setup and exact rest (CANOE-79)
@@ -1085,15 +1115,19 @@ moist rest remains a separate check.
 [Xinyue’s measurements and the FP64-master agreement, as reported by Sihe](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573)
 
 **Setup refusal and first-call backstop.** Validate the finalized
-reference and its raw FP64 species increment before timestepping.
-Use the same solver, configuration and backend arithmetic as the
-post-stage call. Reject a value above the bound and name the
-offending level or cell, the measured value and the bound.
-Sihe’s Kintera handoff also puts a backstop in the first
-`forward_increments` call for a reference. That check protects the
-Kintera entry point if SNAPy did not validate the reference at setup.
-Confirm where the same computed increment can be handed off and
-reused so validation and cache creation agree.
+FP64 reference before timestepping. At the merged #165 revision,
+`equilibrate_reference` checks dtype and shape. On a cache miss,
+`forward_increments` checks the maximum of
+$|\Delta\rho_{i,h}|/\rho_h$ across the column and reports that maximum
+and the bound on refusal. The lane 1 handoff calls
+`forward_increments` at setup with the same FP64 rows as the
+post-stage call, zero departures and `warm_start=false`, to fill
+the process-local cache outside capture. On restart restore the saved
+equilibrated FP64 column and prepare the cache again. Verify the actual
+SNAPy handoff and restart path.
+[Merged refusal and cache](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L360-L392) ·
+[Merged equilibration entry](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L415-L430) ·
+[Sihe’s rev 3 setup and restart handoff](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L96-L104)
 
 **Closure (ii) is the round 1 default.** Cache the accepted raw
 FP64 reference increment per cell and subtract it in FP64 from
@@ -1130,7 +1164,7 @@ would be about 40 times the measured maximum after equilibration
 on these inputs. The larger proposal would also admit the
 analytically saturated input in this case. Keep the builder’s
 one-time equilibration as required by CANOE-79.
-[Sihe’s corrected §3.4a](https://github.com/cshsgy/snapy/blob/ad84d9f65f74c57b46c94883ac67147718a69bf6/docs/derivations/perturbation-form-kintera-section.md#L60-L71) ·
+[Sihe’s corrected §3.4a](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L60-L72) ·
 [Sihe’s measurement report](https://app.slack.com/archives/C0C2D3PCW20/p1796754869269659)
 
 The criterion uses total density, so a trace row at
@@ -1141,21 +1175,32 @@ second-solve results cover raw drift for the two columns above.
 Section 3.7 records the subsequent CPU/CUDA READY checks.
 [Partition energy tolerance](https://github.com/chengcli/kintera/blob/e34f5753240764f131619a274ce82ebf84090825/src/thermo/equilibrate_uv.h#L154-L172)
 
-**Inactive-cell write-back.** Away from rest, the pinned
-`forward_increments` implementation reconstructs
-`yfrac_after * rho` and subtracts the original species rows.
-Reviewers observed residuals of ±1 FP64 ulp of the vapor row in
-inactive cells. The round-one SNAPy caller will apply the returned
-increment unconditionally. At the reference itself, closure (ii)
-returns exact zero on the tested cases. Sihe records a planned
-Kintera follow-up to form `(yfrac_after - yfrac_before) * rho`
-for exact-zero inactive increments, key the cache on solver mode,
-and correct the header comment that calls the first adjustment
-fixed-point noise.
-[Pinned conversion and subtraction](https://github.com/cshsgy/kintera-270/blob/78ae1ce4184c202f958dafdec9c6daede63c9d9e/src/thermo/thermo_y.cpp#L350-L384) ·
-[Jiheng’s source and CPU review](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247028280) ·
-[Zoey’s CPU/CUDA review](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247024944) ·
-[Round-one handoff and follow-up](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573)
+**Merged #165 and option (b) write-back.** Kintera #165 merged
+as `134aabb906651e0d509b3d9af4860529a8809f69`. It forms
+$(y_{\rm after}-y_{\rm before})\rho$ in FP64 and subtracts the
+cached reference increment. It returns exact zeros for the whole
+cell when all species increments are within
+$4096\,\epsilon_{64}\rho$, preserving mass neutrality of a flushed
+cell. A real transfer that small is deferred while the departure
+stays in the stored rows. The per-cell flush keeps a NaN increment.
+The cache matches the reference by value, with solve mode, species
+thermodynamics and `uv_solver`, `ftol` and `max_iter`
+in its key.
+
+SNAPy skips every exact-zero returned increment, including signed
+zeros, and writes any NaN increment. An all-zero cell therefore
+has no writes. Moist Gate 1 compares the stored rows bitwise.
+Zoey’s SNAPy PR must test a stored −0.0 through one full step in an
+unchanged cell. Kintera closure (ii) and its exact-rest return test
+stay as ruled. This call-site rule takes effect with the release
+carrying #165 as SNAPy’s dependency floor (§3.7).
+[Merged increment and flush](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L349-L412) ·
+[Sihe’s rev 3 option (b)](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L60-L72)
+
+For the deferred §3.3b only, the proposed rest clause is:
+“The rest claim assumes zero reference mass flux and zero
+reference settling through every open sink face.” Round one
+has a sealed bottom.
 
 ##### Kintera 3.5 Solve-dtype tolerance
 
@@ -1168,7 +1213,7 @@ the KKT log-svp comparison from the partition energy stopping
 test and the KKT caloric iteration. Those use separate residuals.
 The caloric stopping rule is the maximum of `1e-4 K` and
 `8 ε_solve T`, with the latter about `2.8e-4 K` at 290 K in FP32.
-[Sihe’s revised tolerance notes](https://github.com/cshsgy/snapy/blob/ad84d9f65f74c57b46c94883ac67147718a69bf6/docs/derivations/perturbation-form-kintera-section.md#L73-L77) ·
+[Sihe’s revised tolerance notes](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L74-L78) ·
 [Deck tolerance](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/examples/bryan.yaml#L33-L40) ·
 [Existing KKT phase selection](https://github.com/chengcli/kintera/blob/e34f5753240764f131619a274ce82ebf84090825/src/thermo/equilibrate_uv.h#L452-L482) ·
 [Caloric stopping rule](https://github.com/chengcli/kintera/blob/e34f5753240764f131619a274ce82ebf84090825/src/thermo/equilibrate_uv.h#L558-L567)
@@ -1191,7 +1236,7 @@ the kinetic energy is about 50 J/m³. Multiplying by FP32 machine epsilon
 gives about 6e-6 J/m³, or about 2e-6 Pa in the stated pressure scaling.
 Sihe proposes using Zoey’s roughly 3e-4 Pa per-stage figure as a working
 scale. The complete stage bound remains unvalidated.
-[Revised error estimate](https://github.com/cshsgy/snapy/blob/ad84d9f65f74c57b46c94883ac67147718a69bf6/docs/derivations/perturbation-form-kintera-section.md#L86-L93)
+[Revised error estimate](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L87-L94)
 
 For comparison, the pinned anomaly perturbation path already uses the split helper in FP64 and casts p′ at the end. A naive FP32 total-pressure difference would incur an error of order ε₃₂·p_h, about 0.01 Pa at the stated reference pressure. [Existing split pressure result](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/eos/ideal_moist.cpp#L123-L161)
 
@@ -1202,9 +1247,19 @@ READY at `78ae1ce4184c202f958dafdec9c6daede63c9d9e`, based on
 `e34f5753240764f131619a274ce82ebf84090825`. CI run
 [48128602014](https://github.com/chengcli/kintera/actions/runs/48128602014)
 was green. All three approvals are on that head: Jiheng (CPU),
-Zoey (CPU and CUDA on RTX 5090) and Xinyue (CUDA). #164 was open
-at that head when checked. The SNAPy minimum-version bump waits
-for the release carrying #164.
+Zoey (CPU and CUDA on RTX 5090) and Xinyue (CUDA). #164 later
+merged as `ece88148dad8b910f2ed090a70899e446b42bb52`
+and #165 as `134aabb906651e0d509b3d9af4860529a8809f69`.
+The verified `v2.6.16` tag resolves to
+`e34f5753240764f131619a274ce82ebf84090825`, before both merges.
+No release carrying #165 has been verified for this update.
+Under CANOE-89, lane 1 raises SNAPy’s Kintera floor to the release
+carrying #165 when it is available. Rebuild SNAPy consumers against
+that release or the pinned source containing #165 because the
+private Kintera layout changed.
+[Kintera #165](https://github.com/chengcli/kintera/pull/165) ·
+[Verified v2.6.16 tag](https://github.com/chengcli/kintera/tree/v2.6.16) ·
+[Sihe’s rev 3 release handoff](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L126-L129)
 [Jiheng’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247028280) ·
 [Zoey’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247024944) ·
 [Xinyue’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247077801) ·
@@ -1242,17 +1297,28 @@ accepted settling budget. The SNAPy results remain pending.
 [Sihe’s ruling summary](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573) ·
 [Cheng’s CANOE-79 READY rule](https://app.slack.com/archives/C0C2D3PCW20/p1796752632487159)
 
-##### Kintera 3.8 Line budget (net source lines, kintera, ≤ 150)
+##### Kintera 3.8 Line budget (150 net src lines)
 
-Sihe reported +135 source and binding lines across four files
-and +197 test lines in one file for the pre-format candidate.
-The verified diff at the READY head over
-`e34f5753240764f131619a274ce82ebf84090825` has +137 source
-and binding lines across four files and +196 test lines in one
-file. The source and binding count is within the 150-line budget.
-[Sihe’s candidate totals](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573) ·
-[READY diff](https://github.com/chengcli/kintera/pull/164/files) ·
-[Reviewed formatting delta](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247077801)
+The campaign rule counts only net `src/` lines after removing
+blank and comment-only lines from the additions and removals
+against each lane base. The PR body includes its count and command.
+
+| Change | Pinned base and head | Added | Removed | Net src |
+| --- | --- | ---: | ---: | ---: |
+| #164 merged | `e34f5753240764f131619a274ce82ebf84090825` → `ece88148dad8b910f2ed090a70899e446b42bb52` | 78 | 0 | +78 |
+| #165 merged | `ece88148dad8b910f2ed090a70899e446b42bb52` → `134aabb906651e0d509b3d9af4860529a8809f69` | 25 | 11 | +14 |
+| **Merged subtotal** | | 103 | 11 | **+92** |
+
+Start with `git diff -U0 <lane-base>..<head> -- src/` and count
+added and removed code lines separately, skipping diff headers,
+blank lines and comment-only lines. Sihe’s rev 3 records the
+filter for these C++ diffs. The earlier +137 source and binding
+lines and +196 test lines describe the unfiltered #164 READY diff.
+They do not enter the campaign tally. The separate cache follow-up
+is outside the merged subtotal.
+[Sihe’s rev 3 counting record](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L106-L122) ·
+[#164 merge diff](https://github.com/chengcli/kintera/commit/ece88148dad8b910f2ed090a70899e446b42bb52) ·
+[#165 merge diff](https://github.com/chengcli/kintera/commit/134aabb906651e0d509b3d9af4860529a8809f69)
 
 CANOE-73 uses separate entry points
 (`eval_const_cv_temperature_delta`, `forward_increments`
@@ -1373,9 +1439,9 @@ Kintera option A with closure (ii). The existing FP64 solve runs
 once per timestep after the last RK stage. The call forms the
 totals in FP64, subtracts the cached reference increment in FP64,
 and casts the returned species increments once. SNAPy passes the
-FP64 reference master each step and applies the returned increments
-directly in round one. The builder’s one-time equilibration, setup
-refusal, and inactive-cell caveat are described in Kintera §3.4a.
+FP64 reference master each step. Option (b) skips exact-zero
+increments, writes NaNs and preserves the bits of unchanged rows.
+The builder’s equilibration and setup refusal are in Kintera §3.4a.
 The pinned baseline already gates its phase call on the final
 stage and writes back species after the solve. The new mode
 adds the increment and cache contract rather than writing
@@ -1454,6 +1520,98 @@ rest deck with condensate and active fallout is outside Gate 1.
 [Settling row registration](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/sedimentation/sed_hydro.cpp#L127-L150) ·
 [Accepted mass flux for gravity work](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/hydro/hydro_forward.cpp#L1210-L1237)
 
+##### SNAPy 3.3b Surface sink (CANOE-90)
+
+*Zoey’s starting design, adapted from Sihe’s draft. Source
+read at the pinned SNAPy main. No sink implementation or run is
+reported here.*
+
+**Q0 A for round one.** The bottom remains sealed for settling
+with `dynamics.perturbation` on or off, and round one introduces
+no sink key. Stock settling seals the physical lower face and
+closed embedded-boundary faces. Internal settling can still carry
+condensate into the lowest fluid cell. The round-one budget row
+therefore uses a sealed-bottom deck with nonzero settling inside
+the column. Moist Gate 1 keeps the existing condensate-free or
+sedimentation-off condition. Lane 3 can proceed while the sink
+is deferred.
+[CANOE-90](https://fridica.atlassian.net/browse/CANOE-90) ·
+[Physical boundary index](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/sedimentation/sed_hydro.cpp#L45-L53) ·
+[Boundary seals](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/sedimentation/sed_hydro_impl.h#L103-L125)
+
+**Follow-up after the lane 3 SNAPy PR merges.** File the issue
+then, with Zoey’s design as its starting point. Keep Q1 B, Q2 A,
+Q3 A and Q4 A as that follow-up’s design choices. They describe
+the future opt-in sink. The following checks and thresholds are
+proposed for review before runs.
+
+| Question | Follow-up design |
+| --- | --- |
+| Q1 B | Drain condensate through the physical bottom face using the CANOE-78 upwind-cell total. Apply the transfer to its stored departure and accumulate mass leaving each column in kg per m² horizontal. Include it as a signed boundary term in the budget. |
+| Q2 A | Use the bottom-face settling flux kept in the register **after step 4.C**. Require 4.C for sink admission and test the refusal when it is absent. The later conserved limiter retains its usual role on cell totals. |
+| Q3 A | The accepted settling species mass, momentum and nonpotential energy leave together. Include the accepted settling mass once in face-mass gravity work so its potential-energy boundary contribution leaves once. |
+| Q4 A | Post the sink at step 4 for VIC schemes 1 and 9. Both step-7 corrections see the drained cell. Verify that neither correction overwrites the accepted settling entry. |
+
+Limit the planned wall adjustment to the sink’s settling
+contribution at the physical lower x1 face. The register applies
+prescribed wall rows after the settling post and again later in
+the stage. Unsealing the kernel alone would leave those wall
+writes in place. The follow-up needs a specific sink prescription
+that preserves the accepted settling rows through the wall
+applications, including the post-VIC application, while retaining
+the gas-wall behavior. Test nonzero bottom step-field flux with
+the sink on and bitwise-zero sealed flux with it off. Keep the
+closed EB face sealed in round one. Terrain diagnostics need a
+separate boundary budget term before any terrain sink.
+[Settling post and 4.C](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/hydro/hydro_forward.cpp#L660-L666) ·
+[Flux-positivity inputs](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/hydro/hydro_forward.cpp#L951-L961) ·
+[Prescribed wall rows](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/hydro/flux_register.cpp#L761-L784) ·
+[Wall registration](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/layout/seam_register.cpp#L238-L265) ·
+[Accepted face-mass work](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/hydro/hydro_forward.cpp#L1210-L1224) ·
+[VIC schemes](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/implicit/implicit_hydro.cpp#L96-L109) ·
+[VIC and wall reapplication](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/hydro/hydro_forward.cpp#L1342-L1362)
+
+Use a restartable per-column FP64 diagnostic rather than an RK
+state row. Add the accepted step-field outward flux in
+`observe()` once per accepted step. Rejected attempts contribute
+nothing. Save and reload the accumulator alongside the budget carry.
+Use the same accepted face transfer for the diagnostic, the signed
+budget term and face work.
+[Accepted-step observation](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/mesh/meshblock_redo.cpp#L98-L102) ·
+[Budget restart carry](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/output/restart.cpp#L380-L388) ·
+[Boundary budget and EB wall impulse](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/src/diagnostics/budget.cpp#L85-L151)
+
+**Acceptance to predeclare.** Pin the deck, reference, grid, time
+step, dtype and backend. For the budget test, use 1,000 accepted
+steps and record the physical start and end times. Use FP64 sums
+and score the absolute change in inventory plus outward boundary
+transfer minus integrated sources. Normalize water by the initial
+total water inventory and energy by the magnitude of the initial
+total gas-plus-potential energy, with a positive physical scale
+declared before the run if the initial inventory is zero. Use the
+same energy quadrature throughout. The proposed bands are water
+at most 1e-12 (P64) and 1e-7 (P32), and energy at most 2e-4.
+The round-one sealed-deck row uses zero bottom transfer with
+nonzero settling between cells.
+
+1. Check key-off byte parity against the pinned main on CPU and
+   CUDA. For open-bottom rest, apply the unchanged CANOE-78
+   conditions and option (b) on CPU and CUDA in both dtypes.
+   Include a restart and check that the Stokes path stays finite
+   for the condensate-free reference. The proposed §3.4a sentence
+   for an open sink is: “The rest claim assumes zero reference
+   mass flux and zero reference settling through every open sink
+   face.”
+2. Tianhao’s ground-precipitation observable is kg per m² of
+   horizontal area, per column. Use the flat accumulator and
+   diagnose terrain deposition at the closed EB face. A
+   grid-aligned raised floor should match the flat column to
+   round-off as a proposed comparison.
+3. Tianhao’s restart observable is a split-restart run bitwise
+   equal to a straight run, including the FP64 accumulator.
+   Force a retry and verify it adds nothing.
+[Raised-floor comparison precedent](https://github.com/chengcli/snapy/blob/ea56105f6930df3d9e5b3517295a1dbb56a229cc/tests/test_eb_sedimentation.py#L119-L131)
+
 ##### SNAPy 3.4 Conserved limiter and floors on totals formed from perturbation rows
 
 **At S.** With `totals=false` and a reference, the floors on IDN and IPR act in anomaly space. The encoder `floor_row_` clamps at floor − ref. For FP32 it uses `float_anomaly_floor`, which rounds upward and leaves inactive cells' bits untouched (`S:src/eos/equation_of_state.cpp:41-70, 320-364`). The species repairs (cloud deficit borrowed from the parent vapour, `:367-398`; `fix_vapor` column repair, `:400-467`; the repair mark, `:472-477`) read and write the species rows **as totals**. That is correct today only because those rows are totals.
@@ -1484,7 +1642,7 @@ Lane 4's tracer positivity limiter needs the same "total in FP64 where active, w
 | thermal0, gas0, cv0, p0, T0 | derived FP64 | T_w, cast once, cached | today recomputed per call (`S:src/eos/ideal_moist.cpp:130-157`) |
 | dthermal, dgas, dcv, p′, T′ | n/a | T_w | today FP64 (`:90`) |
 | S_h, ln ρ_sat,h | FP64 (kintera `prepare`) | T_w, cast once | option B |
-| saturation increments, round 1 | FP64 master and FP64 reference-increment cache | FP64 totals, solve and subtraction; cast once to T_w | closure (ii); apply returned increments directly |
+| saturation increments, round 1 | FP64 master and FP64 reference-increment cache | FP64 totals, solve and subtraction; cast once to T_w | closure (ii); skip exact-zero increments and write NaNs |
 | limiter and repair totals | n/a | FP64 (FP32 state) / T_w (FP64 state) | read only, masked write-back |
 | settling flux | n/a | face dtype (`S:src/hydro/hydro_forward.cpp:663`) | `kFlux` row, `S:src/mesh/precision_policy.hpp:42` |
 | face gravity work | geometry FP64 | T_w after the difference | `S:src/hydro/gravity_work.hpp:22-25` |
@@ -1523,10 +1681,12 @@ tendencies and phase increments with either a condensate-free
 reference or sedimentation off. Zoey plans two SNAPy variants:
 a condensate-free reference with fallout enabled, and a
 condensate-bearing reference with sedimentation disabled. Each
-checks that the stored FP32 rows are bitwise unchanged after one
-full RK3 step on CPU and CUDA with CANOE-79 option A and
-closure (ii). The pinned Bryan
-deck has fallout disabled, so it meets the fallout condition.
+checks that the stored rows are bitwise unchanged after one full
+RK3 step on CPU and CUDA in FP32 and FP64 with CANOE-79 option A,
+closure (ii) and the option (b) write-back. Include an unchanged
+cell with a stored −0.0 and compare its bits after the step. The
+pinned Bryan deck has fallout disabled, so it meets the fallout
+condition.
 The SNAPy Gate 1 tests remain pending.
 [Cheng’s moist Gate 1 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796748820389579) ·
 [Zoey’s planned verification](https://app.slack.com/archives/C0C2D3PCW20/p1796748842144469) ·
@@ -1540,19 +1700,22 @@ Rationale for the bands **[hypothesis]**
 
 ##### SNAPy 3.7 Files, net src lines, dependencies
 
-All files are under S `src/`. Counts are net added lines and are **estimates** from this read.
+These **estimates** cover net `src/` lines, additions minus
+removals against the lane base, excluding blank lines, comment-only
+lines, tests and docs. The PR body includes the count and command.
+The deferred sink is outside the round-one lane budget.
 
 | file | change | est. net |
 |---|---|---|
 | `src/eos/ideal_moist.cpp`, `.hpp` | species departures in `perturbations()`, cached statics in T_w, T′, struct field | +35 |
 | `src/hydro/hydro.cpp`, `.hpp` | species rows in `sub_/add_reference_`, `total_u` under the key (shared with lane 1, which may own the edit) | +20 |
 | `src/eos/equation_of_state.cpp` | species totals for KE, `UT->I`, cloud deficit, `fix_vapor` and masked write-back (§3.4) | +55 |
-| `src/mesh/meshblock_advance.cpp` | call option A with the FP64 master after the last RK stage and apply the returned increments | +30 |
+| `src/mesh/meshblock_advance.cpp` | call option A with the FP64 master after the last RK stage; skip exact-zero increments and write NaNs | +30 |
 | `src/mesh/meshblock.cpp` | `prepare_thermo` dtype choice under the key; reference for the moist rest/Bryan environment hook (lane 1's builder) | +15 |
 | `src/sedimentation/*`, `src/hydro/hydro_forward.cpp` | upwind-cell condensate totals feed round 1 fallout; accepted settling mass enters face-mass work once (§3.3a) | +20 |
 | **total** | | **≈ 175 (range 145–215)**, under the 300 budget |
 
-Not counted (tests, examples, docs): a Bryan perturbation deck and test script, the moist rest test, the T′ and p′ identity test, and limiter masked-write tests. kintera lines are Sihe's and count against the 2,000 total, not against lane 3's 300.
+Not counted (tests, examples, docs): a Bryan perturbation deck and test script, the moist rest test, the T′ and p′ identity test, and limiter masked-write tests. Sihe’s Kintera changes count separately against the 2,000-line campaign total. The 300-line budget here is for SNAPy.
 
 **Dependencies.**
 
@@ -1571,7 +1734,7 @@ Not counted (tests, examples, docs): a Bryan perturbation deck and test script, 
 - **Sihe (Kintera).** #164 supplies the CANOE-79 option A setup
   and increment API under CANOE-73, and the exact-rest and
   FP32-vs-FP64 unit tests under CANOE-74. SNAPy’s use of the
-  new API depends on the release and version-floor update.
+  new API and option (b) depend on the version floor carrying #165.
 - **Lane 4.** Zoey proposes discussing a shared masked-write
   encoder for positivity (§3.4). The author handoff is pending.
 
@@ -1610,8 +1773,8 @@ setup solve to its tolerance. The uncancelled reference
 increment $d_h=\Delta_A(q_h,w_h)$ is then evaluated and tested
 against the CANOE-79 refusal bound. The applied adjustment
 $A_{\rm applied}$ leaves the reference fixed if the runtime
-raw increment reproduces $d_h$ and applying the zero return
-leaves the stored rest state unchanged. The full-step SNAPy
+raw increment reproduces $d_h$ and the option (b) caller
+skips the exact-zero return. The full-step SNAPy
 check still needs to cover write-back. It is separate from raw
 projection idempotence and includes rebuilding the cache at
 restart as needed under the same settings.
@@ -1680,10 +1843,10 @@ increment and store $d_h=\Delta_A(q_h,w_h)$ per cell or reference level.
 Form $\Delta_{\rm applied}=\Delta_A(q,w)-d_h$ in FP64 before casting
 to the working dtype. If rest replays the same finite increment
 bit for bit, the subtraction gives exact numerical zero even when
-the raw increment is nonzero. Applying that zero can change the sign
-of a signed zero, so numerical rest and byte parity are separate
-checks. Round one applies the returned increment directly. Exact
-cancellation requires reproducible arithmetic
+the raw increment is nonzero. Adding zero can change a stored
+signed zero. Option (b) preserves byte parity by skipping the
+exact-zero update and still writes NaNs. Exact cancellation
+requires reproducible arithmetic
 and matching reference, solver configuration, preparation, and
 relevant active-set history at setup and in the post-stage call. Invalidate
 or regenerate the cache when those inputs change, including on any
@@ -1755,7 +1918,10 @@ balance, the saturation closure, and inactive limiter repairs.
 | Detail | Remaining decision or evidence |
 | --- | --- |
 | Reference setup | Verify the SNAPy integration and restart behavior with the released Kintera version. The local setup and restart measurements support using the FP64 master, as distinct from the FP32 round-trip result (§3.4a). |
-| SNAPy acceptance | Carry out the Bryan and full-step moist rest checks assigned to Zoey. Follow up on exact-zero inactive increments away from rest. |
+| SNAPy acceptance | Run the sealed-deck settling budget, Bryan comparison, and full-step moist rest with the option (b) −0.0 case. #165 supplies the Kintera inactive-cell return. SNAPy write-back verification remains due. |
+| F3 and F4 | Verify the `de = E' - KE` convention in a moving-column test. Admission wording F4(i)–(v) remains open. The deferred sink rest clause belongs to §3.3b. |
+| Deferred surface sink | File the follow-up after the lane 3 SNAPy PR merges. Verify wall scope, step-4.C admission, both VIC schemes, and accepted-step restart bookkeeping there. |
+| F6 and Kintera gaps | Finalize the SNAPy test specifications. Check finite energy before phase adjustment while #166’s NaN-energy behavior remains open. Check tiny supersaturations under the chosen UV solver against #167. |
 | Error estimates | Zoey’s §3.5 and Sihe’s §3.6 remain term-specific hypotheses. Verify the complete stage budget on the admitted decks. |
 
 Sihe’s handoff and Zoey’s revision 2 define proposals. The common
@@ -1992,7 +2158,12 @@ axial-momentum option lists `off`, `transport` and `exact`.
 [Axial-momentum options](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/options/hydro.yaml#L87-L93) ·
 [#400 axial momentum](https://github.com/chengcli/snapy/issues/400)
 
-#### L5.6 Code map and line budget (300 net source lines)
+#### L5.6 Code map and line budget (300 net src lines)
+
+These are source-read estimates. Count net additions minus
+removals under `src/` against the lane base, excluding blank
+lines, comment-only lines, tests and docs. The PR body includes
+the count and command.
 
 | # | Pinned baseline location | Jiheng’s proposed key-on change | Estimated net lines |
 | --- | --- | --- | --- |
@@ -2091,6 +2262,28 @@ come from the revision-1 standalone model.
 | 4. Tracers (CANOE-71) | Pending handoff | Zoey (CUDA), Jiheng |
 | 5. Cubed sphere | Jiheng | Jiachen, Xinyue |
 
+## Campaign line-budget roll-up
+
+Count net `src/` additions minus removals against each lane
+base. Exclude blank lines, comment-only lines, tests and docs.
+Each PR body includes its count and command. Compare the
+roll-up with the 2,000-line campaign total.
+
+| Lane | Net src evidence | Budget or status |
+| --- | --- | --- |
+| 1. Cartesian dry core | 433 reported by Xinyue against kickoff main with the stage path included | 700. Pending the lane PR’s count under the ruled filter. Earlier source-read estimate ≈575. |
+| 2. FP32 and speed | ≈175, source-read estimate | 300. Measured count pending. |
+| 3. Kintera | +92 verified merged net `src/` (+78 for #164, +14 for #165) | 150. Separate cache follow-up excluded from the merged count. |
+| 3. SNAPy moisture | ≈175, source-read estimate | 300. Measured count pending. Deferred sink excluded. |
+| 4. Tracers | Pending lane handoff | Count and command due with its PR. |
+| 5. Cubed sphere | ≈195, source-read estimate | 300. Measured count pending. |
+
+The provisional subtotal from lane 1’s reported 433 and lane 3
+Kintera’s verified 92 is 525 lines against 2,000. Source-read
+estimates and the pending lane 4 are excluded from that subtotal.
+Update the subtotal as lane PRs supply their ruled counts.
+[Sihe’s rev 3 roll-up basis](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L106-L122)
+
 ## Open decisions and follow-ups
 
 - Confirm the stored rows and $E'$ plus final face-mass work. This proposal
@@ -2103,9 +2296,10 @@ come from the revision-1 standalone model.
   FP64 master values protect reference and geometry differences before they
   enter the FP32 step.
 - Verify SNAPy’s builder/Kintera integration using the FP64 master
-  at setup, during phase calls, and after restart. Kintera #164 is
-  READY. Bump SNAPy’s minimum version after the release carrying
-  it, then validate SNAPy’s two CANOE-78 moist Gate 1 variants.
+  at setup, during phase calls, and after restart. Both #164 and
+  #165 merged. Set the dependency floor to the release carrying
+  #165 once verified, then run the two CANOE-78 moist Gate 1
+  variants with the option (b) −0.0 case.
 - Run Straka Gate 2 with the stock energy rows. If it shows an
   energy-flux error, bring Cheng the measurements and line cost.
   Count any approved enthalpy split against the roughly 2,000-line
