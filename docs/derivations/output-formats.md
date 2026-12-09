@@ -28,39 +28,60 @@ The source map below is pinned to
 only in the CUDA stage executor and its global phase test. The lane sections
 label reported measurements, calculated sizes, estimates and planned gates.
 
-## Cross-lane decisions for Cheng in the kickoff thread
+## Kickoff questions
 
-### Chunk shape, writer ownership and reader layout
+Xi orders the work against the running campaigns. Design questions and each
+READY PR go to Cheng. Cheng confirmed the two roles in his kickoff reply
+(`1796801063.628449`).
 
-Use one owner for each stored unit and a separate publisher for metadata when
-the store is shared. Keep writer partitioning distinct from the inner chunk
-shape that readers fetch. This is a proposed common rule for lanes 2, 3 and 6.
+### Ordering questions for Xi
 
-| Lane | Writer unit and metadata owner | Proposed read granularity and open points |
+- At what lane 1 milestone may lanes 2–6 stack their code PRs? Confirm whether
+  authors may base them on the lane 1 branch once it is READY or wait for its
+  merge.
+- How should eligible output-formats lanes and their review slots be sequenced
+  after lane 1 when authors or reviewers still hold higher-priority campaign
+  work? Use the existing READY and ETA trigger above.
+
+### Design rulings for Cheng
+
+- **Q1, native Zarr library.** Choose a small in-house writer using libzstd
+  or a library. Lane 3's fallback is zarrs through its C FFI.
+- **Q2, cubed-sphere layout.** Choose an explicit face axis or the current
+  3×2 tiling. Align native Zarr, BP5 global selections and the website reader,
+  and confirm the NCZarr per-block representation.
+- **Q3, write cost.** Set a per-step budget for lanes 3–5 before timing and
+  decide how to account for the async and SST queues.
+- **Q4, async collectives.** Keep collectives on the step thread as lane 4
+  proposes, or allow a separate worker communicator with a defined failure
+  protocol.
+- **Q5, website layout, chunks and ownership.** Retain lane 6's **256×256**
+  horizontal chunk contract. Decide how the site should receive those chunks
+  when a 256×256 grid crosses a block edge or a face boundary. Can Zoey's
+  smaller block-aligned storage chunks feed a website product that preserves
+  256×256 while honoring lane 3's one-writer-per-chunk requirement? Decide
+  who owns those chunks, whether a separate publication step is needed, and
+  whether the site consumes a face axis or per-face products. Also rule on
+  x1 extent, edge chunks, and ownership of coordinates and reduced fields.
+  The numbers and evidence limits are below.
+- **Q6, packaging.** Decide whether wheels ship native Zarr with libzstd or
+  build with `ZARR=OFF`. Confirm CI and wheel coverage for the other optional
+  formats.
+- **Q7, BP5 ownership.** Decide whether to ship serial per-rank BP5 with an
+  index first or require a shared MPI dataset. If serial ships first, decide
+  whether the shared dataset belongs in CI or a follow-up.
+
+#### Q5 inputs on chunk shape and writer ownership
+
+| Lane | Sourced shape and owner | Reported evidence and gaps |
 | --- | --- | --- |
-| 2, NCZarr | One store per block. The rank that owns the block writes its store and metadata. Combine is refused in the first iteration. | Author tuple `(1, nx1, ≤256, ≤256)`, with each horizontal chunk capped by the block extent. Confirm stored axis order and how website readers discover and stitch block stores. |
-| 3, native Zarr v3 | One shared store per stream. The block owner writes each whole, block-aligned shard. Each process may own several blocks. The root publishes metadata after the ranks finish. | One time and one face (where present) per shard, with a full block interior. Proposed inner chunks hold one x1 level and the block's horizontal extent. Overrides must divide the block. Confirm whether to cap the horizontal inner chunks and how to choose a divisor. |
-| 6, website output | A per-face option is referenced in the lane 3 draft. Who produces its chunks, who publishes its metadata, and whether it reuses lane 2 or lane 3 output remain open. | Confirm the map and slice reads the site needs, whether it consumes a face axis or per-face objects, its chunk and request-size targets, and the reader's publish contract. |
+| 2, NCZarr (Zoey) | `(1, nx1, ≤256, ≤256)` and chunks aligned to block edges. The rank that owns the block writes its per-block store and metadata. | The kickoff read-back reports bitwise float32 equality for supported configurations on netCDF-C 4.10.1, including blosc on 256×256 chunks. Distributed writer, block stitching, and write-cost numbers for this proposal are unavailable. Kickoff messages `1796799863.238719` (read-back and tuple) and `1796801063.628449` (Cheng's attribution and block alignment). |
+| 3, native Zarr v3 (Jiheng) | One writer per chunk, implemented by assigning each whole shard and all its inner chunks to one block owner. Shards are `[1, nc1, nc3, nc2]` for slabs or `[1, nc1, 1, nc3, nc2]` for the cubed sphere. Proposed slab inner chunks are `[1, 1, nc3, nc2]`, with a singleton face axis for the cubed sphere. Overrides divide the block. The root publishes shared metadata. | The Python model used 24 blocks on 6 processes, shards `[1,6,1,4,4]` and inner chunks `[1,6,1,2,2]`. It reported 48 distinct shard keys per step and 140,544 stored bytes versus 110,592 raw for `rho`. Production 256×256 performance numbers are unavailable. `lane3-zarr-v3-draft.md`, lines 84–89 and 166–183. |
+| 6, website output | **256×256** horizontal chunks are the campaign contract. The author has yet to specify the physical store, chunk owner and metadata publisher. | Cheng restated the contract in kickoff message `1796801063.628449`. Lane 6 request counts, read latency, and write cost at 256×256 are unavailable in the supplied evidence. |
 
-Decide whether **256×256** is a shared horizontal cap or only NCZarr's default.
-Choose each backend's x1 extent and the treatment of edges and chunks that do
-not evenly divide the block. Confirm ownership for static coordinates, reduced
-fields and face boundaries. Lane 3 proposes edge-block writers for coordinates
-and reduced fields. Confirm whether the same rule applies to any shared product
-for lane 6. The physical baseline is the existing 3×2 cubed-sphere panel map
-and block-to-process ownership. [Panel map][panel] · [Process owner][owner]
-
-### Rulings to record
-
-| Question | Decision pending from Cheng |
-| --- | --- |
-| Q1, native Zarr library | Small in-house writer using libzstd, or a library. Lane 3's fallback is zarrs through its C FFI. |
-| Q2, cubed-sphere layout | Explicit face axis or current 3×2 tiling. Align native Zarr, BP5 global selections and the website reader. Confirm the NCZarr per-block representation. |
-| Q3, write cost | Set a per-step write-cost budget for lanes 3–5 before timing, and say how to account for the async queue and the SST payload budget. |
-| Q4, async collectives | Keep collectives on the step thread as proposed by lane 4, or allow a separate worker communicator and define its failure protocol. |
-| Q5, website layout | Rule on the per-face option and which writer and publication model the site consumes. Author details pending. |
-| Q6, packaging | Decide whether wheels ship native Zarr with libzstd or build with `ZARR=OFF`. Confirm CI and wheel coverage for the other optional formats. |
-| Q7, BP5 ownership | Ship serial per-rank BP5 with an index first, or require a shared MPI dataset. Decide whether a shared dataset belongs in CI or a follow-up if serial ships first. |
+The current cubed-sphere panel and process maps give the block boundaries and
+ownership that any proposed stored layout needs to account for.
+[Panel map][panel] · [Process owner][owner]
 
 The questions within each lane cover decisions specific to its implementation.
 Each author should update their section with the kickoff ruling and the
@@ -112,7 +133,7 @@ downstream branches may stack on.
 
 ### Scope and dependencies
 
-**Input:** lane 2 kickoff read-back and proposal. Full author Markdown,
+**Input:** Zoey's lane 2 kickoff read-back and proposal. Full author Markdown,
 measurement commands and ETA pending. Add NCZarr through the NetCDF sink
 behind lane 1. Propose `NCZARR=OFF` by default with configure-time capability
 checks. The floor under consideration is netCDF-C 4.8.1, without compression.
@@ -122,7 +143,8 @@ before enabling NCZarr. [NetCDF error checks and write path][netcdf]
 ### Design and restart
 
 Start with per-block stores and a fixed-length time dimension. A block's
-owning rank writes its store with the chunk shape in the cross-lane table.
+owning rank writes its store with Zoey's proposed block-aligned chunk shape
+in the Q5 inputs.
 Refuse combine. Future combine would need `.zarr` suffix handling, recursive
 deletion and store URLs for opens and creates. Restart rewrites an existing
 store for that output, consistent with the reported overwrite check.
@@ -190,9 +212,10 @@ Static coordinates use the matching edge blocks. [Panel map][panel] ·
 [Range and axes][axes] · [NetCDF dimensions and metadata][netcdf-layout]
 
 Use one block-interior shard per time and face, with the proposed inner chunk
-in the cross-lane table. `shards: block` is the default. Smaller shards and
-overridden `chunks` must divide the block. Keep one owner for each whole
-shard, with no root gather. Proposal for v1 is to refuse unsupported keys
+in the Q5 inputs. `shards: block` is the default. Smaller shards and overridden
+`chunks` must divide the block. Keep one writer for each chunk by assigning
+each whole shard to one block owner, with no root gather. Proposal for v1 is
+to refuse unsupported keys
 by name, including oversized shards, ghosts, face-grid fields, slices and
 sums that break alignment, other codecs, and the ADIOS2 `engine` option. Proposed `compression` values
 are `zstd` (the library default level), `zstd:<level>`, and `none`.
@@ -460,28 +483,29 @@ All counts are Sihe’s estimates. The CANOE-94 source metric counts net lines u
 
 ### Scope and dependencies
 
-**Author contribution and ETA:** pending. The available proposal summary
-and lane 3 attachment identify the per-face option and the need to align
-the website's chunk shape and writer ownership with lanes 2 and 3.
-Lane 6 stacks on lane 1. The author needs to confirm the product, format,
-reader and intended deployment.
+**Author contribution and ETA:** pending. Lane 6 stacks on lane 1 and has
+a **256×256 horizontal chunk contract**, confirmed by Cheng in the kickoff
+thread. The available proposal summary and lane 3 attachment identify the
+per-face option. The author needs to confirm the product, format, reader
+and intended deployment.
 
 ### Design and restart
 
-Confirm whether the site reads a native Zarr store with a face axis,
-per-face products, or another representation. Specify who writes each
-chunk and publishes metadata, whether readers stitch per-block NCZarr,
-and what time or manifest boundary marks a complete step. Supply restart
-and overwrite behavior and how a browser reader handles partial output,
-cache invalidation and changes in layout.
+Specify how the site receives the required 256×256 chunks and whether it
+reads native Zarr with a face axis, per-face products, or another
+representation. Confirm who writes each chunk and publishes metadata,
+whether readers stitch per-block NCZarr, and what time or manifest
+boundary marks a complete step. Supply restart and overwrite behavior
+and how a browser reader handles partial output, cache invalidation and
+changes in layout.
 
 ### Evidence and gates
 
-Author measurements and commands pending. Lane 3's tiny local Python
-model provides a compression overhead example and a publication test,
-with no website read-latency data. The author needs to supply
-representative reads, dataset sizes, request counts and acceptance
-thresholds.
+Lane 6 measurements and commands are pending. Lane 3's local Python model
+provides a compression overhead example and a publication test. Website
+read latency, request counts, write cost at 256×256 and acceptance
+thresholds are unavailable. The author needs to supply representative
+reads and dataset sizes.
 
 ### Line estimate
 
@@ -489,10 +513,9 @@ Pending from the author, with source, build and tests counted separately.
 
 ### Questions
 
-Resolve Q5 and the cross-lane chunk and ownership decisions with Cheng.
-Specify the product's face and block mapping, the read patterns and
-chunk cap, how the publisher interacts with lanes 2–4, and any release
-or hosting requirements.
+Resolve Q5 with Cheng while preserving the 256×256 contract. Specify the
+product's face and block mapping, read patterns, how its publisher
+interacts with lanes 2–4, and any release or hosting requirements.
 
 ## Author inputs still needed
 
