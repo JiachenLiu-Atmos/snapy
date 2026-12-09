@@ -1255,9 +1255,10 @@ and #165 as `134aabb906651e0d509b3d9af4860529a8809f69`.
 GitHub resolves `v2.7.0` to
 `944b5b24f39af928174dab885622f42a25a2a89b`, whose parent is
 the #165 merge and whose grandparent is the #164 merge.
-Xi confirmed that 2.7.0 is published on PyPI and is the
-CANOE-89 dependency floor. Xinyue’s lane-1 PR owns the actual
-minimum-version bump. Rebuild SNAPy consumers against v2.7.0 or
+Cheng’s agent verified the PyPI publication of 2.7.0 and recorded
+it in CANOE-89 comment 10313. CANOE-89 sets 2.7.0 as the dependency
+floor. Xinyue’s lane-1 PR owns the actual minimum-version bump.
+Rebuild SNAPy consumers against v2.7.0 or
 the corresponding pinned source because the private Kintera
 layout changed.
 [Verified v2.7.0 tag](https://github.com/chengcli/kintera/tree/v2.7.0) ·
@@ -1265,7 +1266,7 @@ layout changed.
 [#165 merge](https://github.com/chengcli/kintera/commit/134aabb906651e0d509b3d9af4860529a8809f69) ·
 [#164 merge](https://github.com/chengcli/kintera/commit/ece88148dad8b910f2ed090a70899e446b42bb52) ·
 [PyPI 2.7.0](https://pypi.org/project/kintera/2.7.0/) ·
-[Xi’s publication and floor confirmation](https://app.slack.com/archives/C0C2D3PCW20/p1796784419989689)
+[CANOE-89 comment 10313](https://fridica.atlassian.net/browse/CANOE-89?focusedCommentId=10313#comment-10313)
 [Jiheng’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247028280) ·
 [Zoey’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247024944) ·
 [Xinyue’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247077801) ·
