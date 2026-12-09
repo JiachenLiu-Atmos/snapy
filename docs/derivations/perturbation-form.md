@@ -1969,9 +1969,10 @@ tracer, ideal-gas EOS, LMARS, WENO5 and RK3. A passive tracer labels dry air.
 It contributes no inertial mass, EOS species, phase source, energy or gravity
 work. Keep moist constituents with lane 3. Propose deferring tracer sources,
 implicit transfer, flux covariance and panel transport until the corresponding
-dry-mass transfer has its own tracer budget. This keeps lane 2’s timing case
-available and lane 5’s dry-sphere design independent. A key-on setup outside
-the admitted cases should identify the unsupported option before stepping.
+dry-mass transfer has its own tracer budget. This covers the tracer needed
+for lane 2’s planned timing case and keeps lane 5’s dry-sphere design independent.
+A key-on setup outside the admitted cases should identify the unsupported option
+before stepping.
 [Straka configuration](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/examples/straka.yaml#L12-L52) ·
 [Tracer profile](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/examples/straka.cpp#L93-L103) ·
 [Existing implicit and source transfers](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock_advance.cpp#L221-L246) ·
@@ -1995,7 +1996,7 @@ restored hydro reference.
 The full dry density stays positive at hydrostatic rest, where $\rho'_d=0$.
 [Initialization](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock.cpp#L499-L516) ·
 [Primitive recovery](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock.cpp#L73-L84) ·
-[Restart primitive recovery](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock_restart.cpp#L246-L251) ·
+[Restart primitive recovery](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock_restart.cpp#L248-L251) ·
 [Saved hydro column](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L543-L554)
 
 At each face, reconstruct the physical tracer and dry densities with the
@@ -2075,8 +2076,8 @@ estimate that fix at its call site. Cheng decides which lane owns it (L4.4).
 #### L4.3 Proposed acceptance tests
 
 Use matched CPU and CUDA decks. Pin the reference, grid, CFL and step count
-before scoring. These are proposed checks. The numbers below are acceptance
-targets for review.
+before scoring. **Every proposed lane-4 numerical tolerance, including the
+exact checks, is unverified until a run on its specified fixture supports it.**
 
 - **Rest and restart.** Use the compatible stratified rest column with zero,
   uniform and height-varying tracer profiles. Require zero dry and tracer face
@@ -2092,13 +2093,15 @@ targets for review.
   give the other a compact pulse. Reverse the mass flux and check the first
   transfer against the upwind donor in both directions. Here the hydro limit means the
   **face flux** retained in `mass.dry.limited` at the end of hydro step 4.C.
-  The active species limiter requires $n_y>0$. Use the existing species
-  fixture for a face-limiter hit and record its hit count. For the dry carrier unit test,
-  seed the retained IDN flux with a value distinct from the raw face flux and
-  check which value the tracer transports. Exercise the scalar bound on a
-  separate fixture and require a limiter hit. The cell density floor and its
+  The seeded dry-flux unit test covers the tracer carrier. Give the retained
+  IDN row a flux distinct from the raw face flux and require the upwind tracer
+  flux to follow the retained value. Step 4.C scales species rows starting at
+  ICY and leaves the dry IDN flux unchanged. A hit on the species fixture
+  therefore establishes only species-limiter activation. Exercise the scalar
+  bound on a separate fixture and require a limiter hit. The cell density floor and its
   redo occur after hydro combination and are outside this face test.
-  [4.C condition](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro_forward.cpp#L994-L1014) ·
+  [4.C inputs and first species row](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro_forward.cpp#L1005-L1017) ·
+  [Rows scaled by the limiter](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/flux_positivity.cpp#L259-L274) ·
   [Species limiter fixture](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_tracer_ratio.py#L123-L130) ·
   [Retained dry flux](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro_forward.cpp#L1067-L1077) ·
   [Seeded face fixture](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_scalar_stratified.py#L2-L11) ·
@@ -2108,10 +2111,14 @@ targets for review.
   At every bounded stage require finite ratios. Score the upper bound
   $B_i=b\rho_{d,i}>0$ in FP64 from the stored dry departure and its working
   reference. Require $s_{j,i}\ge0$ exactly in both dtypes to catch donor
-  overdraft. Allow $s_{j,i}\le B_i+2\,\mathrm{ulp}_p(B_i)$, where
+  overdraft. Allow $s_{j,i}\le B_i+k_p\,\mathrm{ulp}_p(B_i)$, where
   $\mathrm{ulp}_p$ is the upward spacing at $B_i$ rounded to the working
-  dtype $p$. Two ulps allow for rounding the dry-density sum and the bound
-  product. Record the worst excess before any repair.
+  dtype $p$. Keep $k_{64}=2$. For FP32 propose $k_{32}=8$, budgeting two
+  ulps for forming the density and bound and six more for rounding the flux
+  divergence, timestep multiplication and three-term RK combine. Record the
+  worst excess in local ulps before any repair to test that allowance.
+  [Stage tendency](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/scalar/scalar.cpp#L219-L222) ·
+  [Weighted RK products and sums](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/rk_stage.cu#L12-L27)
 
   On the same closed two-tracer deck, score the uniform ratio drift
   $\max_i|r_{j,i}/r_{j,0}-1|$ after **1 and 100 accepted steps**. Propose
@@ -2137,8 +2144,11 @@ targets for review.
   the stage tendency. Require FP32 throughout the face and primitive paths,
   including the dry-reference add, the three dtype requests in scalar forward
   and the final ratio conversion. Lane 2’s existing probe watches the second
-  step on a dry ideal-moist/HLLC variant. Repeat on stock-physics Straka for
-  the LMARS handoff. [Probe fixture](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_perturbation_no_cast.py#L65-L87) ·
+  step on a dry ideal-moist/HLLC variant. At this head, FP32 setup requires
+  ideal-moist with HLLC. The stock Straka FP32 accuracy run, its warmed
+  no-cast trace and the Gate 3 timing pair wait until FP32 admits the stock
+  ideal-gas/LMARS combination. [FP32 admission guard](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro.cpp#L35-L41) ·
+  [Probe fixture](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_perturbation_no_cast.py#L65-L87) ·
   [Warm-up, probe and state assertions](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_perturbation_no_cast.py#L129-L157)
   Run the existing Gate 3 pairing with
   the stock tracer enabled on both sides. Limiter stress belongs on the
