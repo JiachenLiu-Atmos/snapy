@@ -8,6 +8,11 @@ campaign. The perturbation-form lane 1 wall fix is still the critical path, and
 its lane 2 gate waits on that fix. Those lanes belong to the perturbation-form
 campaign. Output-formats lane 1 is the shared output interface described below.
 
+Xi placed the lane 4 tracer design section (CANOE-71) of the perturbation
+note on draft [PR #419](https://github.com/chengcli/snapy/pull/419) ahead
+of this output-formats note. The tracer section is being written in thread
+`1796744217.586119`. Xi recorded the order in message `1796841842.615509`.
+
 The design note and author contributions can start now. Xi allows local or fork
 prototypes without a PR. Each author files the lane's code issue and opens its
 code PR once both conditions hold:
@@ -36,6 +41,9 @@ READY PR go to Cheng. Cheng confirmed the two roles in his kickoff reply
 reconciliation receipt (`1796801368.351289`).
 [CANOE sprint 9][canoe-sprint] · [CANOE-100 ordering comment][canoe-order]
 
+Xi routed Linfeng's lane 2 questions in kickoff message `1796803612.794949`.
+Linfeng confirmed the split in `1796803629.233249`.
+
 ### Ordering questions for Xi
 
 - At what lane 1 milestone may lanes 2–6 stack their code PRs? Confirm whether
@@ -44,6 +52,8 @@ reconciliation receipt (`1796801368.351289`).
 - How should eligible output-formats lanes and their review slots be sequenced
   after lane 1 when authors or reviewers still hold higher-priority campaign
   work? Use the existing READY and ETA trigger above.
+- Should the unchecked netCDF return-code fix land first, as its own issue
+  and PR ahead of lane 2?
 
 ### Design rulings for Cheng
 
@@ -79,6 +89,17 @@ reconciliation receipt (`1796801368.351289`).
 - **Q7, BP5 ownership.** Decide whether to ship serial per-rank BP5 with an
   index first or require a shared MPI dataset. If serial ships first, decide
   whether the shared dataset belongs in CI or a follow-up.
+- **NCZarr stores.** May the first PR write only per-block stores and refuse
+  `combine: true`, or must it also write a root-combined store?
+- **NCZarr chunk shape and block alignment.** For the shared lanes 2, 3 and 6
+  ruling, should Linfeng use one full vertical column stack over tiles of
+  up to 256×256, with the block owner writing each chunk of its store?
+  Must the chunks align with block edges or match the block shape?
+  [CANOE-115][chunk-ruling]
+- **NCZarr compression.** Should the first PR ship uncompressed, or must it
+  support a filter and verify it in the configure probe?
+- **NCZarr version floor and CI.** Is netCDF-C 4.8.1 the minimum supported
+  version, and which CI job builds with `NCZARR=ON`?
 
 #### Chunk shape and writer ownership inputs
 
@@ -140,61 +161,106 @@ whether the queue consults the lane 1 per-sink dtype/device table to choose
 the ADIOS2 snapshot. See the [lane 4 handoff](#snapshot-and-adios2-handoff).
 The stacking milestone remains in Xi's ordering list.
 
-## Lane 2 — NCZarr via netCDF-C
+## Lane 2: NCZarr output (`type: nczarr`), owner Linfeng
+
+Drafted against snapy main at `6a66fc02eadd131c31862e93c136a943a8b7df8d`. Line numbers below are at that commit. Main has since moved one commit to `b5d5aedc62efa27407b662739b7eeb926c703a37` (#423, CUDA graph capture refusal); `git diff --stat` between the two shows no changes under `src/output`, `src/mesh/meshblock.cpp`, `CMakeLists.txt`, `cmake/` or `.github/`, so the line numbers still hold. Claims I have not tested are marked **(hypothesis)**.
 
 ### Scope and dependencies
 
-**Input:** Zoey's lane 2 kickoff read-back and proposal. Full author Markdown,
-measurement commands and ETA pending. Add NCZarr through the NetCDF sink
-behind lane 1. Propose `NCZARR=OFF` by default with configure-time capability
-checks. The floor under consideration is netCDF-C 4.8.1, without compression.
-The author proposes addressing unchecked NetCDF return codes separately
-before enabling NCZarr. [NetCDF error checks and write path][netcdf]
+- **In scope:** a new deck output type `type: nczarr`. It writes the same variables, axes and attributes as `type: netcdf`, but into a Zarr v2 store through netCDF-C's NCZarr layer (`file://<abs path>.zarr#mode=zarr,file`). The build option is `NCZARR`, off by default. A build without it refuses `type: nczarr` at setup and names the format. A non-snapy reader (zarr-python and xarray) opens the output in CI.
+- **Not in scope:** Zarr v3 (lane 3), multiscale pyramids (lane 6), the async queue (lane 4), remote or object stores, and compression in the first PR (see Q3). Existing decks change only if they add the new output type.
+- **Depends on:** lane 1's sink seam and deck keys. Lane 2 stacks on lane 1 and adds a sink behind the seam, without its own dispatch. Library: netCDF-C built with NCZarr (`NC_HAS_NCZARR 1`). I tested 4.8.1 (EL9 rpm) and 4.10.1 (bundled in the netCDF4 1.7.5.1.post1 wheel).
+- **Prerequisite bug, which also affects `type: netcdf`:** the NetCDF sink ignores the return codes of `nc_def_dim` and most `nc_def_var` calls (`src/output/netcdf.cpp:92,95,97,111,120,138`), and of every `nc_put_var*` in `Values::put` (`:53-59`). Under NCZarr 4.8.1 the unlimited `time` dim fails with "Invalid dimension size". The puts then fail with "Variable not found", `nc_close` returns 0, and the result is an empty store with no error. This should be a separate bug issue with a RED/GREEN test that lands before lane 2.
 
-### Design and restart
+### Design and restart behavior
 
-Start with per-block stores and a fixed-length time dimension. A block's
-owning rank writes its store with Zoey's proposed block-aligned chunk shape
-in the chunk shape and writer ownership inputs.
-Refuse combine. Future combine would need `.zarr` suffix handling, recursive
-deletion and store URLs for opens and creates. Restart rewrites an existing
-store for that output, consistent with the reported overwrite check.
-Confirm the fixed dimension length, store naming, restart collisions and
-how much history a rewrite preserves. [NetCDF naming][netcdf-names] ·
-[Current combine][combine]
+**Write path.** `NetcdfSink::write` (`netcdf.cpp:71-230`) already does create → def → enddef → put → close. NCZarr reuses that sequence unchanged except for:
+1. The path (`netcdf.cpp:76-80`): `<abs output_dir>/<basename>.block<rank>.<fileid>.<NNNNN>.zarr`, passed as the URL `file://…#mode=zarr,file`. The URL needs an absolute path, so a relative `output_dir` is resolved first **(hypothesis: relative `file://` URLs fail; I only tested absolute paths)**.
+2. `time` is defined with length 1 in zarr mode, not `NC_UNLIMITED`. Every per-step file already holds exactly one record (`combine_parts.cpp:117` enforces it), so nothing is lost, and 4.8.1 works. 4.10.1 also accepts unlimited, but a fixed length removes the version dependency.
+3. `nc_def_var_chunking(ifile, iv, NC_CHUNKED, chunks)` goes right after the field `nc_def_var` (`netcdf.cpp:177-179`), before `nc_enddef` (`:187`). A filter call (`nc_def_var_filter`/`nc_def_var_zstandard`) would go in the same place if Q3 allows compression.
+4. Every def/put return code is checked (the prerequisite bug above).
 
-### Evidence and gates
+**Chunk shape and who writes each chunk** (for Xi's 256×256 and block-alignment ruling, together with lanes 3 and 6). Field axes on disk are `(time, x1, x3, x2)` (`netcdf.cpp:170`). Proposed chunk: `(1, nx1_block, min(256, nx3_block), min(256, nx2_block))`, so each chunk holds one full column stack over a horizontal tile of up to 256×256.
+- *Per-block stores:* the rank that owns the block writes every chunk of its own store. netCDF-C splits the single `nc_put_vara` per variable (`netcdf.cpp:215-227`) into chunk objects. No chunk is shared between ranks, so block alignment does not matter for correctness. When a block extent is not a multiple of 256, the edge chunks are partial, which Zarr allows. A 256×256×nx1 float32 chunk with nx1=100 is 26 MB uncompressed.
+- *Root-combined store:* the root rank writes every chunk serially, as `combine_parts` does today for NetCDF. Alignment matters only for a later direct parallel write into one store, where a chunk must not straddle two blocks. That needs block extents that are multiples of the chunk, or chunk = block. netCDF-C cannot coordinate that across processes **(hypothesis: NCZarr has no parallel/MPI create; not tested)**, so that route belongs to lane 3's native writer.
 
-Reported standalone float32 read-back used zarr-python 2.18.7 and 3.1.6,
-xarray 2026.9.0 with its Zarr engine and zarr 3, and netCDF-C 4.8.1 and
-4.10.1. The reference was a NetCDF-4 write. The later, more specific
-kickoff report gives the following version-specific outcomes.
+**Per-block stores vs a root-combined store**
 
-| Case | Reported result |
-| --- | --- |
-| 4.10.1, unlimited time (two steps), zstd, zlib without shuffle, or blosc on 256×256 chunks | Bitwise equality with the NetCDF-4 reference in the reported cases. |
-| 4.8.1, fixed time | Bitwise equality. Deflate and zstd were refused and the data was written uncompressed. |
-| 4.8.1, unlimited time | Empty store for the tested readers despite `nc_close` returning 0. |
-| 4.10.1, zlib with shuffle | Filter recorded element size 0. zarr-python and xarray read scrambled values, while netCDF-C read back the original. This is the default shuffle setting in the tested netCDF4-python configuration. |
-| Small blosc chunk and overwrite | Blosc failed for a 48-byte chunk. Creating a store at an existing path replaced it in both tested versions. |
+| | Per-block stores (`combine: false`) | Root-combined store |
+|---|---|---|
+| Pros | No combine code changes. Each rank writes only its own chunks, with no extra I/O pass. Works on 4.8.1. Any chunk shape is legal. | One dataset per step, the same as `type: netcdf` today. Simplest for users. Matches what lanes 3 and 6 produce. |
+| Cons | N stores per step, and each is a directory of chunk files (inode pressure). Users must mosaic them; `xr.open_mfdataset(..., combine="by_coords")` should work because block coordinates are disjoint, cubed-sphere panels included **(hypothesis, not tested)**. | Root reads every part and rewrites every chunk serially, so step I/O doubles. Combine needs the rework below. `combine_parts` defines output vars without chunking (`combine_parts.cpp:99`), so it also needs the chunk call. |
 
-The commands and raw results were absent from the supplied thread. Planned
-CI builds SNAPy with NCZarr and reads its output with zarr≥3 and xarray.
-Confirm the CI netCDF-C versions, the first version with working filters
-and unlimited time, relative store paths, block stitching and any MPI path.
-The author reported no SNAPy build for this read-back.
+**Recommendation:** the first PR ships per-block stores only, and `type: nczarr` with `combine: true` is refused at setup with a message naming the reason. A root-combined NCZarr store follows only if Xi wants it after the lane 3/6 ruling. A single shared store is better done by lane 3's native writer than by a serial root rewrite.
 
-### Line estimate
+**What combine would need for store URLs** (`combine_netcdf.cpp:33-67`, `combine_parts.cpp:50-170`, `writer_core.cpp:357-372`):
+- The glob suffix `.nc` (`combine_netcdf.cpp:42`) and the output name (`:53`) become type-dependent (`.zarr`). `glob()` matches directories, so the glob itself works.
+- `remove(outfile)` (`:56`) is `rmdir` on a directory and fails silently on a non-empty store. `combine_parts` then sees `stat(outfile)==0` (`combine_parts.cpp:54`), returns `NC_EEXIST`, and combine throws. This needs `std::filesystem::remove_all`.
+- `std::rename` of a single part (`:58`) works for directories when the target is absent.
+- `nc_create`/`nc_open` (`combine_parts.cpp:57,66`) need the `file://…#mode=zarr,file` URL, not the bare path. The `filename` global attribute (`:109-111`) would then hold the URL.
+- `unlink(part)` (`combine_parts.cpp:167`) fails on a directory (EISDIR) and the error is ignored, so part stores would be left behind. This needs `remove_all`.
+- `nc_set_fill(NC_NOFILL)` (`:58`) under NCZarr is untested **(hypothesis: harmless)**.
 
-About 115 source and 155 test lines, reported under CANOE-94 counting.
-Confirm the scope of the separate NetCDF prerequisite and build lines.
+**Restart behavior.** Restart files are separate (`restart.cpp:118-139`, `kintera::save_tensors` → `.part`/`.restart`) and untouched. A restart carries each output's `file_number` and `next_time`, so a resumed run writes the next store number. If a crash left a store with the same number, the rewrite replaces it: I checked that `nc_create` in zarr mode clobbers the whole store directory, and a stale extra subdirectory was removed, on both 4.8.1 and 4.10.1. A crash in the middle of a write leaves a partial store. NetCDF has the same risk with a partial `.nc`, and lane 2 does not change that. `output_type.cpp:15,27` hashes `file_type` into the output key, so `nczarr` and `netcdf` outputs with the same `dt` do not collide.
 
-### Questions
+**Build option and minimum netCDF-C version.**
+- `option(NCZARR "Build NCZarr output" OFF)` next to `CMakeLists.txt:11`. It requires `NETCDF=ON` and adds a block in `cmake/parameters.cmake` after `:20-25`.
+- Detection has two parts. (a) Read `netcdf_meta.h` next to `NETCDF_INCLUDES` and require `NC_HAS_NCZARR 1` and version ≥ 4.8.1. (b) A `try_run` probe that creates a `#mode=zarr,file` store with a chunked float var, writes it, closes it and checks every return code. Both are needed because 4.8.1's `nc-config` has no plugin/filter lines, and `--has-nczarr` alone does not show which features work. If the probe fails with `NCZARR=ON`, configure stops with `FATAL_ERROR` and names the found version.
+- **Minimum: netCDF-C 4.8.1**, the oldest I tested. With a fixed-length time and no compression it is enough. Compression would raise the floor to a version that accepts NCZarr filters: 4.8.1 refuses `nc_def_var_deflate` and `nc_def_var_filter` (zstd) with "Attempting netcdf-4 operation on netcdf-3 file", and 4.10.1 accepts both. The exact first version in between is not checked **(hypothesis: 4.9.x)**.
+- Wheels: the manylinux image installs `netcdf-devel` via yum (`release.yml:157`). Its version and NCZarr support are unchecked **(hypothesis: too old for NCZarr)**, which is one more reason for off by default.
 
-Confirm the uncompressed compatibility floor, configure probe, fixed-time
-and restart strategy, compression and shuffle defaults, and whether
-per-block-only delivery satisfies the reader contract. The full author's
-question list is pending. Shared chunk and ownership decisions go to Cheng.
+### Evidence and gate tests
+
+**Measured so far** (local box; Python 3.11.13, numpy 2.4.6; data `rho[t,6,8] = 1/(i+3)` as float32, chunks `(1,3,4)`; reference = the same array written as plain NetCDF-4 by netCDF-C 4.8.1 (C) and 4.10.1 (netCDF4-python), and the two references are bit-identical):
+
+| Store (writer) | Write | zarr 2.18.7 | zarr 3.1.6 | xarray 2026.9.0 (engine zarr, zarr 3) |
+|---|---|---|---|---|
+| fixed time, no compressor (C, 4.8.1) | ok | bitwise ✓ | bitwise ✓ | bitwise ✓, dims `(time,x3,x2)`, chunks `(1,3,4)` |
+| same, `mode=nczarr` (C, 4.8.1) | ok | — | bitwise ✓ | bitwise ✓ |
+| unlimited time (C, 4.8.1) | `nc_def_dim` → Invalid dimension size, `nc_close` → 0 | store empty (KeyError) | empty | no variables |
+| deflate / zstd requested (C, 4.8.1) | filter call refused; data written uncompressed | bitwise ✓, compressor null | ✓ | ✓ |
+| fixed time (py, 4.10.1) | ok | ✓ | ✓ | ✓ |
+| unlimited time, 2 steps (py, 4.10.1) | ok | ✓ shape (2,6,8) | ✓ | ✓ time `[2.5, 5.0]` |
+| zstd level 3 (py, 4.10.1) | ok | ✓ `{'id':'zstd','level':3}` | ✓ | ✓ |
+| zstd + shuffle requested (py, 4.10.1) | ok, shuffle silently dropped | ✓ | ✓ | ✓ |
+| zlib level 3, shuffle off (py, 4.10.1) | ok | ✓ | ✓ | ✓ |
+| **zlib + shuffle** (netCDF4-python's default for zlib, 4.10.1) | ok | **✗ values scrambled** | **✗** | **✗** |
+| blosc_lz4, 2×256×256, chunks 128² (py, 4.10.1) | ok | ✓ | ✓ | ✓ |
+| blosc_lz4 on a 48-byte chunk (py, 4.10.1) | fails: "Buffer is uncompressible", filter error | — | — | — |
+
+The zlib+shuffle store carries `"filters": [{"id": "shuffle", "elementsize": 0}]`. netCDF-C reads it back correctly, but numcodecs reads elementsize 0 as a no-op, so third-party readers get byte-shuffled floats. Any future compression must keep shuffle off, or the CI reader test must cover it. xarray 2026.9.0 needs zarr ≥ 3 (`open_group(zarr_format=…)` fails on zarr 2.18.7), so the CI reader pins `zarr>=3`.
+
+**Gate tests for the PR:**
+1. *RED/GREEN for the prerequisite bug* (C++ gtest, separate issue): a forced `nc_def_dim` failure must throw. On main it is silent (RED).
+2. *Setup refusal:* with `NCZARR=OFF`, a deck with `type: nczarr` throws at setup and the message names `nczarr` and `NCZARR=ON` (pattern of `meshblock.cpp:171-176`). It must not warn-and-skip like `NoNetcdfSink` (`netcdf.cpp:247-258`).
+3. *Combine refusal:* `type: nczarr` with `combine: true` is refused at setup until Q1 is ruled.
+4. *Non-snapy reader in CI:* a Python ctest runs a small 2-block deck with both `type: netcdf` and `type: nczarr` at float32. It opens every block store with zarr-python ≥ 3 and `xarray.open_dataset(engine="zarr")` (no netCDF-C involved) and checks dims, `_ARRAY_DIMENSIONS`, units/long_name attrs, chunk shape, and values bit for bit against the NetCDF files read with netCDF4. One CI job (ubuntu) builds with `-DNCZARR=ON` and adds `zarr>=3 xarray` to the pip line at `ci.yml:67`. Whether the apt `libnetcdf-dev` on `ubuntu-latest` has NCZarr is unchecked **(hypothesis: yes, 4.9.x)**. If it does not, the job uses the netCDF4 wheel's libnetcdf or builds netCDF-C.
+5. *Restart:* a restart run rewrites store number N over a pre-existing store and the reader sees only the new variables.
+6. CUDA: the sink copies to CPU before the put as `type: netcdf` does. Zoey's review runs the reader test on a CUDA build.
+
+### Estimated net source and test lines (CANOE-94 counting)
+
+I am assuming CANOE-94 counts net added minus removed lines in `src/` + `cmake/` (source) and `tests/` (test), with docs and CI YAML excluded. Please correct me if that is wrong.
+
+| Piece | Source | Tests |
+|---|---|---|
+| Prerequisite bug fix (checked defs/puts), separate PR | ~25 | ~40 |
+| `NCZARR` option, header check, `try_run` probe, configure define | ~45 | — |
+| Sink: URL path, fixed time, chunking, deck chunk key on lane 1's seam | ~55 | — |
+| Setup refusals (unbuilt format, combine) | ~15 | ~35 |
+| Reader ctest + registration, restart rewrite test | — | ~120 |
+| **Lane 2 total (excl. bug fix)** | **~115 (range 100-160)** | **~155 (range 130-200)** |
+| Optional later: root-combined NCZarr | +~80 | +~60 |
+
+CI YAML: about 6 lines. These are estimates, not measurements.
+
+### Lane 2 questions 1–4 for Cheng (design) and 5 for Xi (ordering)
+
+1. **Per-block or combined:** do you accept per-block stores only in the first PR, with `combine: true` refused for `nczarr`, and a single store left to lane 3? Or is a root-combined NCZarr store required?
+2. **Chunk shape (joint with lanes 3 and 6):** `(1, nx1_block, min(256,nx3_block), min(256,nx2_block))` with the owning rank writing all chunks of its store. Or chunk = block? Is block alignment required in lane 2 even though per-block stores make it moot?
+3. **Compression:** out of lane 2's first PR (my proposal), or in? If in, the floor rises above 4.8.1, zlib+shuffle must be forbidden, and the probe must test the filter.
+4. **Version floor and CI:** is netCDF-C 4.8.1 acceptable as the minimum, and which CI job builds `NCZARR=ON`?
+5. **Prerequisite bug:** may I open the unchecked-return-code fix for `type: netcdf` as its own issue and PR ahead of lane 2, per the issue-first rule?
 
 ## Lane 3 — Native Zarr v3
 
@@ -589,8 +655,8 @@ hosting requirements. [CANOE-111][q5] · [CANOE-115][chunk-ruling]
 
 - **Lane 1:** authored interface, deck key and compatibility section,
   regression evidence, estimates and ETA.
-- **Lane 2:** full section, exact read-back commands and raw receipts,
-  CI versions, reader and restart details, and ETA.
+- **Lane 2:** exact read-back commands and raw receipts, CI and wheel netCDF-C
+  versions, SNAPy reader and restart test results, and ETA.
 - **Lanes 3–5:** confirm the lane-specific questions and supply any missing
   measurement commands and ETAs when Xi's trigger is met.
 - **Lane 6:** authored section, confirmed file delivery, read workloads,
