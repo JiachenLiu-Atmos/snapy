@@ -614,6 +614,10 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
                 "x1-mass-covariance: true (its x1 reconstruction is the "
                 "normalized one, which the correction does not reach); "
                 "flux-covariance is supported with explicit x1 dynamics");
+    TORCH_CHECK(options->layout()->pz() == 1 || options->coord()->nghost() >= 2,
+                "experimental embedded gravity on a mesh split along x1 needs "
+                "at least two ghost layers: with one, cut cells on the seam "
+                "make the blocks differ from one block (#421)");
     TORCH_CHECK(!phydro->flux_covariance() || !phydro->options->icorr(),
                 "experimental embedded gravity with flux-covariance: true "
                 "requires explicit x1 dynamics (implicit-scheme 0): the "
