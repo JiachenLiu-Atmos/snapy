@@ -2,6 +2,7 @@
 // consumed by weighted state redistribution.
 #include <kintera/constants.h>
 
+#include <algorithm>
 #include <atomic>
 #include <kintera/thermo/thermo.hpp>
 #include <snap/bc/bc_func.hpp>
@@ -11,6 +12,7 @@
 #include <snap/eb/sphere_transport.hpp>
 #include <snap/eos/equation_of_state.hpp>
 #include <snap/mesh/meshblock.hpp>
+#include <vector>
 
 namespace snap {
 namespace {
@@ -339,6 +341,7 @@ class EmbeddedBoundaryUpdate {
     }
     op_ = std::make_unique<WeightedStateRedistribution>(
         g, data[1], periodic, periods_, inner_lo_, inner_hi_);
+    if (gravity) book_corrected_pe(block, periodic);
     if (gravity) {
       // Static reference on the redistribution stencil: rows IDN and IPR
       // hold rho0 and energy0, and the last row the potential phi.
@@ -430,6 +433,66 @@ class EmbeddedBoundaryUpdate {
   }
 
  private:
+  // #405: the cells state redistribution can write are those within one
+  // cell, diagonals included, of a cut or covered cell it sees: the owned
+  // box extended across seams by the same exchange as its geometry, wrapped
+  // on a single-block periodic axis. Taken there, the reach does not depend
+  // on the ghost depth (one column past a seam needs the neighbour's
+  // geometry two columns deep). It is mapped back to the block's cells; a
+  // ghost beside a physical boundary takes its mirror image, as the
+  // installed geometry does. The booking mask is built from it.
+  void book_corrected_pe(MeshBlockImpl const& block,
+                         std::array<bool, 3> const& periodic) const {
+    auto const& eb = *block.eb_geometry();
+    auto irregular =
+        box(eb.flags.ne(0).to(eb.volume_fraction.options()), lo_, hi_);
+    auto reach = extend(block, irregular, blocks_, false, periods_).gt(0.);
+    for (int d = 0; d < 3; ++d) {
+      int ax = reach.dim() - 1 - d;
+      auto n = reach.size(ax);
+      if (n == 1) continue;
+      auto grown = reach.clone();
+      if (periodic[d]) {
+        for (int k : {-1, 1}) grown.logical_or_(reach.roll(k, ax));
+      } else {
+        grown.narrow(ax, 1, n - 1).logical_or_(reach.narrow(ax, 0, n - 1));
+        grown.narrow(ax, 0, n - 1).logical_or_(reach.narrow(ax, 1, n - 1));
+      }
+      reach = grown;
+    }
+    auto layout = block.get_layout();
+    auto [l2, l3, l1] = layout->loc_of(layout->options->rank());
+    std::array<int, 3> loc{l1, l2, l3};
+    auto writable = reach;
+    for (int d = 0; d < 3; ++d) {
+      int ax = writable.dim() - 1 - d;
+      int n = eb.volume_fraction.size(-1 - d);
+      if (n == 1) continue;
+      int owned = hi_[d] - lo_[d];
+      bool split = blocks_[d] > 1;
+      bool below = split ? loc[d] > 0 || periods_[d] > 0 : periodic[d];
+      bool above =
+          split ? loc[d] < blocks_[d] - 1 || periods_[d] > 0 : periodic[d];
+      std::vector<int64_t> index(n);
+      for (int i = 0; i < n; ++i) {
+        int k = i - lo_[d];  // offset from the first owned cell
+        if (k < 0 && !below)
+          k = std::min(-1 - k, owned - 1);  // mirror
+        else if (k >= owned && !above)
+          k = std::max(2 * owned - 1 - k, 0);
+        else if (!split)
+          k = (k % owned + owned) % owned;  // single-block periodic wrap
+        // The booking reads one cell past the owned box; a ghost layer
+        // deeper than the exchanged halo is never read and takes the
+        // outermost exchanged layer.
+        index[i] = std::clamp<int64_t>(k + inner_lo_[d], 0, reach.size(ax) - 1);
+      }
+      writable = writable.index_select(
+          ax, torch::tensor(index, torch::kInt64).to(writable.device()));
+    }
+    gravity->book_corrected_pe(block, writable);
+  }
+
   // Owned-box reference rows of a moist EOS for the conserved state u: the
   // dry reference rho0 split by the vapor mass fractions Y of u (dry row
   // rho0 (1 - sum Y), vapor rows rho0 Y, condensates 0), the EOS energy at
@@ -535,15 +598,27 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
         !sphere && gravity->grav2() == 0. && gravity->grav3() == 0. &&
             gravity->non_hydrostatic() == 1. && !pscalar->nvar() &&
             !phydro->fp32() && phydro->options->conversion_order() == 2 &&
-            !phydro->flux_covariance() && !phydro->x1_mass_covariance() &&
             options->coord()->nx1() > 1 && !disabled[0] &&
             (!disabled[1] || options->coord()->global_nx2() == 1) &&
             (!disabled[2] || options->coord()->global_nx3() == 1) &&
             !options->layout()->periodic_z() &&
             Exchange(this).kind(0) != FaceKind::periodic,
         "experimental embedded gravity requires Cartesian FP64 dynamics, "
-        "vertical gravity, nonperiodic x1, second-order conversion and no flux "
-        "covariance or passive scalars");
+        "vertical gravity, nonperiodic x1, second-order conversion and no "
+        "passive scalars");
+    // #405: flux-covariance is paired with the corrected-PE gravity work.
+    // x1-mass-covariance corrects the well-balanced x1 reconstruction, which
+    // the embedded path replaces with the normalized one.
+    TORCH_CHECK(!phydro->x1_mass_covariance(),
+                "experimental embedded gravity does not support "
+                "x1-mass-covariance: true (its x1 reconstruction is the "
+                "normalized one, which the correction does not reach); "
+                "flux-covariance is supported with explicit x1 dynamics");
+    TORCH_CHECK(!phydro->flux_covariance() || !phydro->options->icorr(),
+                "experimental embedded gravity with flux-covariance: true "
+                "requires explicit x1 dynamics (implicit-scheme 0): the "
+                "vertical implicit solve books no corrected-PE gravity work "
+                "to pair with the covariance");
     TORCH_CHECK(
         e->thermo() && eb_background_temperature(*this) > 0. &&
             e->thermo()->Pref() > 0.,

@@ -416,6 +416,9 @@ snapy_add_python_test(test_eb_gravity TIMEOUT 120 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_moist_gravity TIMEOUT 300 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_sedimentation TIMEOUT 300 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_distributed TIMEOUT 120 LABELS "python;weighted-srd")
+# #405: flux-covariance with embedded gravity, paired with the corrected-PE
+# gravity work (install, pairing, conservation, seams)
+snapy_add_python_test(test_eb_flux_covariance TIMEOUT 600 LABELS "python;weighted-srd")
 snapy_add_python_test(test_mesh_exchange LABELS "python;exchange")
 snapy_add_python_test(test_cubed_sphere_vertical_velocity_exchange
                       LABELS "python;exchange;cubed-sphere;diagnostic")

@@ -104,8 +104,12 @@ require explicit transport. Both use total-state dynamics with the
 ideal-gas, ideal-moist, or moist-mixture EOS. Explicit transport and vertical
 implicit schemes 1 and 9 support experimental vertical gravity for Cartesian
 FP64 dynamics with any of these three EOS types and any number of vapor and
-condensate species, second-order conversion, and both flux covariance options
-disabled. Gravity requires a resolved, nonperiodic vertical direction and
+condensate species, second-order conversion, and ``x1-mass-covariance``
+disabled. ``flux-covariance`` is supported with explicit transport: it adds
+the x2/x3 covariance, built from the normalized face states, together with
+its O(dx1^2) partner, the corrected-PE gravity work, the pair the regular
+path books (#405). Both are dropped where the x1 stencil reaches a cut or
+covered cell; with the key off, embedded gravity books neither. Gravity requires a resolved, nonperiodic vertical direction and
 zero passive scalars. The well-balanced reference is a dry isothermal
 hydrostatic state with reference-state ``Pref`` at the bottom of the domain
 and the temperature ``eb-background-temperature`` under ``dynamics``. When
