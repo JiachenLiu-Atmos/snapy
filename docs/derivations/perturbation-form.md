@@ -102,8 +102,10 @@ PR merges and start from Zoey’s §3.3b.
 **Moist Gate 1 write-back, option (b).** Keep the gate bitwise.
 Skip exact-zero species increments and write NaN increments.
 The SNAPy lane 3 test must show a stored −0.0 survives a full
-step in an unchanged cell. Take the Kintera release carrying
-#165 as SNAPy’s dependency floor.
+step in an unchanged cell. CANOE-89 sets Kintera v2.7.0 as
+SNAPy’s planned floor. Xinyue owns the dependency bump in lane 1.
+[CANOE-89](https://fridica.atlassian.net/browse/CANOE-89) ·
+[Xi’s floor confirmation](https://app.slack.com/archives/C0C2D3PCW20/p1796784419989689)
 
 **Campaign counting rule.** Count net lines under `src/`, additions
 minus removals against each lane’s base, excluding blank lines,
@@ -1192,8 +1194,8 @@ zeros, and writes any NaN increment. An all-zero cell therefore
 has no writes. Moist Gate 1 compares the stored rows bitwise.
 Zoey’s SNAPy PR must test a stored −0.0 through one full step in an
 unchanged cell. Kintera closure (ii) and its exact-rest return test
-stay as ruled. This call-site rule takes effect with the release
-carrying #165 as SNAPy’s dependency floor (§3.7).
+stay as ruled. This call-site rule takes effect once lane 1
+sets SNAPy’s floor to Kintera v2.7.0 (§3.7).
 [Merged increment and flush](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L349-L412) ·
 [Sihe’s rev 3 option (b)](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L60-L72)
 
@@ -1250,20 +1252,32 @@ was green. All three approvals are on that head: Jiheng (CPU),
 Zoey (CPU and CUDA on RTX 5090) and Xinyue (CUDA). #164 later
 merged as `ece88148dad8b910f2ed090a70899e446b42bb52`
 and #165 as `134aabb906651e0d509b3d9af4860529a8809f69`.
-The verified `v2.6.16` tag resolves to
-`e34f5753240764f131619a274ce82ebf84090825`, before both merges.
-No release carrying #165 has been verified for this update.
-Under CANOE-89, lane 1 raises SNAPy’s Kintera floor to the release
-carrying #165 when it is available. Rebuild SNAPy consumers against
-that release or the pinned source containing #165 because the
-private Kintera layout changed.
-[Kintera #165](https://github.com/chengcli/kintera/pull/165) ·
-[Verified v2.6.16 tag](https://github.com/chengcli/kintera/tree/v2.6.16) ·
-[Sihe’s rev 3 release handoff](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L126-L129)
+GitHub resolves `v2.7.0` to
+`944b5b24f39af928174dab885622f42a25a2a89b`, whose parent is
+the #165 merge and whose grandparent is the #164 merge.
+Xi confirmed that 2.7.0 is published on PyPI and is the
+CANOE-89 dependency floor. Xinyue’s lane-1 PR owns the actual
+minimum-version bump. Rebuild SNAPy consumers against v2.7.0 or
+the corresponding pinned source because the private Kintera
+layout changed.
+[Verified v2.7.0 tag](https://github.com/chengcli/kintera/tree/v2.7.0) ·
+[Tag commit](https://github.com/chengcli/kintera/commit/944b5b24f39af928174dab885622f42a25a2a89b) ·
+[#165 merge](https://github.com/chengcli/kintera/commit/134aabb906651e0d509b3d9af4860529a8809f69) ·
+[#164 merge](https://github.com/chengcli/kintera/commit/ece88148dad8b910f2ed090a70899e446b42bb52) ·
+[PyPI 2.7.0](https://pypi.org/project/kintera/2.7.0/) ·
+[Xi’s publication and floor confirmation](https://app.slack.com/archives/C0C2D3PCW20/p1796784419989689)
 [Jiheng’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247028280) ·
 [Zoey’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247024944) ·
 [Xinyue’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247077801) ·
 [Sihe’s READY evidence summary](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573)
+
+Kintera v2.7.0 does not contain #170. Keep
+`forward_increments` outside CUDA graph capture until #170
+merges and SNAPy can use a release carrying it. The v2.7.0
+implementation still compares cached reference values with
+`torch::equal`.
+[Cache comparison at the #165 merge](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L360-L375) ·
+[Capture-safe cache follow-up](https://github.com/chengcli/kintera/pull/170)
 
 | Kintera test | Cases at the READY head |
 | --- | --- |
@@ -1734,7 +1748,9 @@ Not counted (tests, examples, docs): a Bryan perturbation deck and test script, 
 - **Sihe (Kintera).** #164 supplies the CANOE-79 option A setup
   and increment API under CANOE-73, and the exact-rest and
   FP32-vs-FP64 unit tests under CANOE-74. SNAPy’s use of the
-  new API and option (b) depend on the version floor carrying #165.
+  new API and option (b) use the planned v2.7.0 floor. Captured
+  `forward_increments` still depends on the merge and release
+  of #170 (§3.7).
 - **Lane 4.** Zoey proposes discussing a shared masked-write
   encoder for positivity (§3.4). The author handoff is pending.
 
@@ -1917,7 +1933,7 @@ balance, the saturation closure, and inactive limiter repairs.
 
 | Detail | Remaining decision or evidence |
 | --- | --- |
-| Reference setup | Verify the SNAPy integration and restart behavior with the released Kintera version. The local setup and restart measurements support using the FP64 master, as distinct from the FP32 round-trip result (§3.4a). |
+| Reference setup | Verify the SNAPy integration and restart behavior with Kintera v2.7.0. The local setup and restart measurements support using the FP64 master, as distinct from the FP32 round-trip result (§3.4a). |
 | SNAPy acceptance | Run the sealed-deck settling budget, Bryan comparison, and full-step moist rest with the option (b) −0.0 case. #165 supplies the Kintera inactive-cell return. SNAPy write-back verification remains due. |
 | F3 and F4 | Verify the `de = E' - KE` convention in a moving-column test. Admission wording F4(i)–(v) remains open. The deferred sink rest clause belongs to §3.3b. |
 | Deferred surface sink | File the follow-up after the lane 3 SNAPy PR merges. Verify wall scope, step-4.C admission, both VIC schemes, and accepted-step restart bookkeeping there. |
@@ -2296,10 +2312,11 @@ Update the subtotal as lane PRs supply their ruled counts.
   FP64 master values protect reference and geometry differences before they
   enter the FP32 step.
 - Verify SNAPy’s builder/Kintera integration using the FP64 master
-  at setup, during phase calls, and after restart. Both #164 and
-  #165 merged. Set the dependency floor to the release carrying
-  #165 once verified, then run the two CANOE-78 moist Gate 1
-  variants with the option (b) −0.0 case.
+  at setup, during phase calls, and after restart. Xinyue’s
+  lane-1 PR raises the dependency floor to Kintera v2.7.0 under
+  CANOE-89. Run the two CANOE-78 moist Gate 1 variants with the
+  option (b) −0.0 case. Keep captured `forward_increments`
+  gated on #170’s merge and release.
 - Run Straka Gate 2 with the stock energy rows. If it shows an
   energy-flux error, bring Cheng the measurements and line cost.
   Count any approved enthalpy split against the roughly 2,000-line
