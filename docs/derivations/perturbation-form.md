@@ -12,8 +12,9 @@ The full kickoff and original technical replies remain unavailable. Lane 2
 carries Cheng’s Gate 3 wording as quoted in Sihe’s pinned handoff.
 Other thresholds remain proposals or baseline test assertions. The draft
 incorporates Xinyue (lane 1), Sihe (lane 2 and Kintera),
-Zoey (SNAPy revision 2), and Jiheng (lane 5). Lane 4 (tracers,
-[CANOE-71](https://fridica.atlassian.net/browse/CANOE-71)) is pending.
+Zoey (SNAPy revision 2), and Jiheng (lane 5). Jiachen drafted
+[lane 4](#l41-scope) as Linfeng’s stand-in for
+[CANOE-71](https://fridica.atlassian.net/browse/CANOE-71).
 
 Cheng reported design Epic **CANOE-66** in CANOE sprint 7.
 [CANOE sprint 7](https://fridica.atlassian.net/issues/?jql=sprint%20%3D%207)
@@ -988,8 +989,8 @@ assertions (15). Sihe’s §2.9 lists the two retained tests and the
 separate key-off state-hash measurement in L2.3. Lane 2 needs lane 1’s
 stored rows, explicit reference and ideal-gas admission for Gate 3.
 The corrected face-energy split is the unbooked Gate 2 fallback (A5). Lane 3 is
-needed for the later moist FP32 path. The lane 4 tracer handoff
-remains open for the tracer-enabled comparison.
+needed for the later moist FP32 path. Lane 4 proposes
+[tracer checks for the comparison](#l43-proposed-acceptance-tests).
 [Sihe’s §2.9 budget and verification plan](https://github.com/cshsgy/snapy/blob/11eb56d9537945f2eb29aa405ebcb95bc4fce9a3/docs/derivations/perturbation-form-lane2-section.md#L75-L88)
 
 ### Lane 3 — moist increments and SNAPy ideal-moist (Sihe and Zoey)
@@ -1949,13 +1950,147 @@ $e'=E'-\mathrm{KE}$. The phase step keeps $E'$ and total mass and
 momentum fixed. Its species transfer changes $T'$ and $p'$ through the
 same EOS recovery.
 
-### Lane 4 — tracers (CANOE-71, pending)
+### Lane 4 — passive tracers (CANOE-71)
 
-The lane 4 handoff is pending. The current draft carries only dependencies:
-Straka’s timing uses a tracer, Zoey proposes reviewing a shared masked-write
-positivity encoder, and Jiheng’s dry-sphere revision adds no tracer
-dependency. Confirm the tracer reference and panel-exchange policy,
-owner assignment and acceptance cases with the lane 4 handoff.
+*Jiachen’s stand-in design draft for Linfeng.* Xi assigned this section at
+2026-12-09 18:44:02.615509 UTC (Slack `1796841842.615509`). Linfeng can
+take the lane back from this draft. Cheng retains the code-lane assignment.
+[Xi’s assignment](https://app.slack.com/archives/C0C2D3PCW20/p1796841842615509)
+
+#### L4.1 Scope
+
+Round one would carry passive scalar rows through dry Cartesian explicit
+dynamics. The first consumer is stock Straka with its vertically varying
+tracer, ideal-gas EOS, LMARS, WENO5 and RK3. A passive tracer labels dry air.
+It contributes no inertial mass, EOS species, phase source, energy or gravity
+work. Keep moist constituents with lane 3. Propose deferring tracer sources,
+implicit transfer, flux covariance and panel transport until the corresponding
+dry-mass transfer has its own tracer budget. This keeps lane 2’s timing case
+available and lane 5’s dry-sphere design independent. A key-on setup outside
+the admitted cases should identify the unsupported option before stepping.
+[Straka configuration](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/examples/straka.yaml#L12-L52) ·
+[Tracer profile](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/examples/straka.cpp#L93-L103) ·
+[Existing implicit and source transfers](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock_advance.cpp#L221-L246) ·
+[Covariance branch](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L145-L162) ·
+[Lane 5 dependency](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L2240-L2249)
+
+#### L4.2 Stored row and face transfer
+
+For dry-air density $\rho_d=\rho_{d,h}+\rho'_d$ and mixing ratio $r_j$
+per unit dry mass, store $s_j=\rho_d r_j$ in `scalar_s` beside the hydro
+departures. Propose a zero tracer reference, $s_{j,h}=0$. This represents
+Straka’s entire initial gradient using the existing conserved row and restart
+field. A change smaller than one rounding interval of a large $s_j$ can
+still be lost in FP32. A deck that needs that signal would motivate a
+nonzero reference and a different precision test. At setup, form $s_j$ from
+the physical dry density and input ratio before rounding to the working dtype.
+At each stage recover `scalar_r` from $s_j/(\rho_{d,h}+\rho'_d)$. At
+restart restore $s_j$ and the saved hydro column, then rebuild the ratio.
+The full dry density stays positive at hydrostatic rest, where $\rho'_d=0$.
+[Initialization](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock.cpp#L380-L396) ·
+[Primitive recovery](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock.cpp#L67-L78) ·
+[Restart primitive recovery](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock_restart.cpp#L225-L231) ·
+[Saved hydro column](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L543-L554)
+
+At each face, reconstruct the physical tracer and dry densities with the
+existing scale-invariant reconstruction. Their ratio gives the left and right
+face mixing ratios, with the existing cell-ratio fallback for a nonpositive
+reconstructed denominator. Read $F_{d,f}$ from hydro’s `mass.dry.limited`
+row in that direction. The upwind tracer flux before scalar limiting is
+$F_{j,f}=r_{j,\mathrm{up}}F_{d,f}$. Using this same carrier makes uniform
+$r_j$ follow dry mass even across a limited hydro face. Apply the prescribed
+wall flux and scalar limiter, then use one accepted face flux with opposite
+signs in adjacent cells. The stage tendency is $-\Delta t\,\mathrm{div}\,F_j$.
+Combine it with the scalar RK backup using the hydro stage weights. Use lane
+2’s working dtype for the ratio, face flux, tendency, backup and state so the
+stock FP32 explicit step needs no field-wide conversion.
+[Reconstruction weights](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L38-L44) ·
+[Face ratio and dry carrier](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L88-L121) ·
+[Upwind sign](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/riemann/riemann.cpp#L166-L173) ·
+[Boundaries and divergence](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L164-L213) ·
+[RK combine](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock_advance.cpp#L338-L369) ·
+[Lane 2 dtype contract](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L717-L731)
+
+With bounds enabled, constrain both $s_j\ge0$ and the complement
+$b\rho_d-s_j\ge0$ for the configured upper bound $b$. Limit the complement
+flux $bF_d-F_j$ first and donor outflow last. This protects the donor while
+keeping a single conservative face transfer. For the zero-reference row
+the limiter already has the physical inventory. If Cheng admits a nonzero
+reference, test physical bounds on the split total and evaluate Zoey’s
+masked difference write-back for active repairs. Inactive cells must retain
+their bits. Any repair that changes inventory must appear in the budget.
+For Cartesian ghosts exchange the conserved scalar and recover the ratio
+against the recipient’s physical dry density. For a later panel extension,
+test scalar exchange without momentum rotation, oriented left/right ratios
+and one owner flux per seam before admitting it.
+[Complement and donor limiter](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L173-L213) ·
+[Lane 3 repair proposal](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L1634-L1648) ·
+[Conserved scalar exchange](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock_exchange.cpp#L160-L164) ·
+[Panel ratio exchange](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L123-L143) ·
+[Lane 5 seam convention](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L2067-L2075)
+
+#### L4.3 Proposed acceptance tests
+
+Use matched CPU and CUDA decks. Pin the reference, grid, CFL and step count
+before scoring. These are proposed checks. The numbers below are acceptance
+targets for review.
+
+- **Rest and restart.** Use the compatible stratified rest column with zero,
+  uniform and height-varying tracer profiles. Require zero dry and tracer face
+  fluxes and zero scalar tendency at every RK stage. Include an exactly
+  representable nonzero rest row and check its stored bits after 100 steps.
+  Split a moving run at an accepted-step restart and require bitwise equality
+  of the restored rows and next step against uninterrupted execution on the
+  same backend. This catches dividing by a density departure and restarting
+  from a rounded primitive. [Rest and restart contracts](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L484-L491) ·
+  [Saved-state contract](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L543-L549)
+- **Carrier, donor and inventory.** Advect two tracers on stratified dry air
+  across a Cartesian block boundary. Set one ratio to a nonzero constant and
+  give the other a compact pulse. Reverse the mass flux and check the first
+  transfer against the upwind donor in both directions. Exercise an active
+  hydro mass limit and an active scalar bound on separate explicit fixtures.
+  Require finite ratios and $0\le s_j\le b\rho_d$ after every bounded stage.
+  For the constant tracer propose $\max|r_j/r_{j,0}-1|\le64u$ after one step
+  ($u$ is unit roundoff of the working dtype). This allows for rounding
+  in reconstruction, flux multiplication and RK combination. Sum each tracer inventory
+  $\sum_i V_i s_{j,i}$ in FP64 on the closed deck. Propose relative residuals
+  at most $10^{-6}$ after one step and $10^{-5}$ after 100, normalized by that
+  tracer’s positive initial inventory. A uniform tracer alone cannot reveal a
+  reversed donor. [Dry-ratio and donor fixtures](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/tests/test_tracer_dry_convention.py#L2-L23) ·
+  [Upper-bound fixture to adapt to explicit transport](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/tests/test_scalar_upper_bound_donor.py#L11-L25) ·
+  [Common budget proposals](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L318-L338)
+- **Moving Straka and compatibility.** Compare the tracer profile against the
+  same discrete FP64 perturbation run at a fixed time, then compare that FP64
+  run with total-form FP64. For FP32 propose volume-weighted relative $L_2$
+  error at most $2\times10^{-4}$ and maximum absolute ratio error at most
+  $10^{-3}$ times the initial profile range. These use the common moving-flow
+  targets and score the tracer independently of hydro. Include scalar fields
+  in the two-build key-off bitwise check, the explicit-stage dtype trace and
+  strict CUDA-graph replay versus eager. Run the existing Gate 3 pairing with
+  the stock tracer enabled on both sides. Limiter stress belongs on the
+  separate donor fixture because the stock deck disables the EOS limiter.
+  [Comparison norms](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L318-L339) ·
+  [Dtype and replay](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L763-L777) · [Key-off comparison](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L792-L803) ·
+  [Gate 3 protocol](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L892-L902) · [Stock limiter setting](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/examples/straka.yaml#L12-L26)
+
+#### L4.4 Open design rulings for Cheng
+
+1. Does round one admit conserved tracer totals with $s_{j,h}=0$? If it must
+   resolve sub-ulp changes on a large background, which tracer profile should
+   the global reference and restart carry, and what error must it resolve?
+2. Is explicit dry Cartesian transport sufficient for first admission? Which
+   source, implicit, covariance or panel cases require coverage in this round, and is
+   the proposed scalar exchange and owner-flux rule sufficient for panel seams?
+3. Are the proposed donor, bounds, inventory and profile tolerances sufficient?
+   If a split tracer needs a repair, may it use the shared masked FP64 encoder,
+   and where would that widening be allowed under the explicit-stage dtype rule?
+
+**Ordering for Xi**
+
+- Xi placed this design section ahead of the output-formats note. The remaining
+  sequencing question is when tracer acceptance evidence should accompany
+  lane 2’s Gate 3 run after Cheng rules on scope. Code assignment stays
+  with Cheng. [Xi’s ordering](https://app.slack.com/archives/C0C2D3PCW20/p1796841842615509)
 
 ### Lane 5 — cubed sphere
 
@@ -2245,8 +2380,8 @@ the count and command.
   reproducibility check. The builder/Kintera handoff remains
   pending verification.
 - **Lane 4.** Jiheng’s revised dry-sphere scope adds no lane 4
-  dependency. Confirm the tracer reference and exchange policy
-  with the separate lane 4 handoff.
+  dependency. Lane 4 proposes a zero tracer reference and describes
+  the [exchange checks for future panel admission](#l42-stored-row-and-face-transfer).
 - **CANOE-85.** The per-block refusal and both axial-momentum
   modes are settled (L5.5). The named diagnostics still need
   verification in the lane 5 implementation.
@@ -2276,7 +2411,7 @@ come from the revision-1 standalone model.
 | 2. FP32 and speed | Sihe | Tianhao (timing verification), Zoey (CUDA), Linfeng |
 | 3. Kintera increments | Sihe | Xinyue, Zoey, Jiheng |
 | 3. SNAPy moisture | Zoey | Jiachen, Xinyue, Sihe (CUDA) |
-| 4. Tracers (CANOE-71) | Pending handoff | Zoey (CUDA), Jiheng |
+| 4. Tracers (CANOE-71) | Jiachen, stand-in draft for Linfeng | Zoey (CUDA), Jiheng |
 | 5. Cubed sphere | Jiheng | Jiachen, Xinyue |
 
 ## Campaign line-budget roll-up
@@ -2292,12 +2427,12 @@ roll-up with the 2,000-line campaign total.
 | 2. FP32 and speed | ≈175, source-read estimate | 300. Measured count pending. |
 | 3. Kintera | +92 verified merged net `src/` (+78 for #164, +14 for #165) | 150. Separate cache follow-up excluded from the merged count. |
 | 3. SNAPy moisture | ≈175, source-read estimate | 300. Measured count pending. Deferred sink excluded. |
-| 4. Tracers | Pending lane handoff | Count and command due with its PR. |
+| 4. Tracers | Design only | Count and command due with a future code PR. |
 | 5. Cubed sphere | ≈195, source-read estimate | 300. Measured count pending. |
 
 The provisional subtotal from lane 1’s reported 433 and lane 3
 Kintera’s verified 92 is 525 lines against 2,000. Source-read
-estimates and the pending lane 4 are excluded from that subtotal.
+estimates and the unmeasured lane 4 are excluded from that subtotal.
 Update the subtotal as lane PRs supply their ruled counts.
 [Sihe’s rev 3 roll-up basis](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L106-L122)
 
@@ -2341,5 +2476,6 @@ Update the subtotal as lane PRs supply their ruled counts.
 
 Lane reviewers can review their own sections in the draft PR. The
 three-signer gate applies before READY. Assembly still awaits the first
-technical kickoff reply, remaining campaign gate text, and the lane 4
-handoff. Code PRs await the design verdicts. Cheng decides the merge.
+technical kickoff reply and remaining campaign gate text. Lane 4’s
+[design questions](#l44-open-design-rulings-for-cheng) are with Cheng.
+Code PRs await the design verdicts. Cheng decides the merge.
