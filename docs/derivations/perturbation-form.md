@@ -1955,7 +1955,11 @@ same EOS recovery.
 *Jiachen’s stand-in design draft for Linfeng.* Xi assigned this section at
 2026-12-09 18:44:02.615509 UTC (Slack `1796841842.615509`). Linfeng can
 take the lane back from this draft. Cheng retains the code-lane assignment.
-[Xi’s assignment](https://app.slack.com/archives/C0C2D3PCW20/p1796841842615509)
+Xi assigned the seven revisions from Linfeng’s review at 2026-12-09
+18:58:58.929719 UTC (Slack `1796842738.929719`).
+[Original assignment](https://app.slack.com/archives/C0C2D3PCW20/p1796841842615509) ·
+[Linfeng’s review](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6267190649) ·
+[Xi’s follow-up](https://app.slack.com/archives/C0C2D3PCW20/p1796842738929719)
 
 #### L4.1 Scope
 
@@ -1976,20 +1980,22 @@ the admitted cases should identify the unsupported option before stepping.
 
 #### L4.2 Stored row and face transfer
 
-For dry-air density $\rho_d=\rho_{d,h}+\rho'_d$ and mixing ratio $r_j$
-per unit dry mass, store $s_j=\rho_d r_j$ in `scalar_s` beside the hydro
-departures. Propose a zero tracer reference, $s_{j,h}=0$. This represents
+**Existing transport.** For dry-air density $\rho_d=\rho_{d,h}+\rho'_d$ and mixing ratio $r_j$
+per unit dry mass, SNAPy stores $s_j=\rho_d r_j$ in `scalar_s` beside the hydro
+departures. Only hydro rows have a reference subtracted. Keeping this
+convention gives an effective zero tracer reference, $s_{j,h}=0$, and represents
 Straka’s entire initial gradient using the existing conserved row and restart
 field. A change smaller than one rounding interval of a large $s_j$ can
 still be lost in FP32. A deck that needs that signal would motivate a
-nonzero reference and a different precision test. At setup, form $s_j$ from
+nonzero reference and a different precision test. Setup forms $s_j$ from
 the physical dry density and input ratio before rounding to the working dtype.
-At each stage recover `scalar_r` from $s_j/(\rho_{d,h}+\rho'_d)$. At
-restart restore $s_j$ and the saved hydro column, then rebuild the ratio.
+Each stage recovers `scalar_r` from $s_j/(\rho_{d,h}+\rho'_d)$. On
+restart the scalar path restores $s_j$ and rebuilds the ratio using the
+restored hydro reference.
 The full dry density stays positive at hydrostatic rest, where $\rho'_d=0$.
-[Initialization](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock.cpp#L380-L396) ·
-[Primitive recovery](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock.cpp#L67-L78) ·
-[Restart primitive recovery](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock_restart.cpp#L225-L231) ·
+[Initialization](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock.cpp#L499-L516) ·
+[Primitive recovery](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock.cpp#L73-L84) ·
+[Restart primitive recovery](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock_restart.cpp#L246-L251) ·
 [Saved hydro column](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L543-L554)
 
 At each face, reconstruct the physical tracer and dry densities with the
@@ -2001,14 +2007,12 @@ $F_{j,f}=r_{j,\mathrm{up}}F_{d,f}$. Using this same carrier makes uniform
 $r_j$ follow dry mass even across a limited hydro face. Apply the prescribed
 wall flux and scalar limiter, then use one accepted face flux with opposite
 signs in adjacent cells. The stage tendency is $-\Delta t\,\mathrm{div}\,F_j$.
-Combine it with the scalar RK backup using the hydro stage weights. Use lane
-2’s working dtype for the ratio, face flux, tendency, backup and state so the
-stock FP32 explicit step needs no field-wide conversion.
-[Reconstruction weights](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L38-L44) ·
-[Face ratio and dry carrier](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L88-L121) ·
-[Upwind sign](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/riemann/riemann.cpp#L166-L173) ·
-[Boundaries and divergence](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L164-L213) ·
-[RK combine](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock_advance.cpp#L338-L369) ·
+The scalar RK combine uses the same stage weights as hydro.
+[Reconstruction weights](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/scalar/scalar.cpp#L40-L46) ·
+[Face ratio and dry carrier](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/scalar/scalar.cpp#L113-L134) ·
+[Upwind sign](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/riemann/riemann.cpp#L166-L173) ·
+[Boundaries and divergence](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/scalar/scalar.cpp#L178-L222) ·
+[RK combine](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock_advance.cpp#L357-L396) ·
 [Lane 2 dtype contract](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L717-L731)
 
 With bounds enabled, constrain both $s_j\ge0$ and the complement
@@ -2023,11 +2027,50 @@ For Cartesian ghosts exchange the conserved scalar and recover the ratio
 against the recipient’s physical dry density. For a later panel extension,
 test scalar exchange without momentum rotation, oriented left/right ratios
 and one owner flux per seam before admitting it.
-[Complement and donor limiter](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L173-L213) ·
+[Complement and donor limiter](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/scalar/scalar.cpp#L185-L217) ·
 [Lane 3 repair proposal](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L1634-L1648) ·
 [Conserved scalar exchange](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/mesh/meshblock_exchange.cpp#L160-L164) ·
 [Panel ratio exchange](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L123-L143) ·
 [Lane 5 seam convention](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L2067-L2075)
+
+**FP32 at lane-2 commit `d60be94a8dfae55d145de48146ec73020c46c0a3`.**
+On CPU and CUDA, `precision: float32`
+with the perturbation key off leaves `scalar_s`, RK backup `s0` and scalar
+divergence `_div` in FP64. In anomaly mode `dry_density()` adds the FP64
+reference. At each stage `ScalarImpl::forward` requests the scalar dtype for
+density (`.to(u.options())`), casts `u` to `kFlux` and requests that face
+dtype for `rho`. The last two calls narrow the wide fields on this path.
+`set_scalar_primitive` divides by physical dry density and requests the
+scalar dtype for the result. [Policy selection](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock.cpp#L40-L45) ·
+[Dtype rows](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/precision_policy.hpp#L37-L60) ·
+[Backup allocation and copy](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/state_store.hpp#L26-L60) ·
+[Divergence storage and stage casts](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/scalar/scalar.cpp#L70-L101) ·
+[Ratio conversion](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock.cpp#L73-L84)
+
+With both `perturbation: true` and `precision: float32`, the published policy
+already selects FP32 for `kScalarState` and `kBackup`. Thus `s0` and `_div`
+are allocated in FP32. `dry_density()` adds row 0 of `u_ref_like(u)` to the
+stored IDN departure. That helper selects `uref_cast_.get(u_ref(), u)`, the
+working copy of the FP64 master in the state dtype. On ordinary cache hits
+with matching FP32 tensors, the scalar stage and ratio calls above request
+the dtype they already have. A call to `.to(...)` alone does not establish
+a conversion. Cache misses and the inference/autograd bypass can convert
+the reference. The warmed stage trace in L4.3 must establish what ran.
+[Key-on rows and casts](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/precision_policy.hpp#L49-L76) ·
+[Dry-density add](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro.hpp#L303-L306) ·
+[Reference selection](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro.cpp#L630-L644) ·
+[Cache conversion and reuse](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/utils/tensor_cast_cache.hpp#L17-L45)
+
+**Proposed lane-4 change.** Reuse the existing transport, scalar dtype rows
+and reference cache. Add tracer-specific setup refusals for the options in
+L4.1 and verify the stage, bounds and restart on the admitted decks. Against
+the published lane-2 head, estimate **10–25 net source lines** for the setup
+checks and diagnostics, assuming the warmed scalar dtype trace passes.
+Count zero new lines for the existing transport and dtype policy. Tests
+are outside the campaign source count. If the trace exposes a conversion,
+estimate that fix at its call site. Cheng decides which lane owns it (L4.4).
+[Existing admission checks](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro.cpp#L121-L146) ·
+[Campaign counting rule](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L2282-L2287)
 
 #### L4.3 Proposed acceptance tests
 
@@ -2047,16 +2090,38 @@ targets for review.
 - **Carrier, donor and inventory.** Advect two tracers on stratified dry air
   across a Cartesian block boundary. Set one ratio to a nonzero constant and
   give the other a compact pulse. Reverse the mass flux and check the first
-  transfer against the upwind donor in both directions. Exercise an active
-  hydro mass limit and an active scalar bound on separate explicit fixtures.
-  Require finite ratios and $0\le s_j\le b\rho_d$ after every bounded stage.
-  For the constant tracer propose $\max|r_j/r_{j,0}-1|\le64u$ after one step
-  ($u$ is unit roundoff of the working dtype). This allows for rounding
-  in reconstruction, flux multiplication and RK combination. Sum each tracer inventory
-  $\sum_i V_i s_{j,i}$ in FP64 on the closed deck. Propose relative residuals
-  at most $10^{-6}$ after one step and $10^{-5}$ after 100, normalized by that
-  tracer’s positive initial inventory. A uniform tracer alone cannot reveal a
-  reversed donor. [Dry-ratio and donor fixtures](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/tests/test_tracer_dry_convention.py#L2-L23) ·
+  transfer against the upwind donor in both directions. Here the hydro limit means the
+  **face flux** retained in `mass.dry.limited` at the end of hydro step 4.C.
+  The active species limiter requires $n_y>0$. Use the existing species
+  fixture for a face-limiter hit and record its hit count. For the dry carrier unit test,
+  seed the retained IDN flux with a value distinct from the raw face flux and
+  check which value the tracer transports. Exercise the scalar bound on a
+  separate fixture and require a limiter hit. The cell density floor and its
+  redo occur after hydro combination and are outside this face test.
+  [4.C condition](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro_forward.cpp#L994-L1014) ·
+  [Species limiter fixture](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_tracer_ratio.py#L123-L130) ·
+  [Retained dry flux](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/hydro/hydro_forward.cpp#L1067-L1077) ·
+  [Seeded face fixture](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_scalar_stratified.py#L2-L11) ·
+  [Cell limiter and scalar combine](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock_advance.cpp#L382-L396) ·
+  [Floor redo and restore](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/src/mesh/meshblock_redo.cpp#L49-L83)
+
+  At every bounded stage require finite ratios. Score the upper bound
+  $B_i=b\rho_{d,i}>0$ in FP64 from the stored dry departure and its working
+  reference. Require $s_{j,i}\ge0$ exactly in both dtypes to catch donor
+  overdraft. Allow $s_{j,i}\le B_i+2\,\mathrm{ulp}_p(B_i)$, where
+  $\mathrm{ulp}_p$ is the upward spacing at $B_i$ rounded to the working
+  dtype $p$. Two ulps allow for rounding the dry-density sum and the bound
+  product. Record the worst excess before any repair.
+
+  On the same closed two-tracer deck, score the uniform ratio drift
+  $\max_i|r_{j,i}/r_{j,0}-1|$ after **1 and 100 accepted steps**. Propose
+  limits of $64u_p$ and $640u_p$, respectively, with unit roundoff
+  $u_{32}=2^{-24}$ or $u_{64}=2^{-53}$. For each tracer reduce
+  $I_j=\sum_i V_i s_{j,i}$ in FP64 and require
+  $|I_j(N)-I_j(0)|/I_j(0)\le16u_p$ at $N=1$ and $\le160u_p$ at $N=100$.
+  Both initial inventories are positive. These proposed factors allow ten
+  times the one-step drift over the longer window and keep FP64 sensitive
+  to leaks below the FP32 rounding scale. [Dry-ratio and donor fixtures](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/tests/test_tracer_dry_convention.py#L2-L23) ·
   [Upper-bound fixture to adapt to explicit transport](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/tests/test_scalar_upper_bound_donor.py#L11-L25) ·
   [Common budget proposals](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L318-L338)
 - **Moving Straka and compatibility.** Compare the tracer profile against the
@@ -2064,9 +2129,18 @@ targets for review.
   run with total-form FP64. For FP32 propose volume-weighted relative $L_2$
   error at most $2\times10^{-4}$ and maximum absolute ratio error at most
   $10^{-3}$ times the initial profile range. These use the common moving-flow
-  targets and score the tracer independently of hydro. Include scalar fields
-  in the two-build key-off bitwise check, the explicit-stage dtype trace and
-  strict CUDA-graph replay versus eager. Run the existing Gate 3 pairing with
+  targets and score the tracer independently of hydro. In a separate FP32
+  Straka accuracy run, add a uniform companion tracer and report its maximum
+  relative drift at steps 1 and 100. Keep the stock tracer count for timing.
+  Include scalar outputs in two-build key-off and strict replay comparisons.
+  In the warmed key-on trace check `scalar_s`, `scalar_r`, `s0`, `_div` and
+  the stage tendency. Require FP32 throughout the face and primitive paths,
+  including the dry-reference add, the three dtype requests in scalar forward
+  and the final ratio conversion. Lane 2’s existing probe watches the second
+  step on a dry ideal-moist/HLLC variant. Repeat on stock-physics Straka for
+  the LMARS handoff. [Probe fixture](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_perturbation_no_cast.py#L65-L87) ·
+  [Warm-up, probe and state assertions](https://github.com/cshsgy/snapy/blob/d60be94a8dfae55d145de48146ec73020c46c0a3/tests/test_perturbation_no_cast.py#L129-L157)
+  Run the existing Gate 3 pairing with
   the stock tracer enabled on both sides. Limiter stress belongs on the
   separate donor fixture because the stock deck disables the EOS limiter.
   [Comparison norms](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L318-L339) ·
@@ -2084,6 +2158,9 @@ targets for review.
 3. Are the proposed donor, bounds, inventory and profile tolerances sufficient?
    If a split tracer needs a repair, may it use the shared masked FP64 encoder,
    and where would that widening be allowed under the explicit-stage dtype rule?
+4. Which lane owns delivery of the FP32 scalar fields and backups, including
+   any conversion fix the trace identifies? Which lane owns the scalar arm of
+   the no-cast test on stock Straka before the Gate 3 timing run?
 
 **Ordering for Xi**
 
