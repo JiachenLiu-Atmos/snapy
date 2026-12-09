@@ -32,7 +32,9 @@ label reported measurements, calculated sizes, estimates and planned gates.
 
 Xi orders the work against the running campaigns. Design questions and each
 READY PR go to Cheng. Cheng confirmed the two roles in his kickoff reply
-(`1796801063.628449`).
+(`1796801063.628449`). The Jira links below follow Cheng's sprint
+reconciliation receipt (`1796801368.351289`).
+[CANOE sprint 9][canoe-sprint] · [CANOE-100 ordering comment][canoe-order]
 
 ### Ordering questions for Xi
 
@@ -46,32 +48,39 @@ READY PR go to Cheng. Cheng confirmed the two roles in his kickoff reply
 ### Design rulings for Cheng
 
 - **Q1, native Zarr library.** Choose a small in-house writer using libzstd
-  or a library. Lane 3's fallback is zarrs through its C FFI.
+  or a library. Lane 3's fallback is zarrs through its C FFI. [CANOE-107][q1]
 - **Q2, cubed-sphere layout.** Choose an explicit face axis or the current
   3×2 tiling. Align native Zarr, BP5 global selections and the website reader,
-  and confirm the NCZarr per-block representation.
+  and confirm the NCZarr per-block representation. [CANOE-108][q2]
 - **Q3, write cost.** Set a per-step budget for lanes 3–5 before timing and
-  decide how to account for the async and SST queues.
+  decide how to account for the async and SST queues. [CANOE-109][q3]
 - **Q4, async collectives.** Keep collectives on the step thread as lane 4
   proposes, or allow a separate worker communicator with a defined failure
-  protocol.
-- **Q5, website layout, chunks and ownership.** Retain lane 6's **256×256**
+  protocol. [CANOE-110][q4]
+- **Q5, website layout on the cubed sphere.** Decide whether the site
+  consumes a face axis or per-face products and who publishes its metadata.
+  [CANOE-111][q5]
+- **Lane 6 chunk shape and ownership.** Retain lane 6's **256×256**
   horizontal chunk contract. Decide how the site should receive those chunks
   when a 256×256 grid crosses a block edge or a face boundary. Can Zoey's
   smaller block-aligned storage chunks feed a website product that preserves
   256×256 while honoring lane 3's one-writer-per-chunk requirement? Decide
-  who owns those chunks, whether a separate publication step is needed, and
-  whether the site consumes a face axis or per-face products. Also rule on
-  x1 extent, edge chunks, and ownership of coordinates and reduced fields.
-  The numbers and evidence limits are below.
-- **Q6, packaging.** Decide whether wheels ship native Zarr with libzstd or
-  build with `ZARR=OFF`. Confirm CI and wheel coverage for the other optional
-  formats.
+  who owns those chunks and whether a separate publication step is needed.
+  Also rule on x1 extent, edge chunks, and ownership of coordinates and
+  reduced fields. The numbers and evidence limits are below.
+  [CANOE-115][chunk-ruling]
+- **Q6, packaging.** Decide whether release wheels enable native Zarr and
+  ADIOS2, including whether libzstd ships with Zarr. Confirm CI coverage
+  for those configurations. [CANOE-112][q6]
+- **Queue access to lane 1's device table.** Rule on whether the queue
+  consults the per-sink dtype/device table to prepare the ADIOS2 host
+  snapshot. Cheng recorded this open question on the lane 4 Epic.
+  [CANOE-104 comment 10336][queue-agreement]
 - **Q7, BP5 ownership.** Decide whether to ship serial per-rank BP5 with an
   index first or require a shared MPI dataset. If serial ships first, decide
   whether the shared dataset belongs in CI or a follow-up.
 
-#### Q5 inputs on chunk shape and writer ownership
+#### Chunk shape and writer ownership inputs
 
 | Lane | Sourced shape and owner | Reported evidence and gaps |
 | --- | --- | --- |
@@ -126,8 +135,10 @@ Pending from the author, with source, build and tests counted separately.
 Confirm the seam call order and the number of calls per block, process and
 stream. Specify where combine and the dtype conversion live, whether dtype
 and device are per sink or stream, which keys can be aliases, and the
-layout and rank data each sink receives. Confirm which lane 1 baseline
-downstream branches may stack on.
+layout and rank data each sink receives. Cheng still needs to rule on
+whether the queue consults the lane 1 per-sink dtype/device table to choose
+the ADIOS2 snapshot. See the [lane 4 handoff](#snapshot-and-adios2-handoff).
+The stacking milestone remains in Xi's ordering list.
 
 ## Lane 2 — NCZarr via netCDF-C
 
@@ -144,7 +155,7 @@ before enabling NCZarr. [NetCDF error checks and write path][netcdf]
 
 Start with per-block stores and a fixed-length time dimension. A block's
 owning rank writes its store with Zoey's proposed block-aligned chunk shape
-in the Q5 inputs.
+in the chunk shape and writer ownership inputs.
 Refuse combine. Future combine would need `.zarr` suffix handling, recursive
 deletion and store URLs for opens and creates. Restart rewrites an existing
 store for that output, consistent with the reported overwrite check.
@@ -212,8 +223,9 @@ Static coordinates use the matching edge blocks. [Panel map][panel] ·
 [Range and axes][axes] · [NetCDF dimensions and metadata][netcdf-layout]
 
 Use one block-interior shard per time and face, with the proposed inner chunk
-in the Q5 inputs. `shards: block` is the default. Smaller shards and overridden
-`chunks` must divide the block. Keep one writer for each chunk by assigning
+in the chunk shape and writer ownership inputs. `shards: block` is the default.
+Smaller shards and overridden `chunks` must divide the block.
+Keep one writer for each chunk by assigning
 each whole shard to one block owner, with no root gather. Proposal for v1 is
 to refuse unsupported keys
 by name, including oversized shards, ghosts, face-grid fields, slices and
@@ -302,9 +314,10 @@ pending.
 ### Scope and dependencies
 
 **Author:** Xinyue. **ETA:** pending. Queue rank-local NetCDF and NCZarr
-writes and native Zarr shards. Queue host BP5 only if its write and
-`EndStep` are rank-local. Restart, budget, PNetCDF and device-tensor sinks
-run synchronously in the proposed first version. The lane needs lane 1's
+writes and native Zarr shards. ADIOS2 can use the proposed host path when
+its write and `EndStep` are rank-local. Restart, budget, PNetCDF and
+sinks that require device tensors run synchronously in the proposed
+first version. The lane needs lane 1's
 block-free context, lifecycle, dtype and device declaration, and a split
 between rank-local I/O and collectives. The queue is off at depth zero.
 `make_outputs` currently writes synchronously before resetting stats and
@@ -327,6 +340,21 @@ needed because output fields can be live views and single-block capture
 uses global mode. Thread safety of metadata reads and stability of the
 grid are hypotheses to confirm. [Live views][views] · [Reset stats][reset] ·
 [Graph capture mode][capture] · [Coordinate setup][coordinates]
+
+#### Snapshot and ADIOS2 handoff
+
+Sihe and Xinyue propose using the pinned host snapshot with the ADIOS2
+queue enabled. The step thread casts to float32 on the GPU unless
+`precision: float64` was requested, completes the copy to pinned host
+memory before enqueueing, and gives the worker that snapshot. Worker
+`Put` and `EndStep` use host memory. With the queue off, device-direct
+`Put` runs on the step thread in a CUDA-enabled ADIOS2 build. See the
+[lane 5 CUDA paths](#adios2-cuda-paths). Whether the queue consults the
+lane 1 per-sink dtype/device table to choose the snapshot remains a
+Cheng ruling. See the kickoff exchange (`1796800824.501599` and
+`1796800898.848159`). [CANOE-104 comment 10336][queue-agreement]
+
+#### Collective ordering and drains
 
 Under Q4 option A, the step thread runs all inter-rank collectives, including
 Gloo, UCX, pinc and any MPI. Following local writes, it runs the deferred
@@ -381,8 +409,11 @@ finalize cleanup, and rank-wide failure with a 60 s timeout. For a depth-one
 queue with 20 pushes and a 50 ms mock sink, require all 20 contiguous
 outputs and at least one blocked push. Run CUDA graph and eager comparisons
 with one and several blocks, FP32 and FP64, and a dt change that forces
-recapture. For Q3, time Straka 1024×4096 with output disabled, synchronous
-output and queued output at every step and at deck cadence. Record medians
+recapture. Capture equivalence with the CUDA-free worker remains a
+hypothesis pending the [lane 5 equal-values gate](#adios2-cuda-equal-values-gate)
+covering both ADIOS2 paths. For Q3, time Straka 1024×4096 with output
+disabled, synchronous output and queued output at every step and at deck
+cadence. Record medians
 over 50 steps after 10 warm-up steps with `torch.cuda.synchronize()` around
 timing, plus snapshot and blocked-push times. The draft proposes a one-GPU
 and a two-rank run. [Output barrier test][barrier-test] ·
@@ -402,7 +433,10 @@ Resolve Q4 and Q3, the seam and lifetime of the block-free context, whether
 dtype and device are declared per sink or stream, queue option placement,
 and where root failure propagation and combine live. Confirm when Zarr
 metadata publication and BP5 `EndStep` are collective, and what output
-visibility drivers can rely on between drains.
+visibility drivers can rely on between drains. The
+[lane 5 CUDA paths](#adios2-cuda-paths) give the proposed answer for
+GPU-backed ADIOS2 output. Queue access to the lane 1 device table remains
+open. [CANOE-104 comment 10336][queue-agreement]
 
 ## Lane 5 — ADIOS2
 
@@ -411,13 +445,33 @@ Sihe’s two kickoff posts and the recovered standalone lane 5 section.
 
 ### Scope and dependencies
 
-Use one `Adios2Sink` behind the lane 1 output seam. PR 1 adds the BP5 file engine. PR 2 adds the SST streaming engine to the same sink. A deck selects `type: adios2` and `engine: BP5` or `engine: SST`. BP5 is the proposed default, and `engine_params` holds engine-specific parameters.
+Use one `Adios2Sink` behind the lane 1 output seam. PR 1 adds the BP5 file
+engine. PR 2 adds the SST streaming engine to the same sink. A deck selects
+`type: adios2` and `engine: BP5` or `engine: SST`. BP5 is the proposed default,
+and `engine_params` holds engine-specific parameters.
+[CANOE-105 BP5][bp5-epic] · [CANOE-113 SST][sst-epic]
 
-Lane 5 depends on the lane 1 sink lifecycle, per-sink dtype/device table, and `precision` and `engine` deck keys. The proposed lifecycle is one open per output stream, `begin_step(time)`, one deferred `Put` per field for each block’s selection, `end_step`, and `close` at finalization. With ADIOS2 CUDA support (`ADIOS2_USE_CUDA`), the CUDA path passes the device tensor to `Put` as `MemorySpace::GPU`. The host path uses the lane 1 float32 copy directly. `precision: float64` keeps float64 on either path.
+Lane 5 depends on the lane 1 sink lifecycle, per-sink dtype/device table,
+and `precision` and `engine` deck keys. The proposed lifecycle is one open
+per output stream, `begin_step(time)`, one deferred `Put` per field for
+each block's selection, `end_step`, and `close` at finalization.
 
 Require ADIOS2 2.10 or later. Add an `ADIOS2` build option, off by default, using the optional-output pattern from PNETCDF with `find_package(ADIOS2)` and `-DADIOS2OUTPUT`. A build without ADIOS2 would reject `type: adios2` at setup and name the unavailable format. Sihe reported that ADIOS2 was absent in the development environment and identified the serial PyPI `adios2` 2.13 wheel for readers and prototyping. The planned C++ sink CI job would build against ADIOS2 built from source with SNAPy’s `ADIOS2=ON`.
 
 ### Design and restart
+
+#### ADIOS2 CUDA paths
+
+Sihe and Xinyue's proposal uses the [lane 4 snapshot](#snapshot-and-adios2-handoff)
+for a queued, rank-local ADIOS2 write. The step thread casts on the GPU to
+float32 unless the stream requests `precision: float64`, then copies into
+pinned host memory before enqueueing. The worker passes host memory to
+`Put` and retains the snapshot through `EndStep`. With the queue disabled
+and `ADIOS2_USE_CUDA` enabled, the step thread passes device memory to
+`Put` as `MemorySpace::GPU` and completes `EndStep` on that thread.
+The stream's requested precision applies to both paths. Whether the queue
+reads the lane 1 per-sink dtype/device table is still open with Cheng.
+[CANOE-104 comment 10336][queue-agreement]
 
 #### PR 1 — BP5 file output
 
@@ -453,13 +507,26 @@ The intended behavior is for the writer to continue if a reader exits and for `C
 | Gate | Planned check |
 | --- | --- |
 | BP5 read-back and layout | In CI, write the two-block Straka deck and six-panel cubed-sphere deck with ADIOS2 and NetCDF side by side. Inspect BP5 with `bpls` and read with the ADIOS2 Python reader. Compare every variable bit for bit with NetCDF at float32 and under `precision: float64`. Use `bpls -D` to check for exactly one expected selection per writing block per step (with the proposed one-block-per-rank gate) and compare the assembled global array with the combined NetCDF output. For serial BP5, assemble using `index.json`. |
-| CUDA | Repeat the comparison with a CUDA build using `ADIOS2_USE_CUDA`. Check that `Put` receives the device pointer and that the ADIOS2 path makes no `to_host` copy. |
+| CUDA | Run the [ADIOS2 equal-values gate](#adios2-cuda-equal-values-gate) with the queued host path and the synchronous device-direct path. |
 | SST read-back | Run a ten-step Straka writer and reader as separate processes and compare the reader’s steps with BP5 output from the same run. |
 | SST reader absence, failure, and backpressure | Measure on the L40S. With no reader, expect completion within noise of BP5 wall time. Kill the reader after step 3 and check that the writer finishes. Have a reader sleep for ten times the step time and check for gaps through `time` and for unchanged writer step time. |
 | Existing output and restart | Compare NetCDF, PnetCDF, budget, and restart outputs for the test decks against main. Check that existing restart schedule keys stay unchanged. |
 | Write cost (Q3) | Measure per-step wall time for Straka at 1024×4096 with BP5 on and off and with SST on and off. Set the write-cost threshold for lanes 3–5 before timing and report the results against it before adopting it as a gate. |
 
 For the float64 comparison, the NetCDF reference at the cited revision uses `double_precision: true` to write `NC_DOUBLE`. [src/output/netcdf.cpp, line 108](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L108).
+
+#### ADIOS2 CUDA equal-values gate
+
+Capture equivalence remains a hypothesis. In a build with
+`ADIOS2_USE_CUDA`, run the same deck in eager and CUDA graph modes, with
+the queue enabled for host snapshots and disabled for device-direct
+writes. For both float32 and float64 output, require equal simulation
+states between eager and graph at each step and bitwise-equal read-back
+values across all four runs at the same precision. Exercise
+single-block global-mode capture and a change in dt that forces
+recapture. Verify that queued `Put` and `EndStep` use host memory on the
+worker and that synchronous `Put` receives a device pointer on the step
+thread. Results are pending.
 
 ### Line estimate
 
@@ -475,7 +542,7 @@ All counts are Sihe’s estimates. The CANOE-94 source metric counts net lines u
 
 1. **Q7 — BP5 ownership.** Should serial per-rank BP5 with `index.json` be the READY form? Decide whether and where to take up single-file MPI BP5.
 2. **Q3 — Write cost.** Set the acceptable per-step write cost for lanes 3–5 before timing and assess the proposed SST queue budget against it.
-3. **SST example reader.** Choose Python bindings or C++ for the CI reader. Sihe reports a Jira ruling task for this choice.
+3. **SST example reader.** Choose Python bindings or C++ for the CI reader. [CANOE-114][sst-reader]
 4. **Q2 — Cubed-sphere layout.** Decide between adopting lane 3’s face-axis layout verbatim and retaining the 3×2 panel layout.
 5. **Ghost zones.** Confirm whether to reject `include_ghost_zones` for ADIOS2 because of overlapping global selections.
 
@@ -513,9 +580,10 @@ Pending from the author, with source, build and tests counted separately.
 
 ### Questions
 
-Resolve Q5 with Cheng while preserving the 256×256 contract. Specify the
-product's face and block mapping, read patterns, how its publisher
-interacts with lanes 2–4, and any release or hosting requirements.
+Resolve Q5 and the chunk-shape ruling with Cheng while preserving the
+256×256 contract. Specify the product's face and block mapping, read
+patterns, how its publisher interacts with lanes 2–4, and any release or
+hosting requirements. [CANOE-111][q5] · [CANOE-115][chunk-ruling]
 
 ## Author inputs still needed
 
@@ -530,6 +598,19 @@ interacts with lanes 2–4, and any release or hosting requirements.
 
 [#424]: https://github.com/chengcli/snapy/pull/424
 [#425]: https://github.com/chengcli/snapy/pull/425
+[canoe-sprint]: https://fridica.atlassian.net/issues/?jql=sprint%20%3D%209
+[canoe-order]: https://fridica.atlassian.net/browse/CANOE-100?focusedCommentId=10339
+[queue-agreement]: https://fridica.atlassian.net/browse/CANOE-104?focusedCommentId=10336
+[bp5-epic]: https://fridica.atlassian.net/browse/CANOE-105
+[q1]: https://fridica.atlassian.net/browse/CANOE-107
+[q2]: https://fridica.atlassian.net/browse/CANOE-108
+[q3]: https://fridica.atlassian.net/browse/CANOE-109
+[q4]: https://fridica.atlassian.net/browse/CANOE-110
+[q5]: https://fridica.atlassian.net/browse/CANOE-111
+[q6]: https://fridica.atlassian.net/browse/CANOE-112
+[sst-epic]: https://fridica.atlassian.net/browse/CANOE-113
+[sst-reader]: https://fridica.atlassian.net/browse/CANOE-114
+[chunk-ruling]: https://fridica.atlassian.net/browse/CANOE-115
 [source]: https://github.com/chengcli/snapy/commit/6a66fc02eadd131c31862e93c136a943a8b7df8d
 [base]: https://github.com/chengcli/snapy/commit/b5d5aedc62efa27407b662739b7eeb926c703a37
 [panel]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L274-L294
