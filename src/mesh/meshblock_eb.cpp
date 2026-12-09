@@ -620,6 +620,12 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
                 "vertical implicit solve books no corrected-PE gravity work "
                 "to pair with the covariance");
     TORCH_CHECK(
+        (options->layout()->px() == 1 && options->layout()->py() == 1) ||
+            options->coord()->nghost() >= 2,
+        "experimental embedded gravity on a mesh split along x2 or x3 "
+        "needs at least two ghost layers: with one, cut cells on a "
+        "seam lose mass there (#422)");
+    TORCH_CHECK(
         e->thermo() && eb_background_temperature(*this) > 0. &&
             e->thermo()->Pref() > 0.,
         "embedded gravity requires a positive isothermal background "

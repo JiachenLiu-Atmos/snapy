@@ -18,10 +18,10 @@ default path is covered by test_eb_gravity). One test per promise:
                 diagonal to it (ramp) or one row beyond the one-sided slope at
                 the reflecting top wall (wall).
   seams         the corrected-PE edge work at a booking-mask edge on an x2
-                seam (three ghost layers, one and seven), and across an x1
-                seam, is booked once: two blocks equal one and both close
-                E + PE + P (docs/derivations/405-embedded-corrected-pe-edge-
-                work.md).
+                seam (three ghost layers and seven), and across an x1 seam, is
+                booked once: two blocks equal one and both close E + PE + P
+                (docs/derivations/405-embedded-corrected-pe-edge-work.md); an
+                x2 split with one ghost layer is refused (#422).
 """
 
 import math
@@ -453,15 +453,16 @@ def check_seams():
           f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
     assert d < ROUND, d
     assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
-    # the x2 seam with one ghost layer: the booking mask one column past the
-    # seam needs the neighbour's geometry two columns deep, beyond the halo
-    single, err1, _ = seam_run((1, 1), True, ng=1)
-    split, err2, _ = seam_run((1, 2), True, ng=1)
-    d = rel(assemble(split), assemble(single))
-    print(f"seams x2, one ghost layer: two blocks vs one {d:.3e}; mass/E+PE+P drift one block "
-          f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
-    assert d < ROUND, d
-    assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
+    # an x2 split with one ghost layer is refused at setup, key on and off
+    # (#422: cut cells on the seam lose mass there)
+    for cov in (True, False):
+        try:
+            seam_run((1, 2), True, ng=1, cov=cov)
+        except RuntimeError as e:
+            assert "#422" in str(e), str(e)
+            print("seams x2, one ghost layer: refused:", str(e).splitlines()[0][:120])
+            continue
+        raise AssertionError(f"x2 split with one ghost layer accepted (key {cov})")
     # and with more ghost layers than redistribution's halo (seven), with the
     # key on and off (off, P is not booked: only mass is conserved)
     for cov in (True, False):
