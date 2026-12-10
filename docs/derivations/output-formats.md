@@ -82,6 +82,14 @@ Linfeng confirmed the split in `1796803629.233249`.
 - **Q6, packaging.** Decide whether release wheels enable native Zarr and
   ADIOS2, including whether libzstd ships with Zarr. Confirm CI coverage
   for those configurations. [CANOE-112][q6]
+- **Lane 1 writer lifecycle.** Should gridded formats share one stream per
+  process, with block-free writes, all local blocks counted at step end and
+  collective completion separate from optional file combining?
+- **Lane 1 keys and precision.** Which formats accept the `double_precision`
+  alias, how should conflicting explicit keys be diagnosed, and may time
+  use a different precision from the fields? Should sink capabilities select
+  host or device preparation, and should `output_queue_depth` live on the
+  block or the output entry? The queue's use of the table remains open below.
 - **Queue access to lane 1's device table.** Rule on whether the queue
   consults the per-sink dtype/device table to prepare the ADIOS2 host
   snapshot. Cheng recorded this open question on the lane 4 Epic.
@@ -105,7 +113,7 @@ Linfeng confirmed the split in `1796803629.233249`.
 
 | Lane | Sourced shape and owner | Reported evidence and gaps |
 | --- | --- | --- |
-| 2, NCZarr (Zoey) | `(1, nx1, ≤256, ≤256)` and chunks aligned to block edges. The rank that owns the block writes its per-block store and metadata. | The kickoff read-back reports bitwise float32 equality for supported configurations on netCDF-C 4.10.1, including blosc on 256×256 chunks. Distributed writer, block stitching, and write-cost numbers for this proposal are unavailable. Kickoff messages `1796799863.238719` (read-back and tuple) and `1796801063.628449` (Cheng's attribution and block alignment). |
+| 2, NCZarr (Linfeng) | `(1, nx1, ≤256, ≤256)` and chunks aligned to block edges. The rank that owns the block writes its per-block store and metadata. | The kickoff read-back reports bitwise float32 equality for supported configurations on netCDF-C 4.10.1, including blosc on 256×256 chunks. Distributed writer, block stitching, and write-cost numbers for this proposal are unavailable. Kickoff messages `1796799863.238719` (read-back and tuple) and `1796801063.628449` (Cheng's attribution and block alignment). |
 | 3, native Zarr v3 (Jiheng) | One writer per chunk, implemented by assigning each whole shard and all its inner chunks to one block owner. Shards are `[1, nc1, nc3, nc2]` for slabs or `[1, nc1, 1, nc3, nc2]` for the cubed sphere. Proposed slab inner chunks are `[1, 1, nc3, nc2]`, with a singleton face axis for the cubed sphere. Overrides divide the block. The root publishes shared metadata. | The Python model used 24 blocks on 6 processes, shards `[1,6,1,4,4]` and inner chunks `[1,6,1,2,2]`. It reported 48 distinct shard keys per step and 140,544 stored bytes versus 110,592 raw for `rho`. Production 256×256 performance numbers are unavailable. `lane3-zarr-v3-draft.md`, lines 84–89 and 166–183. |
 | 6, website output | **256×256** horizontal chunks are the campaign contract. The author has yet to specify the physical store, chunk owner and metadata publisher. | Cheng restated the contract in kickoff message `1796801063.628449`. Lane 6 request counts, read latency, and write cost at 256×256 are unavailable in the supplied evidence. |
 
@@ -119,47 +127,135 @@ agreed test criteria.
 
 ## Lane 1 — Shared output interface
 
-### Scope and dependencies
+**Author:** Jiachen Liu. Lane 1 supplies the gridded writer interface and the
+shared output-deck vocabulary. Under Xi's ordering, lanes 2–6 stack on
+lane 1. Their storage formats, queue implementation and website
+layout belong to their respective lanes. The interfaces and key policies
+below are my proposals for Cheng.
 
-**Author contribution and ETA:** pending. This lane supplies the shared
-interface and deck keys for lanes 2–6. Current `Sink` exposes a block-bound
-`write` and a `combine` hook. `GriddedWriter` holds one sink per stream, loads
-and transforms each frame, and uses `Frame::to_host()` to copy fields to CPU
-float64. Output dispatch uses a `type:` chain. [Sink][sink] ·
-[Writer][writer] · [Host copy][host-copy] · [Dispatch][dispatch]
+### What the writer does at the pinned revision
 
-### Design and restart
+Each entry in `outputs` gets a zero-based `fid` in deck order and the file
+ID `out<fid>`. Each block validates the options against its coordinate
+domain and constructs its own writer. NetCDF and PNetCDF use
+`GriddedWriter`. Budget and restart have dedicated writers with access to
+the simulation state. A PNetCDF request in a build without PNetCDF fails
+at setup. In a build without NetCDF, the NetCDF sink warns once on write.
+[Deck order][l1-order] · [File ID][l1-fid] · [Dispatch][l1-dispatch] ·
+[NetCDF build fallback][l1-fallback] · [Budget hooks][l1-hooks]
 
-Downstream drafts request one open per stream, `begin_step`, per-block
-`write`, `end_step`, and `close`, with a block-free write context, explicit
-block offsets, the restored step counter, and a sink-specific dtype and
-device contract. The lane 1 author needs to confirm the lifecycle, registry,
-keys and migration. Preserve existing restart schedule keys and the meaning
-of `file_number` and `next_time`. The current restart dump advances counters
-for outputs due in the same pass. Resume restores the counter by position.
-[Scheduling][schedule] · [Schedule keys][keys] · [Restart dump][restart-dump] ·
-[Counter restore][restart-restore]
+The mesh visits each local block. A due gridded output loads fields, sets
+the index bounds, copies each field to contiguous CPU float64, then applies
+slices and sums. A slice that misses the block skips the sink write. With
+`combine: true`, that block still calls the combine hook. NetCDF counts
+local block arrivals before the process barrier and root merge. PNetCDF
+writes a shared file and requires one block per process. A gridded final
+write returns immediately. [Block iteration][l1-visit] · [Writer][writer] ·
+[Host copy][host-copy] · [Transforms][l1-transform] · [Root combine][root-combine] ·
+[PNetCDF][pnetcdf]
 
-### Evidence and gates
+### Proposed writer interface
 
-Source evidence is available above. The proposed compatibility gate compares
-existing NetCDF, PNetCDF, budget and restart outputs against main and checks
-existing restart schedule keys and resumed output schedules. The author
-needs to supply the gate commands and results.
+Keep scheduling and statistics on each block. Replace the gridded format
+selection with a table keyed by `type`. Each entry supplies a sink factory,
+the supported keys, and its accepted field types and memory locations.
+Keep the injectable sink constructor for callers and tests. Keep restart's
+state dump and budget's observe/save/load hooks on their existing paths.
+[Sink and constructor][l1-sink] · [Budget hooks][l1-hooks] · [Restart dump][restart-dump]
 
-### Line estimate
+| Call | Proposed owner and contract |
+| --- | --- |
+| `open(stream)` | Once per output entry per process, shared by that process's local blocks. Pass the file ID, directory, basename, resolved options and fresh/resume state. Open lazily on the first due step after the counters are known. A per-step file sink can still open and close its physical file within a write. |
+| `begin_step(time, file_number)` | Once per due stream per process. Use the pre-increment counter. Track arrivals by stream and counter, including blocks with an empty selection. |
+| `write(context, frame)` | Once per contributing local block. The step thread supplies an immutable context with block ID, process rank, local and global extents, offsets, face and panel location, slice offsets, coordinate values and field metadata. A sink can issue one put per field. Deferred puts retain owned buffers until completion. |
+| `end_step()` | After all local blocks have checked in. Even a process with no selected data participates in required collectives. Run shared publication and failure propagation in the same stream order on all processes. Keep NetCDF part merging conditional on `combine`. A format's own step completion is independent of that key. |
+| `close()` | Once for each opened stream, after outstanding work completes and before process-group shutdown. Propagate errors with the stream, step and, for a block write, block ID. Closing a stream must not create a final gridded record. |
 
-Pending from the author, with source, build and tests counted separately.
+Construct the context while the block and its coordinates are available.
+The current layout distinguishes a block rank from its owning process and
+maps cubed-sphere faces into a 3×2 panel grid. Supplying both face-local
+indices and panel placement lets a sink implement Cheng's eventual layout
+ruling. For a synchronous device write, the sink must finish using borrowed
+storage before the simulation reuses it. Lane 4's queued path would receive
+an owned host snapshot before statistics reset. Whether it consults this
+table to prepare that snapshot remains with Cheng.
+[Owner mapping][l1-owner] · [Panel map][panel] · [Block finalization][block-finalize] ·
+[Lane 4 handoff](#snapshot-and-adios2-handoff)
 
-### Questions
+### Deck keys and precision
 
-Confirm the seam call order and the number of calls per block, process and
-stream. Specify where combine and the dtype conversion live, whether dtype
-and device are per sink or stream, which keys can be aliases, and the
-layout and rank data each sink receives. Cheng still needs to rule on
-whether the queue consults the lane 1 per-sink dtype/device table to choose
-the ADIOS2 snapshot. See the [lane 4 handoff](#snapshot-and-adios2-handoff).
-The stacking milestone remains in Xi's ordering list.
+The output schema generates the reader, members, Python bindings and stub.
+It requires `type`. Existing keys include `variables`, `dt` (default 0),
+`combine` (true), `double_precision` (false), `include_ghost_zones`
+(false), and the per-axis `x1_slice` and `output_sumx1` families. Slice
+ordering, bounds and incompatibility with sums are already checked. The
+reader rejects unknown keys with the deck path. Keep that schema as the
+entry point for new keys and validate format-specific values at setup.
+[Schema and defaults][l1-schema] · [Slice validation][l1-domain] ·
+[Reader generation][l1-reader] · [Key errors][l1-errors]
+
+| Proposed spelling in an output entry | Meaning and compatibility question |
+| --- | --- |
+| `precision: float32` or `float64` | Request the stored field type per stream. Preserve omitted-key behavior. NetCDF uses `double_precision` for time as well as fields. PNetCDF refuses double precision and slice lists at setup. I propose accepting equivalent old and new precision settings on NetCDF and rejecting conflicting explicit settings. Cheng decides the alias policy for new formats and whether time precision is format-specific. [NetCDF types][netcdf-layout] · [PNetCDF refusals][l1-pnetcdf] |
+| `chunks`, `shards`, `compression` | Reserve these for sinks that implement them. The sink validates rank, extents and allowed codecs. Zarr v3 proposes block shards and zstd. NCZarr proposes per-block stores without compression. Their shapes, alignment and defaults await the existing rulings. |
+| `engine`, `engine_params` | Lane 5 proposes `type: adios2` with BP5, then SST. Pass the parameter map to that sink and diagnose these keys on unrelated formats. |
+| `type` | Keep `netcdf`, `pnetcdf`, `budget` and `restart`. Lanes 2, 3 and 5 would register `nczarr`, `zarr` and `adios2` respectively, each with its build check and allowed keys. An unavailable new format should fail at setup with its name and required build option. |
+
+For example, an existing `type: netcdf` entry with `double_precision: true`
+would keep its current field and time types. Under the proposal,
+`precision: float32` in that same entry would be a setup error naming both
+keys. Tracking explicit key presence is necessary to distinguish a user
+request from the legacy default. Lane 4 proposes a separate block-level
+`output_queue_depth`, default zero. Its placement remains open.
+
+Keep the legacy CPU-float64 transform for existing decks. It sums in index
+order before narrowing NetCDF fields for storage. For a new sink accepting
+host float32, I propose casting once before transfer where the transform
+permits it. For synchronous device-direct ADIOS2, pass the tensor at the
+requested precision and declare its lifetime through `end_step`.
+**Unverified:** bitwise equivalence on CUDA, especially if a reduction moves
+across the cast, and the effect on copy time and host memory.
+[Transforms][l1-transform] · [NetCDF conversion][netcdf] · [Lane 5 CUDA paths](#adios2-cuda-paths)
+
+### Restart and compatibility gates
+
+`file_number` follows deck position on restore because it names `out<fid>`
+files. Cadence follows a different rule. The legacy and precise schedule
+keys both use file type, cadence and ordered variables. The reader prefers
+a same-slot key match, then an unused matching key, then an unused
+same-position slot. With positive `dt`, a saved time later than
+`current_time + dt` is clamped to that value. An unmatched new stream
+starts on the restored time grid. A scheduled
+restart includes the increment for itself and subsequent due writers in
+the same pass. Preserve those rules and both generations of keys. Pass the
+restored number to the sink and let each format define its append or
+overwrite policy. [Schedule loop][schedule] · [Key inputs][keys] ·
+[Saved counters][restart-dump] · [Restore algorithm][l1-resume]
+
+| Planned gate | Acceptance criterion |
+| --- | --- |
+| Legacy decks | Run the same inputs on the pinned base and implementation using matching build options. Compare output names and bytes for NetCDF (both precisions, parts and combined), PNetCDF, budget and restart. Diagnose a mismatch by comparing dimensions, attributes, dtypes, values, budget carry and schedule tensors. Include slices, sums, ghosts and a slice that misses one block. |
+| Stream lifecycle | Use a recording sink with two local blocks, two streams and two scheduled writes. Expect one open and close and two begin/end pairs per stream per process. Record the selected block writes and every block arrival. Repeat with a missed slice, a rank with no payload, a sink failure and a final-only call. Require no duplicate publication, hung peer or extra gridded record. |
+| Deck and resume | Exercise missing, unsupported, conflicting and omitted keys. Resume with legacy-only and precise keys, then reorder entries and change a cadence. Compare the next file names, next due times and first resumed record against the base. |
+| Precision and device | Compare the proposed host and device paths to a reference at each requested precision, including nonfinite fields and reduced fields. Record host bytes and transfer time separately. Capture equivalence stays open pending the lane 5 CUDA gate. |
+
+Existing registrations include the output barrier, axis attributes and
+restart schedule cases. A starting selection in a configured build is
+`ctest -R 'test_(user_output|budget|output_barrier|netcdf_axis_attrs|restart_)' --output-on-failure`.
+The recording-sink and new-key cases are proposed additions. **Unverified:**
+runtime compatibility, multi-process call counts, failure recovery and
+performance. The evidence here is source inspection.
+[Parallel test][parallel-tests] · [Restart and axis tests][l1-tests]
+
+### Implementation estimate and open rulings
+
+My planning estimate is 120–200 net source lines for stream coordination,
+context and format adapters, plus 40–70 for schema and key validation,
+and 120–200 test lines for the recording sink, deck errors and restart
+comparisons. I anticipate no new build dependency. Generated bindings and
+stub churn are outside the estimate. These are estimates pending an
+implementation diff. Cheng's list carries the lifecycle, key and precision
+decisions. Xi's list carries the downstream stacking milestone.
 
 ## Lane 2: NCZarr output (`type: nczarr`), owner Linfeng
 
@@ -653,8 +749,7 @@ hosting requirements. [CANOE-111][q5] · [CANOE-115][chunk-ruling]
 
 ## Author inputs still needed
 
-- **Lane 1:** authored interface, deck key and compatibility section,
-  regression evidence, estimates and ETA.
+- **Lane 1:** implementation diff and runtime evidence for the proposed gates.
 - **Lane 2:** exact read-back commands and raw receipts, CI and wheel netCDF-C
   versions, SNAPy reader and restart test results, and ETA.
 - **Lanes 3–5:** confirm the lane-specific questions and supply any missing
@@ -713,3 +808,19 @@ hosting requirements. [CANOE-111][q5] · [CANOE-115][chunk-ruling]
 [barrier-test]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/tests/test_output_barrier.cpp#L62-L82
 [capture-test]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/tests/test_mesh_capture.cpp#L140-L170
 [straka-deck]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/examples/straka.yaml#L50-L55
+[l1-order]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock_options.cpp#L79-L85
+[l1-fid]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/output_type.hpp#L31-L39
+[l1-dispatch]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock.cpp#L161-L180
+[l1-fallback]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L244-L263
+[l1-hooks]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/output_type.hpp#L88-L101
+[l1-visit]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/mesh.cpp#L481-L490
+[l1-transform]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L78-L144
+[l1-sink]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.hpp#L50-L74
+[l1-owner]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/layout/layout.hpp#L67-L79
+[l1-schema]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/options/output.yaml#L1-L39
+[l1-domain]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/options/output.yaml#L40-L69
+[l1-reader]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/tools/gen_options.py#L178-L196
+[l1-errors]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/input/check_keys.cpp#L12-L30
+[l1-pnetcdf]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/pnetcdf.cpp#L191-L205
+[l1-resume]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock_restart.cpp#L62-L127
+[l1-tests]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/tests/CMakeLists.txt#L895-L936
