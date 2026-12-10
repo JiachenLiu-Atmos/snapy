@@ -913,13 +913,20 @@ proposals for Cheng, as does the per-step write budget.
 
 Zoey counted requests for the same view at each resolution using a local
 server with no network round trip. Cheng cited her report (Slack
-`1796910729`) in `1796930501.781609`. The cited report gives request
-counts. Elapsed read latency is unavailable in the supplied figures.
+`1796910729`) in `1796930501.781609`. Zoey reported median time to
+last byte in milliseconds for cold and warm reads.
 
-| View | 256×256 chunks, requests | Block-aligned chunks, requests |
-| --- | ---: | ---: |
-| Full resolution | 54 | 96 |
-| Coarsest level | 6 | 96 |
+| View | 256×256 requests | 256×256 median ms, cold (warm) | Block-aligned requests | Block-aligned median ms, cold (warm) |
+| --- | ---: | ---: | ---: | ---: |
+| Full resolution | 54 | 16.9 (13.7) | 96 | 23.3 (20.5) |
+| Coarsest level | 6 | 3.3 (1.7) | 96 | 20.7 (18.0) |
+
+Zoey used A for 256×256 chunks and B for block-aligned chunks. Xi quoted
+her control and calculation in Slack message `1796931285.531189`.
+
+> A stock HTTP/1.0 server gives the same pattern, cold: A 22.5 / 3.9 ms, B 33.6 / 30.7 ms (full res / coarsest).
+
+> *Calculation, not a measurement:* at an assumed 50 ms RTT with 6 connections per host, reads would take about 550 ms (A full res), 900 ms (B full res), 150 ms (A coarsest) and 900 ms (B coarsest). With HTTP/2, all four come to about 150 ms plus per-request overhead.
 
 ### Jiheng’s prototype writes
 
