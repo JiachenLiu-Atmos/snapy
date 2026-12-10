@@ -710,42 +710,260 @@ All counts are Sihe’s estimates. The CANOE-94 source metric counts net lines u
 
 ## Lane 6 — Website output
 
+Labels used in this section: **Sourced** (read in the source at
+[`6a66fc02`][source] or in a cited spec), **Calculated** (arithmetic from
+stated sizes, not run), **Estimate**, **Proposal** (awaits a ruling),
+**Planned gate** (not yet run) and **Hypothesis** (not yet tested). No
+SNAPy build or run backs this section.
+
 ### Scope and dependencies
 
-**Author contribution and ETA:** pending. Lane 6 stacks on lane 1 and has
-a **256×256 horizontal chunk contract**, confirmed by Cheng in the kickoff
-thread. The available proposal summary and lane 3 attachment identify the
-per-face option. The author needs to confirm the product, format, reader
-and intended deployment.
+**Author:** Zoey. **ETA:** pending Xi's lane order. **Stacking:** lane 6 stacks
+on lane 3, which stacks on lane 1. It reuses lane 3's store writer and
+publication protocol, and lane 1's step lifecycle, key registry and
+device-tensor path. Proposed `type: zarr-multiscale`. It is built with
+lane 3's `ZARR` option and adds no new library.
+
+The product is a visualization store written beside lane 3's full-precision
+store. It is never a restart or analysis source. It holds only the fields the
+website shows, at every 2× horizontal coarsening, in **256×256** horizontal
+chunks (the campaign contract, Cheng's kickoff message `1796801063.628449`).
+The website frontend, query backend and CDN are out of scope.
+
+**Sourced, today's path.** `Frame::to_host()` copies every field to CPU
+float64 before any sink runs, so a device-side pyramid needs lane 1's
+device-tensor sink path. [Host copy][host-copy]
+
+**Variables** (sourced status at `6a66fc02`; "new" means lane 6 adds it).
+
+| Name [units] | Derived from | Status |
+| --- | --- | --- |
+| `temp` [K] | `peos->compute("W->T")`, implemented for the ideal-gas ([W->T][l6-wt]) and moist ([W->T][l6-wt-moist]) EOS | Exists only inside the `thermo` group, which needs a kintera thermo and also computes θ, θ_v, entropy and RH ([thermo][l6-thermo]). New: a standalone `temp` selector. |
+| `wind_up` [m s⁻¹] | `vel1` | Exists ([velocity][l6-vel]) |
+| `wind_east`, `wind_north` [m s⁻¹] | Cubed sphere: `cs_contra_to_sph_` of the velocity, giving (v_r, v_θ, v_φ), so east = v_φ and north = −v_θ ([transform][l6-sph]). Spherical-polar: east = `vel3`, north = −`vel2`. Cartesian: `vel2`, `vel3`. | New. **Hypothesis:** the component mapping, until the wind gate below passes. Winds are rotated before averaging. |
+| `q_<vapor>` [kg kg⁻¹] | `w[ICY+i]`, a mass fraction of total density ([moist layout][l6-moist]) | Exists, but only through `prim`, which also writes ρ, p and the velocities ([species][l6-species], [names][l6-names]). New: selecting a species by name. |
+| `r_<vapor>` [kg kg⁻¹] | `y_v / (1 − Σ_j y_j)` over all species rows | New |
+| `rh_<vapor>` [1] | kintera `relative_humidity` | Exists inside `thermo`. Needs nucleation reactions ([RH][l6-rh]). |
+| `q_cloud` [kg kg⁻¹] | `Σ` of the cloud-species mass fractions | New. Each cloud species already exists through `prim`. |
+| `path_<species>` [kg m⁻²] | existing column integral | Exists ([path][l6-path]) |
+| `lon`, `lat` [degrees] | `cs_ab_to_lonlat` at each level's cell centres ([lon/lat][l6-lonlat]) | Exists at full resolution only. New per level, evaluated rather than averaged. |
+| `area` [sr or m²] | the level's horizontal weight `W_l` | New |
 
 ### Design and restart
 
-Specify how the site receives the required 256×256 chunks and whether it
-reads native Zarr with a face axis, per-face products, or another
-representation. Confirm who writes each chunk and publishes metadata,
-whether readers stitch per-block NCZarr, and what time or manifest
-boundary marks a complete step. Supply restart and overwrite behavior
-and how a browser reader handles partial output, cache invalidation and
-changes in layout.
+**Physical store (proposal).** One Zarr v3 store per output stream,
+`<output_dir>/<basename>.<file_id>.ms.zarr/`, beside lane 3's
+`<basename>.<file_id>.zarr/`. It uses lane 3's in-house writer, shard
+encoder and temporary-file-plus-rename writes.
+
+- Level groups `0/`, `1/`, … `L/`. Each holds the variables and `time`.
+- Each level also holds `x1v`, plus per-level `lon`, `lat` and `area`.
+- Cubed-sphere variables use lane 3's axis order `[time, x1, face, x3, x2]`. Other grids use `[time, x1, x3, x2]`.
+- The root group carries the zarr-conventions `multiscales` v0.1 attribute ([spec][l6-ms-spec], [schema][l6-ms-schema]), declared in `zarr_conventions`, with `resampling_method: "average"` and `"weights": "area"`.
+- No sharding: the browser fetches each 256×256 chunk as its own object.
+
+**Why this convention.** It is a Zarr v3 group attribute that records only
+what resampling does to the coordinates. The coordinate system stays in
+separate arrays, which fits per-face 2D `lon`/`lat`. OME-NGFF 0.5 puts typed
+microscopy axes and units into the multiscale metadata, and a `face` axis
+fits it poorly. The cost: `multiscales` is at "Pilot" maturity, so the store
+pins v0.1 by `schema_url` and CI validates against that schema. GeoZarr lists
+it as its multiscale convention ([GeoZarr][l6-geozarr]).
+
+**Face axis (sourced reason, proposal).** Coarsening needs an explicit face
+axis.
+
+- A 2×2 merge on the current 3×2 net would mix cells that are not neighbours on the sphere. [Panel map][panel]
+- With a face axis, a coarse cell is always four children on one panel, and each level stays an equiangular grid.
+- This ties lane 6 to the face-axis option of Q2 and Q5. [CANOE-108][q2] · [CANOE-111][q5]
+
+**Levels.**
+
+- Level 0 is the interior grid: no ghosts, after any `x1_slice`.
+- Level l+1 is `F = Σ₂ₓ₂(w F) / W` with `W = Σ₂ₓ₂ w`. The pyramid is horizontal only, and x1 is kept.
+- `w₀` is `solid_angle_kj` on the cubed sphere. It is built on ghost-inclusive faces, so the interior is sliced first ([solid angle][l6-solid], [extent][l6-nc2]). Elsewhere `w₀` is `dx2f·dx3f` or the interior slice of `face_area1` ([Cartesian][l6-cart-area], [spherical][l6-sph-area]).
+- On one x1 level, the `r²` factor of `face_area1` ([gnomonic area][l6-area1]) is common to all cells and cancels.
+- **Calculated:** `Σ W_{l+1} F_{l+1} = Σ w_l F_l` holds exactly in real arithmetic, so each level's area mean equals the full field's up to summation round-off.
+- The pyramid stops at the first level whose face extent is ≤ 256 or odd, or at the deck's `levels`.
+- It is computed on the device from the step's tensors, before any host copy.
+
+**Chunk owner under the 256×256 contract (baseline).**
+
+- Chunks are `(1, 1, 1, 256, 256)` on a grid anchored at each face's origin. They never cross a face edge; the last chunk along an axis is a partial edge chunk.
+- Each chunk has exactly one writer: the process that owns the block containing the chunk's first cell at that level. Block-to-process mapping: [process owner][owner].
+- The other processes whose blocks overlap that chunk send it their coarse tiles, as `(ΣwF, Σw)` partial sums, before it is written.
+- Once a level's chunk covers a whole face, the owner of that face's first block writes it.
+- This keeps 256×256 and lane 3's one-writer-per-chunk rule, at the cost of per-step tile exchange wherever block extents are not multiples of 256·2^l.
+- **Calculated example:** a 384-cell face in 2×2 blocks has 192-cell blocks. At level 0 its chunks are 256 and 128 cells wide along each axis, and three of the four chunks per face span more than one block.
+
+**Proposal for the CANOE-115 ruling, not a replacement.** Store chunks
+aligned to block edges, at most 256 per horizontal axis: `min(256, n_l)`, or
+the largest divisor of `n_l` up to 256. They need no tile exchange while
+block extents divide. The site would then either read those chunks directly
+or read a 256×256 product assembled by one publisher. Whether that
+satisfies the contract is Cheng's ruling. Until then the baseline above
+stands. [CANOE-115][chunk-ruling]
+
+**Metadata publisher.** The root process publishes. It creates the root
+group and its `multiscales` attribute once, at stream open. Each step
+follows lane 3's protocol:
+
+1. Every chunk owner writes its chunks by temporary file and rename.
+2. The processes rendezvous.
+3. The root resizes each level's array metadata, coarsest level first.
+4. The root publishes `0/time/zarr.json` last.
+
+A reader takes `len(0/time)` as the committed step count. **Proposal for the
+website cache:** chunk objects are immutable once published, and only the
+`zarr.json` documents change between steps. [Root rendezvous][root-combine]
+
+**Quantization (proposal; default off, float32).**
+
+- `quantize: uint16` takes a deck range `[lo, hi]` per variable.
+- `scale_factor = (hi − lo)/65534`, `add_offset = lo`, and `q = round((x − lo)/scale_factor)`, computed in float64 on the device.
+- Codes run 0–65534, and 65535 is the `_FillValue`.
+- Out-of-range or non-finite values become fill and are counted in a per-step warning. They are never clamped.
+- **Calculated:** every non-fill decoded value is within `scale_factor/2` of the input.
+- The attributes are static CF attributes, which xarray decodes.
+
+**Restart.** Lane 3's resume rule applies to this store too: require
+`len(0/time) ≥ n` at restored `file_number = n`, hide later steps by
+shrinking metadata, and overwrite retried chunks whole.
+[Counter restore][restart-restore]
+
+**Calculated sizes.**
+
+- The levels together store at most 4/3 of level 0, since the series 1 + 1/4 + 1/16 + … sums to 4/3.
+- uint16 halves float32.
+- A full-face view at level l needs `⌈N_l/256⌉²` chunk requests per face, per variable and per x1 level.
 
 ### Evidence and gates
 
-Lane 6 measurements and commands are pending. Lane 3's local Python model
-provides a compression overhead example and a publication test. Website
-read latency, request counts, write cost at 256×256 and acceptance
-thresholds are unavailable. The author needs to supply representative
-reads and dataset sizes.
+**Unmeasured, pending Xi's assignment:** website read latency, request
+count per view, and write cost per step at 256×256. Q3 sets the
+write-cost budget. [CANOE-109][q3]
+
+**Planned gates:**
+
+1. **Area mean.** For every level and variable, `ΣW_l F_l/ΣW_l` matches level 0 within `8·ε·log₂N` relative at float32 and within 1e-12 at float64. The check reads the stored `area` with zarr-python and numpy. Also on the cubed sphere: `W_l` equals the coarse cell's exact solid angle, and the six faces sum to 4π.
+2. **Quantization.** Every non-fill decoded value is within `scale_factor/2` of the float64 level value, plus one float32 ulp. Out-of-range input becomes fill and is counted.
+3. **Readers.** zarr-python 3 opens every level in CI. xarray opens each level group and decodes the scale and offset. The root `multiscales` attribute validates against the v0.1 schema.
+4. **Ownership.** A multi-block slab run and the six-face cubed sphere under `torchrun` write no chunk twice: each process logs its chunk keys, and the union has no duplicates. Faces must include block extents that are not multiples of 256.
+5. **Wind frame (tests the hypothesis).** Solid-body rotation gives `wind_north = 0` and `wind_east = Ω r cos(lat)` on all six faces, to round-off.
+6. **Compatibility.** With no `zarr-multiscale` output in the deck, every existing output and restart file of the test decks is identical to main.
+7. **Device.** On the CUDA run, the device pyramid equals the CPU pyramid within gate 1's tolerance, and graph capture still equals eager.
 
 ### Line estimate
 
-Pending from the author, with source, build and tests counted separately.
+**Estimate:** about 400 net source lines (range 330–500), counted as in
+lane 3: net non-blank, non-comment lines under source and CMake, with tests
+and docs separate. This assumes the CANOE-94 rule; please correct it if it
+differs.
+
+| Piece | Source lines |
+| --- | --- |
+| Device pyramid and weights | ≈80 |
+| Tile exchange and face-level reduction | ≈60 |
+| Quantizer | ≈30 |
+| Multiscale sink on lane 3's writer (level groups, metadata, chunk ownership) | ≈150 |
+| New variables (`temp`, east/north wind, mixing ratio, condensate, per-species selection) | ≈70 |
+| Key registration | ≈10 |
+
+Test lines are pending, estimated in the same range as lane 3's.
 
 ### Questions
 
-Resolve Q5 and the chunk-shape ruling with Cheng while preserving the
-256×256 contract. Specify the product's face and block mapping, read
-patterns, how its publisher interacts with lanes 2–4, and any release or
-hosting requirements. [CANOE-111][q5] · [CANOE-115][chunk-ruling]
+1. **CANOE-115:** block-aligned chunks of at most 256 as a proposal beside the 256×256 baseline with tile exchange. [CANOE-115][chunk-ruling]
+2. **Q2 and Q5:** the face axis that lane 6 needs, and who publishes for the site. [CANOE-108][q2] · [CANOE-111][q5]
+3. **Quantization ranges:** fixed per variable in the deck (proposed), or per step. Per step would need time-indexed scale and offset arrays, which xarray does not decode.
+4. **Cut-cell weighting:** plain area, or area times the open fraction in `eb_geometry()` runs.
+5. **Vertical levels:** model levels (x1) or pressure levels. Interpolation is outside this lane.
+6. **`multiscales` v0.1 `transform.scale`:** relative to `derived_from` or to level 0. The spec text and its power-of-2 example disagree. The store will state its choice, and a test will pin it.
+7. **Wind rotation:** the component mapping above stays a hypothesis until gate 5 passes.
+
+[l6-wt]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/eos/ideal_gas.cpp#L37
+[l6-wt-moist]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/eos/moist_base.cpp#L59
+[l6-thermo]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/load_diag_output_data.cpp#L52-L117
+[l6-vel]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/load_hydro_output_data.cpp#L108-L122
+[l6-sph]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/cubed_sphere_utils.hpp#L200-L206
+[l6-moist]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/eos/moist_base.hpp#L10-L30
+[l6-species]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/load_hydro_output_data.cpp#L124-L136
+[l6-names]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/output_utils.cpp#L276-L298
+[l6-rh]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/load_diag_output_data.cpp#L120-L129
+[l6-path]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/load_diag_output_data.cpp#L199-L210
+[l6-lonlat]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/gnomonic_equiangle.cpp#L75-L84
+[l6-solid]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/gnomonic_equiangle.cpp#L146-L155
+[l6-nc2]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/coordinate.hpp#L46
+[l6-cart-area]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/coordinate.cpp#L545-L553
+[l6-sph-area]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/spherical_polar.cpp#L130-L135
+[l6-area1]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/gnomonic_equiangle.cpp#L272-L276
+[l6-ms-spec]: https://github.com/zarr-conventions/multiscales/blob/v0.1/README.md
+[l6-ms-schema]: https://raw.githubusercontent.com/zarr-conventions/multiscales/refs/tags/v0.1/schema.json
+[l6-geozarr]: https://github.com/zarr-developers/geozarr-spec
+
+## Reported read requests and write costs for the lane 6 chunk decision
+
+Zoey and Jiheng supplied the following measurements after the lane 6 draft.
+Neither experiment was rerun for this note. The website contract remains
+256×256. Block alignment at up to 256 cells and one writer per chunk remain
+proposals for Cheng, as does the per-step write budget.
+[Chunk shape and ownership][chunk-ruling] · [Write cost][q3]
+
+### Zoey’s website reads
+
+Zoey counted requests for the same view at each resolution using a local
+server with no network round trip. Cheng cited her report (Slack
+`1796910729`) in `1796930501.781609`. The cited report gives request
+counts. Elapsed read latency is unavailable in the supplied figures.
+
+| View | 256×256 chunks, requests | Block-aligned chunks, requests |
+| --- | ---: | ---: |
+| Full resolution | 54 | 96 |
+| Coarsest level | 6 | 96 |
+
+### Jiheng’s prototype writes
+
+Jiheng ran six MPICH 4.1.1 ranks bound to cores on one workstation. Each
+of six 384×384 faces contained four 192×192 blocks, giving 24 blocks,
+four per rank. Five float32 fields on 32 vertical levels yielded
+566,231,040 bytes per step (566 MB). After one warm-up run per
+configuration, he interleaved five repeats of eight steps each. The table
+gives his buffered per-step median and range, excluding field generation,
+and the bytes on disk after eight steps. Jiheng reported the results in
+`details-33847.md` (Slack `1796915496`).
+
+| Layout | Uncompressed, s/step, median [min, max] | Uncompressed, bytes/8 steps | zstd-3, s/step, median [min, max] | zstd-3, bytes/8 steps |
+| --- | ---: | ---: | ---: | ---: |
+| A · Zarr v3, 256×256 | 0.295 [0.277, 0.322] | 8,056,441,715 | 0.490 [0.469, 0.545] | 3,648,408,225 |
+| B · Zarr v3, block-aligned 192×192 | 0.107 [0.102, 0.226] | 4,533,226,355 | 0.350 [0.279, 0.670] | 3,638,382,910 |
+| C · Float32 NetCDF per block | 0.154 [0.145, 0.169] | 4,538,945,472 | 0.461 [0.403, 0.539] | 3,593,524,576 |
+
+Both Zarr layouts used one object per chunk in `[time, x1, face, x3, x2]`
+order without sharding. In A, the process owning the block with the first
+cell gathered any other pieces and padded edge chunks with NaNs. That
+padding brought uncompressed disk use to 1.78× B’s. C used netCDF4-python
+with default chunking and SNAPy’s NetCDF layout, one file per block per step.
+
+In the variant with a face’s four blocks on four ranks, assembly for A
+took about 0.15 s of a 0.338 s step. With an `fsync` on every file, C
+became fastest. A, B and C took 9.25, 7.07 and 4.45 s per step,
+respectively, with 120 Zarr chunk files versus 24 NetCDF files per step.
+Bitwise read-back found zero mismatches across 1,132,462,080 float32
+values per pair (A–B, A–C, B–C and A against regenerated input).
+
+The workstation had an AMD Threadripper PRO 5975WX (32 cores), 125 GiB
+RAM and ext4 on one local 7200 rpm HDD. Software versions were Python
+3.11.13, zarr 3.1.6, numcodecs 0.16.6, netCDF4-python 1.7.5.1.post1,
+netCDF-C 4.10.1, HDF5 2.2.0 and mpi4py 4.1.2.
+
+Jiheng excluded SNAPy’s C++ sink, the GPU-to-host copy, root NetCDF
+combine, shared or parallel filesystems, multi-node gather, a 3×2 mosaic,
+Zarr sharding and zarr-python’s write API. The synthetic data compressed
+to about 0.80 of their original size with zstd-3. Load averaged about 4
+during buffered runs and 8 during the `fsync` runs, with possible I/O
+from other users. Jiheng cautioned that his write experiment and Zoey’s
+read experiment used different machines and grids, so their figures
+cannot be compared directly.
 
 ## Author inputs still needed
 
