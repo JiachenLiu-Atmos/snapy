@@ -110,7 +110,8 @@ the x2/x3 covariance, built from the normalized face states, together with
 its O(dx1^2) partner, the corrected-PE gravity work, the pair the regular
 path books (#405). Both are dropped where the x1 stencil reaches a cut or
 covered cell; with the key off, embedded gravity books neither. Gravity requires a resolved, nonperiodic vertical direction and
-zero passive scalars. The well-balanced reference is a dry isothermal
+zero passive scalars, and a mesh split along x2 or x3 needs at least two
+ghost layers (#422). The well-balanced reference is a dry isothermal
 hydrostatic state with reference-state ``Pref`` at the bottom of the domain
 and the temperature ``eb-background-temperature`` under ``dynamics``. When
 that key is 0 (the default), ``reference-state`` ``Tref`` is used, so it must

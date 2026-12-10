@@ -561,8 +561,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     // (x1_centroid.hpp, docs/derivations/x1-centroid-spherical.md); the
     // primitives themselves are not changed.
     torch::Tensor wx1 = recon_w;
-    if (x1_centroid_exact_enabled() &&
-        pmb->pcoord->options->type() == "spherical-polar") {
+    bool const plain_x1 = x1_centroid_exact_enabled() &&
+                          pmb->pcoord->options->type() == "spherical-polar";
+    if (plain_x1) {
       if (!x1pm_ || x1pm_->stale(w)) {
         x1pm_ = std::make_shared<X1PlainMeanStencils>(x1_plain_mean_stencils(
             pmb->pcoord->x1f, pmb->pcoord->il(), pmb->pcoord->iu(),
@@ -743,9 +744,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     if (!options->disable_flux_x1()) freg.apply_prescribed(1);
 
     // SNAP_X1_CENTROID_EXACT: the pressure source's six-face window reaches
-    // two faces past a seam; they are the neighbour's
-    if (wx1.data_ptr() != w.data_ptr() && _face_pressure1.defined() &&
-        _face_pressure1.numel() > 0 &&
+    // two faces past a seam; they are the neighbour's. Its readers (the
+    // spherical-polar coordinate source and the one below) run only on that
+    // path; embedded gravity's normalized states also make wx1 != w, but it
+    // is Cartesian and reads no face pressure there (#421).
+    if (plain_x1 && _face_pressure1.defined() && _face_pressure1.numel() > 0 &&
         options->eos()->type() != "shallow-water") {
       Exchange(pmb).x1_rows({_face_pressure1}, std::min(2, pmb->pcoord->il()),
                             true, kTagFacePressure);
