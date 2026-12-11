@@ -2,16 +2,16 @@
 
 ## Campaign order and review gates
 
-Xi's kickoff ruling keeps running perturbation-form, cut-cell ([#424], [#425]) and
-Fridica work, including each author's reviews, ahead of the output-formats
-campaign. The perturbation-form lane 1 wall fix is still the critical path, and
-its lane 2 gate waits on that fix. Those lanes belong to the perturbation-form
-campaign. Output-formats lane 1 is the shared output interface described below.
+At kickoff, Xi put the running perturbation-form, cut-cell and Fridica work,
+including each author's reviews, ahead of output formats. The cut-cell PRs
+have since merged ([#424], [#425]). The perturbation-form wall fix and its lane 2
+gate were priorities in that campaign. Output-formats lane 1 supplies the
+shared writer interface.
 
 Xi placed the lane 4 tracer design section (CANOE-71) of the perturbation
-note on draft [PR #419](https://github.com/chengcli/snapy/pull/419) ahead
-of this output-formats note. The tracer section is being written in thread
-`1796744217.586119`. Xi recorded the order in message `1796841842.615509`.
+note on [PR #419](https://github.com/chengcli/snapy/pull/419) ahead of this note
+in message `1796841842.615509`. Xi closed that section with one fold-in
+commit in thread `1796744217.586119` (ruling `1796843578.300939`).
 
 The design note and author contributions can start now. Xi allows local or fork
 prototypes without a PR. Each author files the lane's code issue and opens its
@@ -28,10 +28,11 @@ SHA**, with one of those reviews including a CUDA run, plus green CI and
 resolved findings.
 
 The source map below is pinned to
-[`6a66fc02eadd131c31862e93c136a943a8b7df8d`][source]. The draft is based on
-[`b5d5aedc62efa27407b662739b7eeb926c703a37`][base]. The two revisions differ
-only in the CUDA stage executor and its global phase test. The lane sections
-label reported measurements, calculated sizes, estimates and planned gates.
+[`6a66fc02eadd131c31862e93c136a943a8b7df8d`][source]. This branch includes
+main at [`481719be53b545837d8ee6824c14052f9af58414`][base]. The diff
+between them covers the stage executor, hydro and embedded-boundary paths,
+boundary documentation and two tests. The cited output and restart
+implementations are identical at the two revisions.
 
 ## Kickoff questions
 
@@ -66,7 +67,7 @@ Linfeng confirmed the split in `1796803629.233249`.
   decide how to account for the async and SST queues. [CANOE-109][q3]
 - **Q4, async collectives.** Keep collectives on the step thread as lane 4
   proposes, or allow a separate worker communicator with a defined failure
-  protocol. [CANOE-110][q4]
+  protocol. This includes lane 6’s per-step tile exchange. [CANOE-110][q4]
 - **Q5, website layout on the cubed sphere.** Decide whether the site
   consumes a face axis or per-face products and who publishes its metadata.
   [CANOE-111][q5]
@@ -86,8 +87,8 @@ Linfeng confirmed the split in `1796803629.233249`.
   process, with block-free writes, all local blocks counted at step end and
   collective completion separate from optional file combining?
 - **Lane 1 keys and precision.** Which formats accept the `double_precision`
-  alias, how should conflicting explicit keys be diagnosed, and may time
-  use a different precision from the fields? Should sink capabilities select
+  alias, how should conflicting explicit keys be diagnosed, and may time and coordinates
+  use different precisions from the fields? Should sink capabilities select
   host or device preparation, and should `output_queue_depth` live on the
   block or the output entry? The queue's use of the table remains open below.
 - **Queue access to lane 1's device table.** Rule on whether the queue
@@ -97,6 +98,16 @@ Linfeng confirmed the split in `1796803629.233249`.
 - **Q7, BP5 ownership.** Decide whether to ship serial per-rank BP5 with an
   index first or require a shared MPI dataset. If serial ships first, decide
   whether the shared dataset belongs in CI or a follow-up.
+- **Other lane 5 decisions.** For serial BP5, how does a reader find the
+  last complete step common to all ranks? Should ADIOS2 reject ghost
+  zones? Should SST CI use a Python or C++ reader? [CANOE-114][sst-reader]
+- **Other lane-specific decisions for Cheng.** Lane 3 asks about committed
+  length versus consolidated metadata, time precision, reorder/truncation
+  errors and face-field boundaries. Lane 4 asks where combine and root
+  error propagation run, which publication calls are collective and what
+  readers see between drains. Lane 6 asks about quantization ranges,
+  cut-cell weights, model versus pressure levels and transform scales.
+  Each lane’s Questions subsection carries the detailed alternatives.
 - **NCZarr stores.** May the first PR write only per-block stores and refuse
   `combine: true`, or must it also write a root-combined store?
 - **NCZarr chunk shape and block alignment.** For the shared lanes 2, 3 and 6
@@ -113,15 +124,15 @@ Linfeng confirmed the split in `1796803629.233249`.
 
 | Lane | Sourced shape and owner | Reported evidence and gaps |
 | --- | --- | --- |
-| 2, NCZarr (Linfeng) | `(1, nx1, ≤256, ≤256)` and chunks aligned to block edges. The rank that owns the block writes its per-block store and metadata. | The kickoff read-back reports bitwise float32 equality for supported configurations on netCDF-C 4.10.1, including blosc on 256×256 chunks. Distributed writer, block stitching, and write-cost numbers for this proposal are unavailable. Kickoff messages `1796799863.238719` (read-back and tuple) and `1796801063.628449` (Cheng's attribution and block alignment). |
+| 2, NCZarr (Linfeng) | `(1, nx1, ≤256, ≤256)` and chunks aligned to block edges. The rank that owns the block writes its per-block store and metadata. | The kickoff read-back reports bitwise float32 equality for supported configurations on netCDF-C 4.10.1, including blosc on a 2×256×256 array stored in 128×128 chunks. Distributed writer, block stitching, and write-cost numbers for this proposal are unavailable. Kickoff messages `1796799863.238719` (read-back and tuple) and `1796801063.628449` (Cheng's attribution and block alignment). |
 | 3, native Zarr v3 (Jiheng) | One writer per chunk, implemented by assigning each whole shard and all its inner chunks to one block owner. Shards are `[1, nc1, nc3, nc2]` for slabs or `[1, nc1, 1, nc3, nc2]` for the cubed sphere. Proposed slab inner chunks are `[1, 1, nc3, nc2]`, with a singleton face axis for the cubed sphere. Overrides divide the block. The root publishes shared metadata. | The Python model used 24 blocks on 6 processes, shards `[1,6,1,4,4]` and inner chunks `[1,6,1,2,2]`. It reported 48 distinct shard keys per step and 140,544 stored bytes versus 110,592 raw for `rho`. Production 256×256 performance numbers are unavailable. `lane3-zarr-v3-draft.md`, lines 84–89 and 166–183. |
-| 6, website output | **256×256** horizontal chunks are the campaign contract. The author has yet to specify the physical store, chunk owner and metadata publisher. | Cheng restated the contract in kickoff message `1796801063.628449`. Lane 6 request counts, read latency, and write cost at 256×256 are unavailable in the supplied evidence. |
+| 6, website output (Zoey) | **256×256** is the horizontal contract. In the proposed `.ms.zarr` store, the process owning a chunk’s first cell gathers tiles and writes it. Root publishes level metadata and `0/time/zarr.json` last. Block alignment at ≤256 remains open under CANOE-115. | Zoey reports local-server reads. Jiheng reports full-column, single-level prototype writes on a different grid and machine. The RTT figures are calculated. SNAPy pyramid write cost is unmeasured. [Measurements](#reported-read-requests-and-write-costs-for-the-lane-6-chunk-decision) |
 
 The current cubed-sphere panel and process maps give the block boundaries and
 ownership that any proposed stored layout needs to account for.
 [Panel map][panel] · [Process owner][owner]
 
-The questions within each lane cover decisions specific to its implementation.
+Cheng also owns the design decisions in each lane’s Questions subsection.
 Each author should update their section with the kickoff ruling and the
 agreed test criteria.
 
@@ -175,8 +186,10 @@ Construct the context while the block and its coordinates are available.
 The current layout distinguishes a block rank from its owning process and
 maps cubed-sphere faces into a 3×2 panel grid. Supplying both face-local
 indices and panel placement lets a sink implement Cheng's eventual layout
-ruling. For a synchronous device write, the sink must finish using borrowed
-storage before the simulation reuses it. Lane 4's queued path would receive
+ruling. For any synchronous device sink, the step thread synchronizes the
+producing stream before each put. The sink owns references to the exact
+buffers it passes, including cast and packed temporaries, until end-of-step
+completion. Borrowed storage must remain stable throughout. Lane 4’s queued path would receive
 an owned host snapshot before statistics reset. Whether it consults this
 table to prepare that snapshot remains with Cheng.
 [Owner mapping][l1-owner] · [Panel map][panel] · [Block finalization][block-finalize] ·
@@ -196,13 +209,13 @@ entry point for new keys and validate format-specific values at setup.
 
 | Proposed spelling in an output entry | Meaning and compatibility question |
 | --- | --- |
-| `precision: float32` or `float64` | Request the stored field type per stream. Preserve omitted-key behavior. NetCDF uses `double_precision` for time as well as fields. PNetCDF refuses double precision and slice lists at setup. I propose accepting equivalent old and new precision settings on NetCDF and rejecting conflicting explicit settings. Cheng decides the alias policy for new formats and whether time precision is format-specific. [NetCDF types][netcdf-layout] · [PNetCDF refusals][l1-pnetcdf] |
+| `precision: float32` or `float64` | Request the stored field type per stream. Preserve omitted-key behavior. NetCDF uses `double_precision` for fields, time, and cell and face coordinates. PNetCDF refuses double precision and slice lists at setup. I propose accepting equivalent old and new precision settings on NetCDF and rejecting conflicting explicit settings. Cheng decides the alias policy for new formats and whether time and coordinate precisions are format-specific. [NetCDF types][netcdf-layout] · [PNetCDF refusals][l1-pnetcdf] |
 | `chunks`, `shards`, `compression` | Reserve these for sinks that implement them. The sink validates rank, extents and allowed codecs. Zarr v3 proposes block shards and zstd. NCZarr proposes per-block stores without compression. Their shapes, alignment and defaults await the existing rulings. |
 | `engine`, `engine_params` | Lane 5 proposes `type: adios2` with BP5, then SST. Pass the parameter map to that sink and diagnose these keys on unrelated formats. |
 | `type` | Keep `netcdf`, `pnetcdf`, `budget` and `restart`. Lanes 2, 3 and 5 would register `nczarr`, `zarr` and `adios2` respectively, each with its build check and allowed keys. An unavailable new format should fail at setup with its name and required build option. |
 
 For example, an existing `type: netcdf` entry with `double_precision: true`
-would keep its current field and time types. Under the proposal,
+would keep its current field, time and coordinate types. Under the proposal,
 `precision: float32` in that same entry would be a setup error naming both
 keys. Tracking explicit key presence is necessary to distinguish a user
 request from the legacy default. Lane 4 proposes a separate block-level
@@ -257,27 +270,27 @@ stub churn are outside the estimate. These are estimates pending an
 implementation diff. Cheng's list carries the lifecycle, key and precision
 decisions. Xi's list carries the downstream stacking milestone.
 
-## Lane 2: NCZarr output (`type: nczarr`), owner Linfeng
+## Lane 2 — NCZarr output
 
-Drafted against snapy main at `6a66fc02eadd131c31862e93c136a943a8b7df8d`. Line numbers below are at that commit. Main has since moved one commit to `b5d5aedc62efa27407b662739b7eeb926c703a37` (#423, CUDA graph capture refusal); `git diff --stat` between the two shows no changes under `src/output`, `src/mesh/meshblock.cpp`, `CMakeLists.txt`, `cmake/` or `.github/`, so the line numbers still hold. Claims I have not tested are marked **(hypothesis)**.
+**Author:** Linfeng. The code map is pinned to [6a66fc02eadd131c31862e93c136a943a8b7df8d][source]. The cited files have the same contents on the [merged main revision][base]. Claims I have not tested are marked **(hypothesis)**.
 
 ### Scope and dependencies
 
 - **In scope:** a new deck output type `type: nczarr`. It writes the same variables, axes and attributes as `type: netcdf`, but into a Zarr v2 store through netCDF-C's NCZarr layer (`file://<abs path>.zarr#mode=zarr,file`). The build option is `NCZARR`, off by default. A build without it refuses `type: nczarr` at setup and names the format. A non-snapy reader (zarr-python and xarray) opens the output in CI.
-- **Not in scope:** Zarr v3 (lane 3), multiscale pyramids (lane 6), the async queue (lane 4), remote or object stores, and compression in the first PR (see Q3). Existing decks change only if they add the new output type.
+- **Not in scope:** Zarr v3 (lane 3), multiscale pyramids (lane 6), the async queue (lane 4), remote or object stores, and compression in the first PR (see lane 2 question 3). Existing decks change only if they add the new output type.
 - **Depends on:** lane 1's sink seam and deck keys. Lane 2 stacks on lane 1 and adds a sink behind the seam, without its own dispatch. Library: netCDF-C built with NCZarr (`NC_HAS_NCZARR 1`). I tested 4.8.1 (EL9 rpm) and 4.10.1 (bundled in the netCDF4 1.7.5.1.post1 wheel).
-- **Prerequisite bug, which also affects `type: netcdf`:** the NetCDF sink ignores the return codes of `nc_def_dim` and most `nc_def_var` calls (`src/output/netcdf.cpp:92,95,97,111,120,138`), and of every `nc_put_var*` in `Values::put` (`:53-59`). Under NCZarr 4.8.1 the unlimited `time` dim fails with "Invalid dimension size". The puts then fail with "Variable not found", `nc_close` returns 0, and the result is an empty store with no error. This should be a separate bug issue with a RED/GREEN test that lands before lane 2.
+- **Prerequisite bug, which also affects `type: netcdf`:** the NetCDF sink ignores the return codes of `nc_def_dim` and most `nc_def_var` calls ([`src/output/netcdf.cpp:92,95,97,111,120,138`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L92-L138)), and of every `nc_put_var*` in `Values::put` ([`:53-59`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L53-L59)). Under NCZarr 4.8.1 the unlimited `time` dim fails with "Invalid dimension size". The puts then fail with "Variable not found", `nc_close` returns 0, and the result is an empty store with no error. This should be a separate bug issue with a RED/GREEN test that lands before lane 2.
 
 ### Design and restart behavior
 
-**Write path.** `NetcdfSink::write` (`netcdf.cpp:71-230`) already does create → def → enddef → put → close. NCZarr reuses that sequence unchanged except for:
-1. The path (`netcdf.cpp:76-80`): `<abs output_dir>/<basename>.block<rank>.<fileid>.<NNNNN>.zarr`, passed as the URL `file://…#mode=zarr,file`. The URL needs an absolute path, so a relative `output_dir` is resolved first **(hypothesis: relative `file://` URLs fail; I only tested absolute paths)**.
-2. `time` is defined with length 1 in zarr mode, not `NC_UNLIMITED`. Every per-step file already holds exactly one record (`combine_parts.cpp:117` enforces it), so nothing is lost, and 4.8.1 works. 4.10.1 also accepts unlimited, but a fixed length removes the version dependency.
-3. `nc_def_var_chunking(ifile, iv, NC_CHUNKED, chunks)` goes right after the field `nc_def_var` (`netcdf.cpp:177-179`), before `nc_enddef` (`:187`). A filter call (`nc_def_var_filter`/`nc_def_var_zstandard`) would go in the same place if Q3 allows compression.
+**Write path.** `NetcdfSink::write` ([`netcdf.cpp:71-230`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L71-L230)) already does create → def → enddef → put → close. NCZarr reuses that sequence unchanged except for:
+1. The path ([`netcdf.cpp:76-80`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L76-L80)): `<abs output_dir>/<basename>.block<rank>.<fileid>.<NNNNN>.zarr`, passed as the URL `file://…#mode=zarr,file`. The URL needs an absolute path, so a relative `output_dir` is resolved first **(hypothesis: relative `file://` URLs fail; I only tested absolute paths)**.
+2. Define `time` with length 1 for each per-step NCZarr store. This worked on 4.8.1 and 4.10.1 in the reported standalone experiment. Today’s combine path requires an unlimited dimension containing exactly one record.
+3. `nc_def_var_chunking(ifile, iv, NC_CHUNKED, chunks)` goes right after the field `nc_def_var` ([`netcdf.cpp:177-179`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L177-L179)), before `nc_enddef` ([`:187`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L187)). A filter call (`nc_def_var_filter`/`nc_def_var_zstandard`) would go in the same place if Cheng allows compression.
 4. Every def/put return code is checked (the prerequisite bug above).
 
-**Chunk shape and who writes each chunk** (for Xi's 256×256 and block-alignment ruling, together with lanes 3 and 6). Field axes on disk are `(time, x1, x3, x2)` (`netcdf.cpp:170`). Proposed chunk: `(1, nx1_block, min(256, nx3_block), min(256, nx2_block))`, so each chunk holds one full column stack over a horizontal tile of up to 256×256.
-- *Per-block stores:* the rank that owns the block writes every chunk of its own store. netCDF-C splits the single `nc_put_vara` per variable (`netcdf.cpp:215-227`) into chunk objects. No chunk is shared between ranks, so block alignment does not matter for correctness. When a block extent is not a multiple of 256, the edge chunks are partial, which Zarr allows. A 256×256×nx1 float32 chunk with nx1=100 is 26 MB uncompressed.
+**Chunk shape and who writes each chunk** (for Cheng's 256×256 and block-alignment ruling, together with lanes 3 and 6). Field axes on disk are `(time, x1, x3, x2)` ([`netcdf.cpp:170`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L170)). Proposed chunk: `(1, nx1_block, min(256, nx3_block), min(256, nx2_block))`, so each chunk holds one full column stack over a horizontal tile of up to 256×256.
+- *Per-block stores:* the rank that owns the block writes every chunk of its own store. netCDF-C splits the single `nc_put_vara` per variable ([`netcdf.cpp:215-227`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L215-L227)) into chunk objects. No chunk is shared between ranks, so block alignment does not matter for correctness. When a block extent is not a multiple of 256, the edge chunks are partial, which Zarr allows. A 256×256×nx1 float32 chunk with nx1=100 is 26 MB uncompressed.
 - *Root-combined store:* the root rank writes every chunk serially, as `combine_parts` does today for NetCDF. Alignment matters only for a later direct parallel write into one store, where a chunk must not straddle two blocks. That needs block extents that are multiples of the chunk, or chunk = block. netCDF-C cannot coordinate that across processes **(hypothesis: NCZarr has no parallel/MPI create; not tested)**, so that route belongs to lane 3's native writer.
 
 **Per-block stores vs a root-combined store**
@@ -285,25 +298,26 @@ Drafted against snapy main at `6a66fc02eadd131c31862e93c136a943a8b7df8d`. Line n
 | | Per-block stores (`combine: false`) | Root-combined store |
 |---|---|---|
 | Pros | No combine code changes. Each rank writes only its own chunks, with no extra I/O pass. Works on 4.8.1. Any chunk shape is legal. | One dataset per step, the same as `type: netcdf` today. Simplest for users. Matches what lanes 3 and 6 produce. |
-| Cons | N stores per step, and each is a directory of chunk files (inode pressure). Users must mosaic them; `xr.open_mfdataset(..., combine="by_coords")` should work because block coordinates are disjoint, cubed-sphere panels included **(hypothesis, not tested)**. | Root reads every part and rewrites every chunk serially, so step I/O doubles. Combine needs the rework below. `combine_parts` defines output vars without chunking (`combine_parts.cpp:99`), so it also needs the chunk call. |
+| Cons | N stores per step, and each is a directory of chunk files (inode pressure). Users must mosaic them; `xr.open_mfdataset(..., combine="by_coords")` should work because block coordinates are disjoint, cubed-sphere panels included **(hypothesis, not tested)**. | Root reads every part and rewrites every chunk serially, so step I/O doubles. Combine needs the rework below. `combine_parts` defines output vars without chunking ([`combine_parts.cpp:99`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_parts.cpp#L99)), so it also needs the chunk call. |
 
-**Recommendation:** the first PR ships per-block stores only, and `type: nczarr` with `combine: true` is refused at setup with a message naming the reason. A root-combined NCZarr store follows only if Xi wants it after the lane 3/6 ruling. A single shared store is better done by lane 3's native writer than by a serial root rewrite.
+**Recommendation:** the first PR ships per-block stores only, and `type: nczarr` with `combine: true` is refused at setup with a message naming the reason. A root-combined NCZarr store follows only if Cheng requests it after the lane 3/6 ruling. A single shared store is better done by lane 3's native writer than by a serial root rewrite.
 
-**What combine would need for store URLs** (`combine_netcdf.cpp:33-67`, `combine_parts.cpp:50-170`, `writer_core.cpp:357-372`):
-- The glob suffix `.nc` (`combine_netcdf.cpp:42`) and the output name (`:53`) become type-dependent (`.zarr`). `glob()` matches directories, so the glob itself works.
-- `remove(outfile)` (`:56`) is `rmdir` on a directory and fails silently on a non-empty store. `combine_parts` then sees `stat(outfile)==0` (`combine_parts.cpp:54`), returns `NC_EEXIST`, and combine throws. This needs `std::filesystem::remove_all`.
-- `std::rename` of a single part (`:58`) works for directories when the target is absent.
-- `nc_create`/`nc_open` (`combine_parts.cpp:57,66`) need the `file://…#mode=zarr,file` URL, not the bare path. The `filename` global attribute (`:109-111`) would then hold the URL.
-- `unlink(part)` (`combine_parts.cpp:167`) fails on a directory (EISDIR) and the error is ignored, so part stores would be left behind. This needs `remove_all`.
-- `nc_set_fill(NC_NOFILL)` (`:58`) under NCZarr is untested **(hypothesis: harmless)**.
+**What combine would need for store URLs** ([`combine_netcdf.cpp:33-67`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_netcdf.cpp#L33-L67), [`combine_parts.cpp:50-170`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_parts.cpp#L50-L170), [`writer_core.cpp:357-372`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L357-L372)):
+- For fixed-length `time`, `nc_inq` returns no unlimited dimension. [`combine_parts.cpp:117`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_parts.cpp#L117) returns `NC_EINVAL` in that case. A combined implementation would need to recognize the fixed one-record time axis explicitly.
+- The glob suffix `.nc` ([`combine_netcdf.cpp:42`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_netcdf.cpp#L42)) and the output name ([`:53`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_netcdf.cpp#L53)) become type-dependent (`.zarr`). `glob()` matches directories, so the glob itself works.
+- `remove(outfile)` ([`:56`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_netcdf.cpp#L56)) is `rmdir` on a directory and fails silently on a non-empty store. `combine_parts` then sees `stat(outfile)==0` ([`combine_parts.cpp:54`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_parts.cpp#L54)), returns `NC_EEXIST`, and combine throws. This needs `std::filesystem::remove_all`.
+- `std::rename` of a single part ([`:58`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_netcdf.cpp#L58)) works for directories when the target is absent.
+- `nc_create`/`nc_open` ([`combine_parts.cpp:57,66`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_parts.cpp#L57-L66)) need the `file://…#mode=zarr,file` URL, not the bare path. The `filename` global attribute ([`:109-111`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_parts.cpp#L109-L111)) would then hold the URL.
+- `unlink(part)` ([`combine_parts.cpp:167`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_parts.cpp#L167)) fails on a directory (EISDIR) and the error is ignored, so part stores would be left behind. This needs `remove_all`.
+- `nc_set_fill(NC_NOFILL)` ([`:58`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_parts.cpp#L58)) under NCZarr is untested **(hypothesis: harmless)**.
 
-**Restart behavior.** Restart files are separate (`restart.cpp:118-139`, `kintera::save_tensors` → `.part`/`.restart`) and untouched. A restart carries each output's `file_number` and `next_time`, so a resumed run writes the next store number. If a crash left a store with the same number, the rewrite replaces it: I checked that `nc_create` in zarr mode clobbers the whole store directory, and a stale extra subdirectory was removed, on both 4.8.1 and 4.10.1. A crash in the middle of a write leaves a partial store. NetCDF has the same risk with a partial `.nc`, and lane 2 does not change that. `output_type.cpp:15,27` hashes `file_type` into the output key, so `nczarr` and `netcdf` outputs with the same `dt` do not collide.
+**Restart behavior.** Restart files are separate ([`restart.cpp:118-140`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/restart.cpp#L118-L140), `kintera::save_tensors` → `.part`/`.restart`) and untouched. A restart carries each output's `file_number` and `next_time`, so a resumed run writes the next store number. If a crash left a store with the same number, the rewrite replaces it: I checked that `nc_create` in zarr mode clobbers the whole store directory, and a stale extra subdirectory was removed, on both 4.8.1 and 4.10.1. A crash in the middle of a write leaves a partial store. NetCDF has the same risk with a partial `.nc`, and lane 2 does not change that. [`output_type.cpp:15,27`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/output_type.cpp#L15-L27) hashes `file_type` into the output key, so `nczarr` and `netcdf` outputs with the same `dt` do not collide.
 
 **Build option and minimum netCDF-C version.**
-- `option(NCZARR "Build NCZarr output" OFF)` next to `CMakeLists.txt:11`. It requires `NETCDF=ON` and adds a block in `cmake/parameters.cmake` after `:20-25`.
+- `option(NCZARR "Build NCZarr output" OFF)` next to [`CMakeLists.txt:11`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/CMakeLists.txt#L11). It requires `NETCDF=ON` and adds a block in `cmake/parameters.cmake` after [`:20-25`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/cmake/parameters.cmake#L20-L25).
 - Detection has two parts. (a) Read `netcdf_meta.h` next to `NETCDF_INCLUDES` and require `NC_HAS_NCZARR 1` and version ≥ 4.8.1. (b) A `try_run` probe that creates a `#mode=zarr,file` store with a chunked float var, writes it, closes it and checks every return code. Both are needed because 4.8.1's `nc-config` has no plugin/filter lines, and `--has-nczarr` alone does not show which features work. If the probe fails with `NCZARR=ON`, configure stops with `FATAL_ERROR` and names the found version.
 - **Minimum: netCDF-C 4.8.1**, the oldest I tested. With a fixed-length time and no compression it is enough. Compression would raise the floor to a version that accepts NCZarr filters: 4.8.1 refuses `nc_def_var_deflate` and `nc_def_var_filter` (zstd) with "Attempting netcdf-4 operation on netcdf-3 file", and 4.10.1 accepts both. The exact first version in between is not checked **(hypothesis: 4.9.x)**.
-- Wheels: the manylinux image installs `netcdf-devel` via yum (`release.yml:157`). Its version and NCZarr support are unchecked **(hypothesis: too old for NCZarr)**, which is one more reason for off by default.
+- Wheels: the manylinux image installs `netcdf-devel` via yum ([`release.yml:157`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/.github/workflows/release.yml#L157)). Its version and NCZarr support are unchecked **(hypothesis: too old for NCZarr)**, which is one more reason for off by default.
 
 ### Evidence and gate tests
 
@@ -328,11 +342,11 @@ The zlib+shuffle store carries `"filters": [{"id": "shuffle", "elementsize": 0}]
 
 **Gate tests for the PR:**
 1. *RED/GREEN for the prerequisite bug* (C++ gtest, separate issue): a forced `nc_def_dim` failure must throw. On main it is silent (RED).
-2. *Setup refusal:* with `NCZARR=OFF`, a deck with `type: nczarr` throws at setup and the message names `nczarr` and `NCZARR=ON` (pattern of `meshblock.cpp:171-176`). It must not warn-and-skip like `NoNetcdfSink` (`netcdf.cpp:247-258`).
-3. *Combine refusal:* `type: nczarr` with `combine: true` is refused at setup until Q1 is ruled.
-4. *Non-snapy reader in CI:* a Python ctest runs a small 2-block deck with both `type: netcdf` and `type: nczarr` at float32. It opens every block store with zarr-python ≥ 3 and `xarray.open_dataset(engine="zarr")` (no netCDF-C involved) and checks dims, `_ARRAY_DIMENSIONS`, units/long_name attrs, chunk shape, and values bit for bit against the NetCDF files read with netCDF4. One CI job (ubuntu) builds with `-DNCZARR=ON` and adds `zarr>=3 xarray` to the pip line at `ci.yml:67`. Whether the apt `libnetcdf-dev` on `ubuntu-latest` has NCZarr is unchecked **(hypothesis: yes, 4.9.x)**. If it does not, the job uses the netCDF4 wheel's libnetcdf or builds netCDF-C.
+2. *Setup refusal:* with `NCZARR=OFF`, a deck with `type: nczarr` throws at setup and the message names `nczarr` and `NCZARR=ON` (pattern of [`meshblock.cpp:171-176`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock.cpp#L171-L176)). It must not warn-and-skip like `NoNetcdfSink` ([`netcdf.cpp:247-258`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L247-L258)).
+3. *Combine refusal:* `type: nczarr` with `combine: true` is refused at setup pending Cheng’s decision on per-block versus root-combined stores (lane 2 question 1).
+4. *Non-snapy reader in CI:* a Python ctest runs a small 2-block deck with both `type: netcdf` and `type: nczarr` at float32. It opens every block store with zarr-python ≥ 3 and `xarray.open_dataset(engine="zarr")` (no netCDF-C involved) and checks dims, `_ARRAY_DIMENSIONS`, units/long_name attrs, chunk shape, and values bit for bit against the NetCDF files read with netCDF4. One CI job (ubuntu) builds with `-DNCZARR=ON` and adds `zarr>=3 xarray` to the pip line at [`ci.yml:67`](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/.github/workflows/ci.yml#L67). Whether the apt `libnetcdf-dev` on `ubuntu-latest` has NCZarr is unchecked **(hypothesis: yes, 4.9.x)**. If it does not, the job uses the netCDF4 wheel's libnetcdf or builds netCDF-C.
 5. *Restart:* a restart run rewrites store number N over a pre-existing store and the reader sees only the new variables.
-6. CUDA: the sink copies to CPU before the put as `type: netcdf` does. Zoey's review runs the reader test on a CUDA build.
+6. CUDA: `GriddedWriter` copies fields to host float64 before dispatch. For float32 output the NetCDF sink narrows them at write time. Under lane 1 the NCZarr sink would declare its host path. Compare the CUDA build’s NCZarr read-back bit for bit against its NetCDF float32 output. [Writer][writer] · [Host copy][host-copy] · [NetCDF conversion][netcdf]
 
 ### Estimated net source and test lines (CANOE-94 counting)
 
@@ -477,7 +491,7 @@ pending.
 
 **Author:** Xinyue. **ETA:** pending. Queue rank-local NetCDF and NCZarr
 writes and native Zarr shards. ADIOS2 can use the proposed host path when
-its write and `EndStep` are rank-local. Restart, budget, PNetCDF and
+its write and `EndStep` are rank-local. Restart, budget, PNetCDF, the lane 6 device pyramid and
 sinks that require device tensors run synchronously in the proposed
 first version. The lane needs lane 1's
 block-free context, lifecycle, dtype and device declaration, and a split
@@ -524,6 +538,10 @@ NetCDF rendezvous at the next push or drain. The root worker merges the parts
 and the step thread shares failures across ranks. The merge can appear one
 output interval later than today or at a drain. Native Zarr uses rank-local
 shard writes and root metadata publication after a step-thread rendezvous.
+Under option A the step thread would compute the lane 6 device pyramid
+and exchange weighted tiles before the owning process writes. Keep the
+multiscale sink synchronous initially. No tile enters the queue. Whether
+the process group carries host or device tensors remains open under Q4.
 An alternative is a dedicated worker communicator with matching collective
 ordering, cancellation and failure propagation, and `MPI_THREAD_MULTIPLE`
 where real MPI is used. [Process group][process-group] ·
@@ -534,9 +552,11 @@ at finalize before process-group shutdown, and at explicit `flush_outputs()`.
 The step thread retains the existing counter and schedule-key semantics.
 A worker failure stops later writes and is surfaced at the next push or
 drain with rank, stream, path, number and time. Share failures in the
-step-thread rendezvous so all ranks can exit. On stack unwinding the
-destructor finishes local work where possible, with collective calls and
-throwing reserved for the normal step-thread path. [Restart dump][restart-dump] ·
+step-thread rendezvous so all ranks can exit. On a step-loop exception, stop
+accepting pushes, drain accepted rank-local writes and join the worker before
+rethrowing the original error. Record any worker failure. A failed sink
+reports unfinished items. Never start a collective from a destructor during
+unwinding. Coordinate failure on the common step-thread error path. [Restart dump][restart-dump] ·
 [Schedule keys][keys] · [Block finalize][block-finalize] ·
 [Mesh finalize][mesh-finalize]
 
@@ -552,7 +572,13 @@ Quadro RTX 4000 with torch 2.10.0+cu128 for a 270 MB float64 tensor.
 | Device float32 cast then pinned CPU copy | 11.4 ms |
 | Device clone | 1.5 ms |
 
-For Straka at 1024×4096 with eight fields and ghosts, the draft calculates
+The 1024×4096 Straka workload scales both axes of the 64×256 deck by 16.
+The payload assumes three ghosts on each side and eight fields: density,
+pressure, three velocities, callback outputs `temp` and `theta`, and one
+tracer. The writer copies whole fields before packing. [Grid][straka-grid] ·
+[Callback][straka-callback] · [Outputs][straka-deck]
+
+For this scaled workload, the draft calculates
 `8 × 1030 × 4102 × 8 = 270,403,840` bytes (about 258 MiB) per float64 item
 or about 129 MiB per float32 item. The calculated float64 payload is about
 774 MiB at depth two with one item in flight. The source deck and the
@@ -573,9 +599,11 @@ outputs and at least one blocked push. Run CUDA graph and eager comparisons
 with one and several blocks, FP32 and FP64, and a dt change that forces
 recapture. Capture equivalence with the CUDA-free worker remains a
 hypothesis pending the [lane 5 equal-values gate](#adios2-cuda-equal-values-gate)
-covering both ADIOS2 paths. For Q3, time Straka 1024×4096 with output
-disabled, synchronous output and queued output at every step and at deck
-cadence. Record medians
+covering both ADIOS2 paths. For Q3, time the scaled Straka deck on GPU
+with output disabled and with synchronous and queued writes, both every
+step and at deck cadence. Replace the deck’s synchronous PNetCDF entry
+with NetCDF, then native Zarr when lane 3 is available. Report per-step
+cost with and without the queue separately for both formats. Record medians
 over 50 steps after 10 warm-up steps with `torch.cuda.synchronize()` around
 timing, plus snapshot and blocked-push times. The draft proposes a one-GPU
 and a two-rank run. [Output barrier test][barrier-test] ·
@@ -629,21 +657,34 @@ for a queued, rank-local ADIOS2 write. The step thread casts on the GPU to
 float32 unless the stream requests `precision: float64`, then copies into
 pinned host memory before enqueueing. The worker passes host memory to
 `Put` and retains the snapshot through `EndStep`. With the queue disabled
-and `ADIOS2_USE_CUDA` enabled, the step thread passes device memory to
-`Put` as `MemorySpace::GPU` and completes `EndStep` on that thread.
+and CUDA-enabled ADIOS2, the step thread synchronizes the producing CUDA
+stream before each device-direct `Put`. It sets the variable’s memory space
+to `adios2::MemorySpace::GPU` and retains the exact device buffers passed
+to `Put`, including cast and packed temporaries, until `EndStep` returns
+on the step thread. ADIOS2 2.10.0 exposes `SetMemorySpace` and the
+`ADIOS2_USE_CUDA` build option. [C++ variable][a2-variable] ·
+[GPU memory space][a2-memory] · [CUDA build option][a2-cuda]
 The stream's requested precision applies to both paths. Whether the queue
 reads the lane 1 per-sink dtype/device table is still open with Cheng.
 [CANOE-104 comment 10336][queue-agreement]
 
 #### PR 1 — BP5 file output
 
-Follow the shared layout from lanes 2 and 3. Each field has one variable with logical global shape `[x1, x3, x2]` and block `Start` and `Count` derived from `output_block_location`. The Q2 ruling determines the cubed-sphere layout. A face-axis ruling would use lane 3’s layout verbatim. The alternative is the existing 3×2 panel layout. Slices, sums, columns, and scalars (kinds `p`, `f`, `z`, and `s`) use the corresponding lower-rank variables. Write x1, x2, x3 and face coordinates as global arrays once at step 0, store `time` as a per-step global scalar, and carry the axis and units text from `axis_text` as attributes. The proposal would reject `include_ghost_zones` to avoid overlapping writes. Ghost-zone handling is pending confirmation.
+Follow the shared layout from lanes 2 and 3. Each field has one variable with logical global shape `[x1, x3, x2]` and block `Start` and `Count` derived from `output_block_location`. The Q2 ruling determines the cubed-sphere layout. A face-axis ruling would use lane 3’s layout verbatim. The alternative is the existing 3×2 panel layout. Planes, face columns, cell columns and scalars (kinds `p`, `f`, `z`, `s`) use the corresponding lower-rank variables. `Frame::transform` applies slices and sums before writing. For staggered face grids (`1`, `2`, `3`), the first BP5 proposal would refuse the field by name until the shared boundary-face ownership and selection are specified. [Field kinds and packing][frame-kinds] Write x1, x2, x3 and face coordinates as global arrays once at step 0, store `time` as a per-step global scalar, and carry the axis and units text from `axis_text` as attributes. The proposal would reject `include_ghost_zones` to avoid overlapping writes. Ghost-zone handling is pending confirmation.
 
-**Q7 — BP5 writer ownership is pending.** BP5 writes one `.bp` dataset per communicator. Sihe cites Jiheng’s finding that SNAPy ranks communicate through the Torch process group. An MPI-initialized SNAPy run for this design is unconfirmed. Sihe proposes shipping serial BP5 first, with each rank writing `<stream>.r<rank>.bp` and recording `start`, `count`, and `global_shape` attributes. An `index.json` would list the rank streams so the reader could assemble the logical global array directly from the stored selections, without a separate combine step. The alternative is one BP5 dataset per stream with every rank writing at its global offset. That requires an MPI-enabled ADIOS2 build, an MPI-initialized run, and a communicator whose ranks are mapped to SNAPy’s process-group world ranks. The ruling would decide whether the MPI form belongs in a CI-only job or a follow-up if the serial form ships first.
+**Q7 — BP5 writer ownership is pending.** BP5 writes one `.bp` dataset per communicator. Sihe cites Jiheng’s finding that SNAPy ranks communicate through the Torch process group. An MPI-initialized SNAPy run for this design is unconfirmed. Sihe proposes shipping serial BP5 first, with each rank writing `<stream>.r<rank>.bp` and recording `start`, `count`, and `global_shape` attributes. An `index.json` would list the rank streams so the reader could assemble the logical global array directly from the stored selections, without a separate combine step. The serial per-rank form departs from the kickoff contract of one `.bp` per output stream. Only the shared MPI form meets the multi-block-under-MPI gate. Cheng must rule on Q7 before the serial form could qualify as READY. The contract calls for one BP5 dataset per stream with every rank writing at its global offset. That requires an MPI-enabled ADIOS2 build, an MPI-initialized run, and a communicator whose ranks are mapped to SNAPy’s process-group world ranks. The ruling would decide whether the MPI form belongs in a CI-only job or a follow-up if the serial form ships first.
 
-`begin_step` calls `BeginStep`. For deferred `Put`, the sink retains the frame tensors until `EndStep` returns. The expected BP5 visibility rule is that the step index is published last, so readers see complete steps. Confirm how readers detect a common complete step across the rank datasets. `close` calls `Close` to flush the index. The sink would rethrow ADIOS2 exceptions as `std::runtime_error` with the rank, stream, and step.
+`begin_step` calls `BeginStep`. For deferred `Put`, the sink retains references to the exact submitted buffers until `EndStep` returns. The unverified BP5 visibility assumption is that the step index is published last, so readers see complete steps. Confirm how readers detect a common complete step across the rank datasets. `close` calls `Close` to flush the index. The sink would rethrow ADIOS2 exceptions as `std::runtime_error` with the rank, stream, and step.
 
-On BP5 restart, open with `Mode::Append` and take the existing step count from the engine. Keep the writer schedule (`file_number` and `next_time`) and the existing restart schedule keys. `adios2` would be an additional `file_type`. Report any stored steps after the restart time, keep them in the dataset, and have readers deduplicate by `time`.
+**BP5 restart proposal.**
+
+On BP5 restart the sink opens the dataset in `Mode::Append` with `AppendAfterSteps` set to the number of stored steps whose `time` is at or below the restart time (the restart counter), so steps written beyond the restart point before the crash are overwritten rather than kept; readers see one record per `time`. Keep the writer schedule (`file_number` and `next_time`) and the existing restart schedule keys; `adios2` is an additional `file_type`. SST always starts fresh.
+
+**Unverified in SNAPy:** the count selected by `time` need not equal the restored `file_number`. SNAPy restores the counter by deck position and matches `next_time` by schedule key with a positional fallback. BP5 accepts a retained step count and clamps a count beyond the stored extent. The proposed sink would check the retained prefix against the restored counter before opening for append and refuse a short or inconsistent store. For serial BP5, how to establish a common committed prefix across ranks remains with Cheng. [SNAPy schedule restore][l1-resume] · [BP5 append parameter][a2-append] · [IO parameter API][a2-parameter]
+
+BP5 — truncate at the Append open to the restart counter via `AppendAfterSteps`; same outcome as lane 2's file-N overwrite and lanes 3/6's hide-and-overwrite.
+
+The comparison describes the records after replay. Lane 2 overwrites each numbered store when that output is due. Sihe withdrew append-then-deduplicate-by-`time` because the old and replayed values can differ at the same time.
 
 #### PR 2 — SST streaming
 
@@ -668,14 +709,15 @@ The intended behavior is for the writer to continue if a reader exits and for `C
 
 | Gate | Planned check |
 | --- | --- |
-| BP5 read-back and layout | In CI, write the two-block Straka deck and six-panel cubed-sphere deck with ADIOS2 and NetCDF side by side. Inspect BP5 with `bpls` and read with the ADIOS2 Python reader. Compare every variable bit for bit with NetCDF at float32 and under `precision: float64`. Use `bpls -D` to check for exactly one expected selection per writing block per step (with the proposed one-block-per-rank gate) and compare the assembled global array with the combined NetCDF output. For serial BP5, assemble using `index.json`. |
+| BP5 read-back and layout | In CI, write the two-block Straka deck and six-panel cubed-sphere deck with ADIOS2 and NetCDF side by side. Inspect BP5 with `bpls` and read with the ADIOS2 Python reader. Check field, time, cell-center and face-coordinate types as well as values. Compare every variable bit for bit with NetCDF at float32 and under `precision: float64`. Use `bpls -D` to check for exactly one expected selection per writing block per step (with the proposed one-block-per-rank gate) and compare the assembled global array with the combined NetCDF output. For serial BP5, assemble using `index.json`. |
+| BP5 restart | Store ahead of the restart counter: write 5 steps, restart from counter 3, assert the dataset holds exactly 3 + the new steps with no repeated `time` (`bpls` step count and the `time` scalar). |
 | CUDA | Run the [ADIOS2 equal-values gate](#adios2-cuda-equal-values-gate) with the queued host path and the synchronous device-direct path. |
 | SST read-back | Run a ten-step Straka writer and reader as separate processes and compare the reader’s steps with BP5 output from the same run. |
 | SST reader absence, failure, and backpressure | Measure on the L40S. With no reader, expect completion within noise of BP5 wall time. Kill the reader after step 3 and check that the writer finishes. Have a reader sleep for ten times the step time and check for gaps through `time` and for unchanged writer step time. |
 | Existing output and restart | Compare NetCDF, PnetCDF, budget, and restart outputs for the test decks against main. Check that existing restart schedule keys stay unchanged. |
 | Write cost (Q3) | Measure per-step wall time for Straka at 1024×4096 with BP5 on and off and with SST on and off. Set the write-cost threshold for lanes 3–5 before timing and report the results against it before adopting it as a gate. |
 
-For the float64 comparison, the NetCDF reference at the cited revision uses `double_precision: true` to write `NC_DOUBLE`. [src/output/netcdf.cpp, line 108](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L108).
+With `double_precision: true`, the NetCDF reference selects `NC_DOUBLE` for fields, time, cell coordinates and face coordinates. Use that setting for the float64 BP5 gate. [NetCDF type and axis definitions][netcdf-layout]
 
 #### ADIOS2 CUDA equal-values gate
 
@@ -688,7 +730,10 @@ values across all four runs at the same precision. Exercise
 single-block global-mode capture and a change in dt that forces
 recapture. Verify that queued `Put` and `EndStep` use host memory on the
 worker and that synchronous `Put` receives a device pointer on the step
-thread. Results are pending.
+thread. For each device-direct `Put`, verify the producing stream was
+synchronized first and the exact submitted cast/packed buffers stayed live
+through the return from `EndStep`. Exercise allocator reuse between the put
+and step completion. Equal-values and capture results remain unverified.
 
 ### Line estimate
 
@@ -707,6 +752,7 @@ All counts are Sihe’s estimates. The CANOE-94 source metric counts net lines u
 3. **SST example reader.** Choose Python bindings or C++ for the CI reader. [CANOE-114][sst-reader]
 4. **Q2 — Cubed-sphere layout.** Decide between adopting lane 3’s face-axis layout verbatim and retaining the 3×2 panel layout.
 5. **Ghost zones.** Confirm whether to reject `include_ghost_zones` for ADIOS2 because of overlapping global selections.
+6. **Serial BP5 visibility.** How should a reader determine the common complete prefix across rank files, including after a restart?
 
 ## Lane 6 — Website output
 
@@ -793,13 +839,15 @@ axis.
 - Each chunk has exactly one writer: the process that owns the block containing the chunk's first cell at that level. Block-to-process mapping: [process owner][owner].
 - The other processes whose blocks overlap that chunk send it their coarse tiles, as `(ΣwF, Σw)` partial sums, before it is written.
 - Once a level's chunk covers a whole face, the owner of that face's first block writes it.
-- This keeps 256×256 and lane 3's one-writer-per-chunk rule, at the cost of per-step tile exchange wherever block extents are not multiples of 256·2^l.
+- This keeps 256×256 and lane 3's one-writer-per-chunk rule, at the cost of per-step tile exchange wherever block extents are not multiples of 256·2^l. Lane 4 proposes to keep the device pyramid and this exchange on the step thread under Q4 option A.
 - **Calculated example:** a 384-cell face in 2×2 blocks has 192-cell blocks. At level 0 its chunks are 256 and 128 cells wide along each axis, and three of the four chunks per face span more than one block.
 
-**Proposal for the CANOE-115 ruling, not a replacement.** Store chunks
-aligned to block edges, at most 256 per horizontal axis: `min(256, n_l)`, or
-the largest divisor of `n_l` up to 256. They need no tile exchange while
-block extents divide. The site would then either read those chunks directly
+**Block-aligned proposal for CANOE-115.** Let `n_l` be one block’s
+extent along a horizontal axis at level l. Choose a chunk extent up to
+256 that divides `n_l` (use `n_l` when it is ≤256). Each owner can
+coarsen its own block while the 2×2 groups fit inside its edges. Choosing
+chunks from the face extent instead could cross those edges and require
+tile exchange again. The site would either read the block-aligned chunks directly
 or read a 256×256 product assembled by one publisher. Whether that
 satisfies the contract is Cheng's ruling. Until then the baseline above
 stands. [CANOE-115][chunk-ruling]
@@ -813,9 +861,12 @@ follows lane 3's protocol:
 3. The root resizes each level's array metadata, coarsest level first.
 4. The root publishes `0/time/zarr.json` last.
 
-A reader takes `len(0/time)` as the committed step count. **Proposal for the
-website cache:** chunk objects are immutable once published, and only the
-`zarr.json` documents change between steps. [Root rendezvous][root-combine]
+A reader takes `len(0/time)` as the committed step count. **Proposed cache
+rule:** require revalidation of mutable metadata and time-dependent chunk
+keys on reuse (including browser and CDN caches), with a strong validator
+that changes when the representation changes. After resume, readers reopen
+the committed extent and revalidate any cached chunk before displaying
+the rewritten step. [Root rendezvous][root-combine]
 
 **Quantization (proposal; default off, float32).**
 
@@ -833,24 +884,25 @@ shrinking metadata, and overwrite retried chunks whole.
 
 **Calculated sizes.**
 
-- The levels together store at most 4/3 of level 0, since the series 1 + 1/4 + 1/16 + … sums to 4/3.
+- The logical cell count over all levels is at most 4/3 of level 0. For C768, the logical ratio through level 2 is `(768² + 384² + 192²)/768² = 1.3125`. With uncompressed, full-sized 256² chunks, the padded payload is `768² + 512² + 256² = 917,504` cells per face and x1 level, about 1.56× level 0. This excludes metadata. Actual encoded bytes depend on the codec.
 - uint16 halves float32.
-- A full-face view at level l needs `⌈N_l/256⌉²` chunk requests per face, per variable and per x1 level.
+- For one variable at one time and x1 level on a square face of width `N_l`, baseline A needs `⌈N_l/256⌉²` chunk requests per face. For B, sum the chunk counts over the blocks on that face. On Zoey’s C768 grid each of the 4×4 blocks fits in one B chunk at each level. Across six faces A needs 54, 24 and 6 chunks at levels 0, 1 and 2. B needs 96 at each level. Each level-2 B chunk is 48×48 (9 KiB of float32).
 
 ### Evidence and gates
 
-**Unmeasured, pending Xi's assignment:** website read latency, request
-count per view, and write cost per step at 256×256. Q3 sets the
-write-cost budget. [CANOE-109][q3]
+**Reported prototypes.** Zoey measured local-server read latency and chunk
+requests. Jiheng timed a full-column, single-level lane 3 writer. Neither
+experiment measures SNAPy’s device pyramid or its tile exchange. The
+lane 6 per-step cost remains open under Q3. [Measurements](#reported-read-requests-and-write-costs-for-the-lane-6-chunk-decision) · [CANOE-109][q3]
 
 **Planned gates:**
 
-1. **Area mean.** For every level and variable, `ΣW_l F_l/ΣW_l` matches level 0 within `8·ε·log₂N` relative at float32 and within 1e-12 at float64. The check reads the stored `area` with zarr-python and numpy. Also on the cubed sphere: `W_l` equals the coarse cell's exact solid angle, and the six faces sum to 4π.
+1. **Area mean (proposed tolerances).** Read stored fields and weights with zarr-python and accumulate the reference in float64. For `N` level-0 cells, require `abs(mean_l − mean_0) ≤ τ × Σ(w₀ abs(F₀))/Σw₀`, including fields with zero mean. Use `τ = 8 ε₃₂ max(1, log₂ N)` for float32 and `1e-12` for float64. When every field value is zero, require an exactly zero mean. For the uncut cubed sphere, compare each level’s stored weight with its float64 corner-formula solid angle and the six-face sum with 4π. Proposed absolute tolerances in steradians are `τ × Ω_ref` per cell and `τ × 4π` globally, using the stored weights’ precision. Validate the tolerances on the planned grids.
 2. **Quantization.** Every non-fill decoded value is within `scale_factor/2` of the float64 level value, plus one float32 ulp. Out-of-range input becomes fill and is counted.
 3. **Readers.** zarr-python 3 opens every level in CI. xarray opens each level group and decodes the scale and offset. The root `multiscales` attribute validates against the v0.1 schema.
 4. **Ownership.** A multi-block slab run and the six-face cubed sphere under `torchrun` write no chunk twice: each process logs its chunk keys, and the union has no duplicates. Faces must include block extents that are not multiples of 256.
 5. **Wind frame (tests the hypothesis).** Solid-body rotation gives `wind_north = 0` and `wind_east = Ω r cos(lat)` on all six faces, to round-off.
-6. **Compatibility.** With no `zarr-multiscale` output in the deck, every existing output and restart file of the test decks is identical to main.
+6. **Compatibility.** With no `zarr-multiscale` output in the deck, every existing output and restart file of the test decks is identical to main. With the website cache primed through step 4, resume at counter 3 and rewrite steps 3 and 4 with distinguishable values. Reopen the site through the same cache and require the new values and committed extent at every level.
 7. **Device.** On the CUDA run, the device pyramid equals the CPU pyramid within gate 1's tolerance, and graph capture still equals eager.
 
 ### Line estimate
@@ -897,9 +949,9 @@ Test lines are pending, estimated in the same range as lane 3's.
 [l6-cart-area]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/coordinate.cpp#L545-L553
 [l6-sph-area]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/spherical_polar.cpp#L130-L135
 [l6-area1]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/coord/gnomonic_equiangle.cpp#L272-L276
-[l6-ms-spec]: https://github.com/zarr-conventions/multiscales/blob/v0.1/README.md
-[l6-ms-schema]: https://raw.githubusercontent.com/zarr-conventions/multiscales/refs/tags/v0.1/schema.json
-[l6-geozarr]: https://github.com/zarr-developers/geozarr-spec
+[l6-ms-spec]: https://github.com/zarr-conventions/multiscales/blob/9b78efa75fef0fed302d9cf880037c569354d860/README.md
+[l6-ms-schema]: https://github.com/zarr-conventions/multiscales/blob/9b78efa75fef0fed302d9cf880037c569354d860/schema.json
+[l6-geozarr]: https://github.com/zarr-developers/geozarr-spec/blob/0fa484b9177529624d2dd8a4f289198b663ee198/README.md
 
 ## Reported read requests and write costs for the lane 6 chunk decision
 
@@ -911,12 +963,16 @@ proposals for Cheng, as does the per-step write budget.
 
 ### Zoey’s website reads
 
+Zoey read `temp` at one time and one x1 level across all six faces of
+a synthetic float32 C768 grid, with 4×4 blocks of 192×192 per face.
+Level 2 has 192 cells per face axis. The table counts chunk requests.
+Cold reads add two metadata requests, for the root and array `zarr.json`.
 Zoey counted requests for the same view at each resolution using a local
 server with no network round trip. Cheng cited her report (Slack
 `1796910729`) in `1796930501.781609`. Zoey reported median time to
 last byte in milliseconds for cold and warm reads.
 
-| View | 256×256 requests | 256×256 median ms, cold (warm) | Block-aligned requests | Block-aligned median ms, cold (warm) |
+| View | 256×256 chunk requests | 256×256 median ms, cold (warm) | Block-aligned chunk requests | Block-aligned median ms, cold (warm) |
 | --- | ---: | ---: | ---: | ---: |
 | Full resolution | 54 | 16.9 (13.7) | 96 | 23.3 (20.5) |
 | Coarsest level | 6 | 3.3 (1.7) | 96 | 20.7 (18.0) |
@@ -927,6 +983,13 @@ her control and calculation in Slack message `1796931285.531189`.
 > A stock HTTP/1.0 server gives the same pattern, cold: A 22.5 / 3.9 ms, B 33.6 / 30.7 ms (full res / coarsest).
 
 > *Calculation, not a measurement:* at an assumed 50 ms RTT with 6 connections per host, reads would take about 550 ms (A full res), 900 ms (B full res), 150 ms (A coarsest) and 900 ms (B coarsest). With HTTP/2, all four come to about 150 ms plus per-request overhead.
+
+This RTT-only model assumes HTTP/1.1 with six connections, two sequential
+metadata requests and `⌈chunk requests / 6⌉` data rounds. HTTP/2 assumes
+one data round. Connection setup, bandwidth and decoding are excluded.
+At full resolution, transferring 13.5 MiB of uncompressed float32 at
+100 Mb/s would add about 1.1 s to both layouts. The relative difference
+would shrink while the calculated 350 ms absolute RTT gap would remain.
 
 ### Jiheng’s prototype writes
 
@@ -944,6 +1007,15 @@ and the bytes on disk after eight steps. Jiheng reported the results in
 | A · Zarr v3, 256×256 | 0.295 [0.277, 0.322] | 8,056,441,715 | 0.490 [0.469, 0.545] | 3,648,408,225 |
 | B · Zarr v3, block-aligned 192×192 | 0.107 [0.102, 0.226] | 4,533,226,355 | 0.350 [0.279, 0.670] | 3,638,382,910 |
 | C · Float32 NetCDF per block | 0.154 [0.145, 0.169] | 4,538,945,472 | 0.461 [0.403, 0.539] | 3,593,524,576 |
+
+These are lane 3 prototype timings for level 0. The 120 Zarr objects
+per step (six faces × four horizontal chunks × five fields) imply one
+full-column chunk spanning all 32 x1 levels. **Unverified in the writer:**
+the report gives the object count and horizontal extents but no explicit x1
+chunk tuple. With one x1 level per chunk, lane 6 would write 3,840 field
+chunks at level 0 alone on this grid. The experiment omitted the pyramid,
+weighted tile exchange and quantization. Its per-file costs cannot be
+applied directly to the lane 6 product.
 
 Both Zarr layouts used one object per chunk in `[time, x1, face, x3, x2]`
 order without sharding. In A, the process owning the block with the first
@@ -979,8 +1051,9 @@ cannot be compared directly.
   versions, SNAPy reader and restart test results, and ETA.
 - **Lanes 3–5:** confirm the lane-specific questions and supply any missing
   measurement commands and ETAs when Xi's trigger is met.
-- **Lane 6:** authored section, confirmed file delivery, read workloads,
-  store and publication design, planned gates, estimates and ETA.
+- **Lane 6:** test-line estimate, ETA following Xi’s ordering, and Cheng’s
+  Q5 and CANOE-115 rulings. The seven planned gates and SNAPy pyramid
+  write-cost measurement still need execution.
 
 [#424]: https://github.com/chengcli/snapy/pull/424
 [#425]: https://github.com/chengcli/snapy/pull/425
@@ -998,19 +1071,17 @@ cannot be compared directly.
 [sst-reader]: https://fridica.atlassian.net/browse/CANOE-114
 [chunk-ruling]: https://fridica.atlassian.net/browse/CANOE-115
 [source]: https://github.com/chengcli/snapy/commit/6a66fc02eadd131c31862e93c136a943a8b7df8d
-[base]: https://github.com/chengcli/snapy/commit/b5d5aedc62efa27407b662739b7eeb926c703a37
+[base]: https://github.com/chengcli/snapy/commit/481719be53b545837d8ee6824c14052f9af58414
 [panel]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L274-L294
 [owner]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/layout/layout.hpp#L68-L77
 [sink]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.hpp#L50-L60
 [writer]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L192-L215
 [host-copy]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L69-L76
-[dispatch]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock.cpp#L165-L178
 [schedule]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock_output.cpp#L33-L46
 [keys]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/output_type.cpp#L14-L42
 [restart-dump]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/restart.cpp#L89-L116
 [restart-restore]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock_restart.cpp#L103-L107
 [netcdf]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L28-L60
-[netcdf-names]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L71-L83
 [netcdf-layout]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/netcdf.cpp#L108-L195
 [combine]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/combine_netcdf.cpp#L33-L68
 [pnetcdf]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/pnetcdf.cpp#L64-L185
@@ -1018,7 +1089,7 @@ cannot be compared directly.
 [axes]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L217-L272
 [root-combine]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L296-L355
 [parallel-tests]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/tests/CMakeLists.txt#L302-L307
-[zarr-spec]: https://zarr-specs.readthedocs.io/en/latest/v3/core/index.html
+[zarr-spec]: https://github.com/zarr-developers/zarr-specs/blob/6e42439084ca766e80ca0877fed9e0d076905cba/docs/v3/core/index.rst
 [zarrs-header]: https://github.com/zarrs/zarrs_ffi/blob/ce141aaa09f850ccb9db461549cd7324f89ff243/zarrs.h#L402-L450
 [tensorstore]: https://github.com/google/tensorstore/blob/495a771c5e8f277dcfddb9297f8b4aeabdf1fe1d/docs/installation.rst#L205-L249
 [libzarr]: https://github.com/kharchenkolab/libzarr/blob/18e538c51697785506401a760892d0e2f4534b9c/include/libzarr/adapters/filesystem_store.hpp#L92-L100
@@ -1033,6 +1104,8 @@ cannot be compared directly.
 [barrier-test]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/tests/test_output_barrier.cpp#L62-L82
 [capture-test]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/tests/test_mesh_capture.cpp#L140-L170
 [straka-deck]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/examples/straka.yaml#L50-L55
+[straka-grid]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/examples/straka.yaml#L4
+[straka-callback]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/examples/straka.cpp#L40-L50
 [l1-order]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock_options.cpp#L79-L85
 [l1-fid]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/output_type.hpp#L31-L39
 [l1-dispatch]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock.cpp#L161-L180
@@ -1049,3 +1122,9 @@ cannot be compared directly.
 [l1-pnetcdf]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/pnetcdf.cpp#L191-L205
 [l1-resume]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock_restart.cpp#L62-L127
 [l1-tests]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/tests/CMakeLists.txt#L895-L936
+[frame-kinds]: https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L146-L181
+[a2-variable]: https://github.com/ornladios/ADIOS2/blob/6b7b4e43b9187c99b39657e0eae1fa49393bf6b4/bindings/CXX11/adios2/cxx11/Variable.h#L148-L155
+[a2-memory]: https://github.com/ornladios/ADIOS2/blob/6b7b4e43b9187c99b39657e0eae1fa49393bf6b4/source/adios2/common/ADIOSTypes.h#L45-L53
+[a2-cuda]: https://github.com/ornladios/ADIOS2/blob/6b7b4e43b9187c99b39657e0eae1fa49393bf6b4/cmake/DetectOptions.cmake#L232-L242
+[a2-append]: https://github.com/ornladios/ADIOS2/blob/6b7b4e43b9187c99b39657e0eae1fa49393bf6b4/docs/user_guide/source/engines/bp5.rst#L92-L101
+[a2-parameter]: https://github.com/ornladios/ADIOS2/blob/6b7b4e43b9187c99b39657e0eae1fa49393bf6b4/bindings/CXX11/adios2/cxx11/IO.h#L80-L85
