@@ -907,10 +907,46 @@ time, finite states, zero redo, zero eager stages, and
 $100\times\text{stages}\times\text{blocks}$ replays. Use three alternating
 pairs per grid, with the same device for both arms. Report median
 throughput and ratios for every tested grid. Tianhao repeats the pair on
-dungeon3 with the same script and pins. The author’s Gate 2 accuracy
-plan calls for $\theta'$ fields, front position, minimum $\theta'$,
-and mass/energy drift at 300, 600 and 900 s. Its thresholds and the
-campaign gate text remain pending.
+dungeon3 with the same script and pins.
+
+**Gate 2 accuracy.** Sihe’s plan records $\theta'$ fields, front position,
+minimum $\theta'$ and mass/energy drift at 300, 600 and 900 s. Cheng’s
+CANOE-125 ruling (`nhz-20261213-1305-1`, Slack `1797185228.283159`)
+records that the formulation half (CANOE-116) passed at `cc82723e` and
+the storage half (CANOE-117) passed for lane 2 at `99a7317e`. CANOE-125
+is Done. The ruling changes only the one-step storage bound for $E'$ and $p'$.
+[Formulation commit](https://github.com/cshsgy/snapy/commit/cc82723e722835041e43110b6cf845f4d09c512b) ·
+[Storage commit](https://github.com/cshsgy/snapy/commit/99a7317ec3b12755256a43ad3ce2bece0d0c213d)
+
+| Storage gate | Acceptance |
+| --- | --- |
+| (a) | Apply bound (a) exactly as ruled in `nhz-20261212-1953-2`. |
+| (b) After one step, $\rho'$ and $\theta'$ | Maximum absolute error per row $\le 8\,\epsilon_{32}\max\lvert\mathrm{departure}\rvert$. Both rows already pass under CANOE-117. |
+| (b) After one step, $E'$ and $p'$ | Maximum absolute error per row $\le 1\times\epsilon_{32}\max\lvert\mathrm{total}\rvert$, using the total for that row. Cheng accepted the reported ratios of 26–38 against the previous departure-scaled limit of 8. |
+| (c) Physical check | Apply bound (c) exactly as ruled in `nhz-20261212-1953-2`. The ruling records a pass at $1.82\times10^{-2}$ K and $0.187$ Pa. |
+
+| 128×512 FP64 key-on noise control (recorded only) | FP32 / control, $\theta'$ | FP32 / control, $p'$ |
+| --- | ---: | ---: |
+| 300 s | 29× | 47× |
+| 600 s | 4.7× | 18× |
+| 900 s | 3.9× | 4.9× |
+
+The 128×512 grid and the 600 and 900 s rows are outside the gate under
+`nhz-20261212-1953-2`. FP32 exceeds the control at all three times.
+The shrinking margins are consistent with a one-time storage error.
+In Sihe’s per-stage data, $\max\lvert\Delta E'\rvert$ was about
+$0.013\,\epsilon_{32} E_{\mathrm{total}}$ after stage 1 and did not grow.
+The far-field ratio was 0.6–1.2, and CPU and CUDA agreed. Scaling by the
+maximum departure overstates the error when the departure is small compared
+with the total.
+
+Sihe’s $\max\lvert\Delta E'\rvert$ and $\max\lvert\Delta p'\rvert$ after
+one full step and at 300 s on 64×256 at `99a7317e` are pending (due
+2026-12-14). Lane 2 stays in draft until Sihe identifies the FP32 operation
+on a totals-scale quantity and a follow-up Task is opened under CANOE-68
+with a fix or a reason to keep the operation. Which operation causes the error
+has yet to be tested. A fix that changes $E'$ or $p'$ by more than the new bound
+goes back to Cheng.
 
 **Open ideal-gas dependency.** Gate 3 requires the stock
 `ideal-gas` Straka deck. Lane 1 plans to admit
