@@ -62,22 +62,34 @@ struct Values {
 
 class NetcdfSink : public Sink {
  public:
-  void write(MeshBlockImpl* pmb, Frame const& fr, OutputOptionsImpl const& op,
-             int file_number, double time) override;
+  void begin_step(OutputOptionsImpl const& op, double time,
+                  int file_number) override {
+    time_ = time;
+    file_number_ = file_number;
+  }
+  void write(WriteContext const& ctx, Frame const& fr,
+             OutputOptionsImpl const& op) override;
   void combine(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
                int file_number) override;
+  void combine_arrival(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
+                       int file_number) override;
+
+ private:
+  double time_ = 0.;
+  int file_number_ = 0;
 };
 
-void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
-                       OutputOptionsImpl const& op, int file_number,
-                       double time) {
-  int rank = pmb->options->layout()->rank();
+void NetcdfSink::write(WriteContext const& ctx, Frame const& fr,
+                       OutputOptionsImpl const& op) {
+  auto pmb = ctx.block;
+  int rank = ctx.rank;
+  double time = time_;
   // <basename>.block<rank>.<fileid>.<XXXXX>.nc
   char number[6];
-  snprintf(number, sizeof(number), "%05d", file_number);
-  std::string fname =
-      pmb->options->output_dir() + "/" + pmb->options->basename() + ".block" +
-      std::to_string(rank) + "." + op.file_id() + "." + number + ".nc";
+  snprintf(number, sizeof(number), "%05d", file_number_);
+  std::string fname = ctx.output_dir + "/" + ctx.basename + ".block" +
+                      std::to_string(rank) + "." + op.file_id() + "." + number +
+                      ".nc";
   int ifile;
   make_output_dir(pmb);
   SNAP_NETCDF_CHECK(nc_create(fname.c_str(), NC_NETCDF4, &ifile));
@@ -97,15 +109,13 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
       nc_def_dim(ifile, (x + "f").c_str(), nf[d], &idxf[d]);
   }
 
-  auto layout = pmb->get_layout();
-  auto [level, lx1, lx2, lx3, nb1, nb2, nb3, face, pcol, prow] =
-      output_block_location(layout, rank);
+  auto [level, lx1, lx2, lx3, nb1, nb2, nb3, face, pcol, prow] = ctx.location;
   int loc[3] = {lx1, lx2, lx3}, nb[3] = {nb1, nb2, nb3};
   for (int d = 0; d < 3; ++d)
     if (sl[d]) loc[d] = 0, nb[d] = 1;
-  bool cs = layout->options->is_cubed_sphere();
+  bool cs = ctx.cubed_sphere;
 
-  Values val{op.double_precision()};
+  Values val{stream_is_double(op)};
   const nc_type nctype = val.dbl ? NC_DOUBLE : NC_FLOAT;
   int ivt, ivx[3], ivxf[3];
   nc_def_var(ifile, "time", nctype, 1, &idt, &ivt);
@@ -113,8 +123,7 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
   put_text(ifile, ivt, "units", "s");
   put_text(ifile, ivt, "long_name", "time");
 
-  std::string const hunits =
-      horizontal_axis_units(pmb->options->coord()->type());
+  std::string const hunits = horizontal_axis_units(ctx.coord_type);
   for (int d = 0; d < 3; ++d) {
     auto t = axis_text(d, hunits);
     nc_def_var(ifile, t.name.c_str(), nctype, 1, &idx[d], &ivx[d]);
@@ -157,13 +166,13 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
     }
     return count;
   };
-  auto co = pmb->pcoord->options;
+  auto co = ctx.coord;
   int nbtotal = count_blocks(op.x1_slice(), co->global_x1min(),
-                             co->global_x1max(), layout->options->nb(1)) *
+                             co->global_x1max(), ctx.layout_nb[0]) *
                 count_blocks(op.x2_slice(), co->global_x2min(),
-                             co->global_x2max(), layout->options->nb(2)) *
+                             co->global_x2max(), ctx.layout_nb[1]) *
                 count_blocks(op.x3_slice(), co->global_x3min(),
-                             co->global_x3max(), layout->options->nb(3));
+                             co->global_x3max(), ctx.layout_nb[2]);
   if (cs) nbtotal *= 6;
   nc_put_att_int(ifile, NC_GLOBAL, "NumFilesInSet", NC_INT, 1, &nbtotal);
 
@@ -193,9 +202,8 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
   // of a cubed-sphere panel shift by its place in the 3 x 2 layout
   int lo[3] = {fr.is, fr.js, fr.ks}, hi[3] = {fr.ie, fr.je, fr.ke};
   double shift[3] = {0., pcol * M_PI / 2., prow * M_PI / 2.};
-  auto pc = pmb->pcoord;
-  torch::Tensor cv[3] = {pc->x1v, pc->x2v, pc->x3v};
-  torch::Tensor cf[3] = {pc->x1f, pc->x2f, pc->x3f};
+  torch::Tensor cv[3] = {ctx.x1v, ctx.x2v, ctx.x3v};
+  torch::Tensor cf[3] = {ctx.x1f, ctx.x2f, ctx.x3f};
   for (int d = 0; d < 3; ++d) {
     for (int face_axis = 0; face_axis < 2; ++face_axis) {
       if (face_axis && !(nc[d] > 1 || sl[d])) continue;
@@ -231,6 +239,11 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
 
 void NetcdfSink::combine(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
                          int file_number) {
+  combine_netcdf_blocks_on_root(pmb, op, file_number);
+}
+
+void NetcdfSink::combine_arrival(MeshBlockImpl* pmb,
+                                 OutputOptionsImpl const& op, int file_number) {
   combine_netcdf_blocks(pmb, op, file_number);
 }
 
@@ -242,12 +255,11 @@ std::shared_ptr<Sink> make_netcdf_sink() {
 }
 #else
 namespace {
-// NETCDF=OFF: a netcdf output writes nothing; the first write says so once
+// NETCDF=OFF: a netcdf output writes nothing; the stream's open says so once
 // per process instead of leaving the deck's frames silently unwritten
 class NoNetcdfSink : public Sink {
  public:
-  void write(MeshBlockImpl*, Frame const&, OutputOptionsImpl const&, int,
-             double) override {
+  void open(OutputOptionsImpl const&) override {
     static bool warned = false;
     if (warned) return;
     warned = true;
@@ -255,6 +267,8 @@ class NoNetcdfSink : public Sink {
                            "NETCDF=OFF: nothing is written"
                         << std::endl;
   }
+  void write(WriteContext const&, Frame const&,
+             OutputOptionsImpl const&) override {}
 };
 }  // namespace
 

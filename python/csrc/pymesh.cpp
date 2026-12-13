@@ -97,6 +97,7 @@ void bind_mesh(py::module& m) {
       .ADD_OPTION(std::string, snap::MeshBlockOptionsImpl, output_dir)
       .ADD_OPTION(std::vector<snap::OutputOptions>, snap::MeshBlockOptionsImpl,
                   outputs)
+      .ADD_OPTION(int, snap::MeshBlockOptionsImpl, output_queue_depth)
       .ADD_OPTION(harp::IntegratorOptions, snap::MeshBlockOptionsImpl, intg)
       .ADD_OPTION(snap::CoordinateOptions, snap::MeshBlockOptionsImpl, coord)
       .ADD_OPTION(snap::HydroOptions, snap::MeshBlockOptionsImpl, hydro)

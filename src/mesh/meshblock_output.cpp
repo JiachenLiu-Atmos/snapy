@@ -89,6 +89,8 @@ int MeshBlockImpl::finish_run(std::vector<MeshBlockImpl *> const &blocks,
   }
 
   auto layout = root->get_layout();
+  // the output streams of this process end with the run
+  close_output_streams();
   if (layout->has_process_group()) {
     layout->comm->barrier();
     if (layout->comm->owns_process_group()) {

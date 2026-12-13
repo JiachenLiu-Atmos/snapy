@@ -2,7 +2,9 @@
 
 // C/C++
 #include <initializer_list>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 // yaml
@@ -42,6 +44,16 @@ struct OutputOptionsImpl {
   //! strictly increasing; std::invalid_argument otherwise. MeshBlockImpl runs
   //! them for every output, read from a deck or built in code.
   void check_domain(CoordinateOptionsImpl const &co) const;
+
+  //! the deck keys this entry was read with, in deck order; empty for options
+  //! built in code. The key rules of the output type table (which key a sink
+  //! accepts) are about what the deck asked for, not about a value that
+  //! happens to equal the default.
+  ADD_ARG(std::vector<std::string>, given_keys);
+
+ public:
+  //! true when `key` was read from the deck
+  bool given(std::string const &key) const;
 
   // the option rows generated from src/options/output.yaml by
   // tools/gen_options.py

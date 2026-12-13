@@ -161,23 +161,8 @@ void MeshBlockImpl::reset() {
   //// --------- (3) set up output --------- ////
   for (auto const &out_op : options->outputs()) {
     out_op->check_domain(*options->coord());
-
-    if (out_op->file_type() == "restart") {
-      output_types.push_back(std::make_shared<RestartOutput>(out_op));
-    } else if (out_op->file_type() == "netcdf") {
-      output_types.push_back(std::make_shared<GriddedWriter>(out_op));
-    } else if (out_op->file_type() == "budget") {
-      output_types.push_back(std::make_shared<BudgetOutput>(out_op));
-    } else if (out_op->file_type() == "pnetcdf") {
-#ifdef PNETCDFOUTPUT
-      output_types.push_back(std::make_shared<GriddedWriter>(out_op));
-#else
-      throw std::runtime_error("Output type 'pnetcdf' requires PNETCDF=ON.");
-#endif
-    } else {
-      throw std::runtime_error("Output type '" + out_op->file_type() +
-                               "' is not implemented.");
-    }
+    // the writer of this entry's type, and that type's key rules
+    output_types.push_back(make_output_type(out_op));
   }
 
   //// -------- (4) set up integrator -------- ////

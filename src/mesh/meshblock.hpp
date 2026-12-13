@@ -98,6 +98,10 @@ struct MeshBlockOptionsImpl {
   ADD_ARG(std::string, basename) = "";
   ADD_ARG(std::string, output_dir) = ".";
   ADD_ARG(std::vector<OutputOptions>, outputs);
+  //! depth of the process's output queue (one queue for all its streams);
+  //! 0 keeps the synchronous writer. Read at the block level, not per output
+  //! entry, because the queue is shared by every stream of the process.
+  ADD_ARG(int, output_queue_depth) = 0;
 
   //! submodule options
   ADD_ARG(harp::IntegratorOptions, intg) = nullptr;

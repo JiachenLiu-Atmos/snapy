@@ -223,6 +223,8 @@ add_test(NAME test_budget_cuda.${buildl} COMMAND test_budget.${buildl})
 set_tests_properties(test_budget_cuda.${buildl} PROPERTIES
   ENVIRONMENT "SNAP_BUDGET_CUDA=1" SKIP_REGULAR_EXPRESSION "no CUDA")
 setup_test(test_user_output)
+# lane 1: one stream per output entry per process, and the key rules
+setup_test(test_output_stream)
 setup_test(test_process_group)
 setup_test(test_diffusion)
 setup_test(test_diffusion_cubed_sphere)
