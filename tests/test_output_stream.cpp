@@ -18,6 +18,7 @@
 #include <torch/torch.h>
 
 // snap
+#include <snap/mesh/mesh.hpp>
 #include <snap/mesh/meshblock.hpp>
 #include <snap/output/output_type.hpp>
 #include <snap/output/writer_core.hpp>
@@ -100,6 +101,19 @@ std::vector<std::shared_ptr<MeshBlockImpl>> make_two_blocks(
     blocks.push_back(std::make_shared<MeshBlockImpl>(op));
   }
   return blocks;
+}
+
+// a mesh of two local blocks writing the same entry as another mesh in this
+// process: MeshImpl::reset gives its blocks their own mesh id
+Mesh make_mesh(std::string const& dir) {
+  auto bo = MeshBlockOptionsImpl::from_yaml(find_deck("test_forcing_3d.yaml"));
+  bo->layout()->px(2);
+  bo->output_dir(dir);
+  bo->basename("stream");
+  auto mo = MeshOptionsImpl::create();
+  mo->block(bo);
+  mo->blocks_per_process(2);
+  return Mesh(mo);
 }
 
 Variables make_vars(MeshBlockImpl* block) {
@@ -185,9 +199,9 @@ TEST(OutputStream, one_stream_per_entry_is_shared_by_the_local_blocks) {
                              "end_step", "combine", "begin_step", "write:0",
                              "write:1", "end_step", "combine"}));
 
-  close_output_streams();
+  close_output_streams(blocks.front().get());
   EXPECT_EQ(sink->closes, 1);
-  close_output_streams();
+  close_output_streams(blocks.front().get());
   EXPECT_EQ(sink->closes, 1) << "close runs once";
 }
 
@@ -213,7 +227,7 @@ TEST(OutputStream, a_block_with_an_empty_selection_still_completes_the_step) {
   EXPECT_EQ(sink->ends, 1) << "an empty selection still checks in";
   EXPECT_EQ(sink->combines, 0) << "combine: false writes no merge";
 
-  close_output_streams();
+  close_output_streams(blocks.front().get());
 }
 
 TEST(OutputStream, a_sink_failure_reaches_the_caller) {
@@ -227,7 +241,7 @@ TEST(OutputStream, a_sink_failure_reaches_the_caller) {
                                         make_vars(blocks[0].get()), 0., false),
                std::runtime_error);
   EXPECT_EQ(sink->ends, 0);
-  close_output_streams();
+  close_output_streams(blocks.front().get());
 }
 
 TEST(OutputStream, the_writer_closes_its_stream_when_it_dies) {
@@ -241,6 +255,49 @@ TEST(OutputStream, the_writer_closes_its_stream_when_it_dies) {
     EXPECT_EQ(sink->closes, 0);
   }
   EXPECT_EQ(sink->closes, 1);
+}
+
+TEST(OutputStream, a_finishing_mesh_closes_only_its_own_streams) {
+  auto dir = unique_dir("two_meshes");
+  auto first = make_mesh(dir);
+  auto second = make_mesh(dir);
+  auto sink = std::make_shared<RecordingSink>();
+  auto opts = make_options();
+
+  // both meshes write the same entry of the same directory
+  GriddedWriter a0(opts, sink), a1(opts, sink);
+  GriddedWriter b0(opts, sink), b1(opts, sink);
+  a0.write_output_file(first->blocks[0].get(),
+                       make_vars(first->blocks[0].get()), 0., false);
+  a1.write_output_file(first->blocks[1].get(),
+                       make_vars(first->blocks[1].get()), 0., false);
+  b0.write_output_file(second->blocks[0].get(),
+                       make_vars(second->blocks[0].get()), 0., false);
+  b1.write_output_file(second->blocks[1].get(),
+                       make_vars(second->blocks[1].get()), 0., false);
+  EXPECT_EQ(sink->opens, 2) << "a mesh of its own gets a stream of its own";
+  EXPECT_EQ(sink->ends, 2);
+  EXPECT_EQ(sink->combines, 2);
+
+  // the first mesh ends its run
+  MeshBlockImpl::finish_run({first->blocks[0].get(), first->blocks[1].get()},
+                            0.);
+  EXPECT_EQ(sink->closes, 1) << "only the finishing mesh's stream closes";
+
+  // the second mesh writes on
+  b0.file_number = 1;
+  b1.file_number = 1;
+  EXPECT_NO_THROW(b0.write_output_file(
+      second->blocks[0].get(), make_vars(second->blocks[0].get()), 1., false));
+  EXPECT_NO_THROW(b1.write_output_file(
+      second->blocks[1].get(), make_vars(second->blocks[1].get()), 1., false));
+  EXPECT_EQ(sink->begins, 3);
+  EXPECT_EQ(sink->ends, 3);
+  EXPECT_EQ(sink->closes, 1);
+
+  MeshBlockImpl::finish_run({second->blocks[0].get(), second->blocks[1].get()},
+                            1.);
+  EXPECT_EQ(sink->closes, 2);
 }
 
 TEST(OutputKeys, precision_is_the_key_of_every_gridded_format) {

@@ -183,12 +183,13 @@ class OutputStream {
 };
 
 //! the stream of this output entry on this process: the one already open for
-//! `output_dir|basename|file_id`, or a new one on `sink`
+//! `mesh_id|output_dir|basename|file_id`, or a new one on `sink`
 std::shared_ptr<OutputStream> open_output_stream(MeshBlockImpl* pmb,
                                                  OutputOptions const& op,
                                                  std::shared_ptr<Sink> sink);
-//! closes every stream of this process (MeshBlockImpl::finish_run)
-void close_output_streams();
+//! closes the streams of `block`'s mesh, and no other mesh's
+//! (MeshBlockImpl::finish_run)
+void close_output_streams(MeshBlockImpl* block);
 
 //! netcdf (one file per block, combined) or pnetcdf (one shared file)
 class GriddedWriter : public OutputType {

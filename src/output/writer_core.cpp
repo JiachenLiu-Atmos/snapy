@@ -350,11 +350,22 @@ void prepare_frame(Frame& fr, OutputTypeSpec const& spec) {
 
 namespace {
 std::mutex stream_mutex;
-std::map<std::string, std::weak_ptr<OutputStream>> streams;
+
+struct StreamEntry {
+  int64_t mesh = 0;
+  std::weak_ptr<OutputStream> stream;
+};
+std::map<std::string, StreamEntry> streams;
+
+// the mesh `pmb` belongs to: a finishing mesh closes its own streams only,
+// so a second mesh in this process keeps writing
+int64_t mesh_of(MeshBlockImpl* pmb) {
+  return pmb->options->layout()->mesh_id();
+}
 
 std::string stream_key(MeshBlockImpl* pmb, OutputOptions const& op) {
-  return pmb->options->output_dir() + "|" + pmb->options->basename() + "|" +
-         op->file_id();
+  return std::to_string(mesh_of(pmb)) + "|" + pmb->options->output_dir() + "|" +
+         pmb->options->basename() + "|" + op->file_id();
 }
 }  // namespace
 
@@ -414,23 +425,30 @@ void OutputStream::close() {
 std::shared_ptr<OutputStream> open_output_stream(MeshBlockImpl* pmb,
                                                  OutputOptions const& op,
                                                  std::shared_ptr<Sink> sink) {
+  auto mesh = mesh_of(pmb);
   auto key = stream_key(pmb, op);
   std::lock_guard<std::mutex> lock(stream_mutex);
   auto it = streams.find(key);
   if (it != streams.end())
-    if (auto live = it->second.lock()) return live;
+    if (auto live = it->second.stream.lock()) return live;
   auto stream = std::make_shared<OutputStream>(op, std::move(sink));
-  streams[key] = stream;
+  streams[key] = {mesh, stream};
   return stream;
 }
 
-void close_output_streams() {
+void close_output_streams(MeshBlockImpl* block) {
+  auto mesh = mesh_of(block);
   std::vector<std::shared_ptr<OutputStream>> live;
   {
     std::lock_guard<std::mutex> lock(stream_mutex);
-    for (auto const& [key, weak] : streams)
-      if (auto stream = weak.lock()) live.push_back(stream);
-    streams.clear();
+    for (auto it = streams.begin(); it != streams.end();) {
+      if (it->second.mesh != mesh) {
+        ++it;
+        continue;
+      }
+      if (auto stream = it->second.stream.lock()) live.push_back(stream);
+      it = streams.erase(it);
+    }
   }
   for (auto& stream : live) stream->close();
 }
