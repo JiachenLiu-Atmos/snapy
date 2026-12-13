@@ -127,10 +127,10 @@ torch::Tensor HydroImpl::_flux_covariance(
 
   auto const& x1v = pcoord->x1v;
   // face_moment2_x1() is grid-only; cache it per block, keyed on the x1f
-  // tensor it is built from, its version, the device and the dtype
+  // tensor it is built from, the device and the dtype (grid lifetime contract,
+  // CoordinateImpl::build_grid_constants: x1f is not written in place)
   auto const& x1f_ = pcoord->x1f;
-  if (!(_s2.x1f.defined() && _s2.x1f.is_same(x1f_) &&
-        _s2.ver == X1GridKey::version(x1f_) && _s2.val.defined() &&
+  if (!(_s2.x1f.defined() && _s2.x1f.is_same(x1f_) && _s2.val.defined() &&
         _s2.val.device() == p.device() &&
         _s2.val.scalar_type() == p.scalar_type())) {
     _s2.val = pcoord->face_moment2_x1()
@@ -138,7 +138,6 @@ torch::Tensor HydroImpl::_flux_covariance(
                   .unsqueeze(0)
                   .unsqueeze(1);
     _s2.x1f = x1f_;
-    _s2.ver = X1GridKey::version(x1f_);
   }
   auto s2 = _s2.val;
   // Second O(dx1^2) term, nonzero on curved grids only: a cell stores the
@@ -244,10 +243,10 @@ torch::Tensor HydroImpl::_flux_covariance(
   dflx[IPR].narrow(-1, 1, n1 - 2) = s2rho * d1(h) * dun + ctr(enth * un);
   // tracer rows, all species at once; the dry row carries minus their sum
   auto mflx = rho * un;
-  // dry mass fraction: LMARS carries FLX(IDN) = ubar * rho * rd
-  auto rd = torch::ones_like(rho);
+  // dry mass fraction: LMARS carries FLX(IDN) = ubar * rho * rd (dry: 1)
+  auto rd = ny > 0 ? torch::ones_like(rho) : torch::Tensor();
   for (int n = 0; n < ny; ++n) rd = rd - wbar[ICY + n];
-  auto dry = ctr(mflx * rd);
+  auto dry = ctr(ny > 0 ? mflx * rd : mflx);
   if (ny > 0) {
     auto cy = s2rho * dun * d1(ys);
     dflx.narrow(0, ICY, ny).narrow(-1, 1, n1 - 2) = cy + ctr(mflx * ys);
@@ -1128,13 +1127,14 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   //// ------------ (6) Calculate external forcing ------------ ////
   auto interior = pmb->part({0, 0, 0}, PartOptions().exterior(false));
   torch::Tensor du;
-  if (_div.is_cuda() && buffer_matches(out, _div) &&
-      !torch::autograd::compute_requires_grad(_div, out, dt.tensor()) &&
-      !_div._fw_grad(0).defined() && !out._fw_grad(0).defined() &&
+  if (!torch::autograd::compute_requires_grad(_div, out, dt.tensor()) &&
+      !_div._fw_grad(0).defined() &&
+      (!out.defined() || !out._fw_grad(0).defined()) &&
       (!dt.on_device() || !dt.tensor()._fw_grad(0).defined())) {
     // Sources and split graph segments consume this same storage. Reset the
     // ghosts too, since the preceding stage may have written them.
-    du = out.zero_();
+    du = _div.is_cuda() && buffer_matches(out, _div) ? out.zero_()
+                                                     : torch::zeros_like(_div);
     auto cells = du.index(interior);
     auto div = _div.index(interior);
     if (dt.on_device())

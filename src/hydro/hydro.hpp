@@ -327,7 +327,6 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! x1f, so the key tensor cannot be freed and its address reused
   struct FaceMoment2 {
     torch::Tensor x1f, val;
-    int64_t ver = -1;
   };
   mutable FaceMoment2 _s2;
 

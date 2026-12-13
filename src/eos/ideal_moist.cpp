@@ -59,6 +59,10 @@ void IdealMoistImpl::reset() {
 torch::Tensor IdealMoistImpl::specific_heat_cv(torch::Tensor prim,
                                                torch::Tensor temp) {
   int ny = nspecies();
+  // a dry gas (f_sig = 1): one fill of the product's value (relax-bot-temp)
+  if (ny == 0 && (prim.scalar_type() == torch::kFloat64 ||
+                  prim.scalar_type() == torch::kFloat32))
+    return torch::full(prim.sizes().slice(1), species_cv_ref(), prim.options());
   return species_cv_ref() * f_sig(prim.narrow(0, ICY, ny));
 }
 
@@ -194,9 +198,15 @@ torch::Tensor IdealMoistImpl::compute(std::string ab,
   } else if (ab == "W->A") {
     auto w = args[0];
     int ny = nspecies();
+    double gm1 = gammad_(pthermo->options->cref_R()[0]) - 1.;
+    // a dry gas (f_eps = f_sig = 1): one fill, the value the ops below give
+    if (ny == 0 && w.scalar_type() == torch::kFloat64)
+      return torch::full(w.sizes().slice(1), 1. + gm1, w.options());
+    if (ny == 0 && w.scalar_type() == torch::kFloat32)
+      return torch::full(w.sizes().slice(1), 1.f + float(gm1), w.options());
     auto feps = f_eps(w.narrow(0, ICY, ny));
     auto fsig = f_sig(w.narrow(0, ICY, ny));
-    return 1. + (gammad_(pthermo->options->cref_R()[0]) - 1.) * feps / fsig;
+    return 1. + gm1 * feps / fsig;
   } else if (ab == "WA->L") {
     return ideal_sound_speed_(args[0], args[1]);
   } else {
@@ -236,7 +246,9 @@ void IdealMoistImpl::_cons2prim(torch::Tensor cons, torch::Tensor& prim,
   // eng -> pr  (TODO(cli) iteration needed here)
   auto gammad = gammad_(pthermo->options->cref_R()[0]);
   auto yfrac = prim.narrow(0, ICY, ny);
-  prim[IPR] = (gammad - 1) * ie * f_eps(yfrac) / f_sig(yfrac);
+  // a dry gas has f_eps = f_sig = 1, exact factors
+  prim[IPR] = ny == 0 ? (gammad - 1) * ie
+                      : (gammad - 1) * ie * f_eps(yfrac) / f_sig(yfrac);
 
   apply_primitive_limiter_(prim);
 }
@@ -279,6 +291,7 @@ torch::Tensor IdealMoistImpl::_prim2temp(torch::Tensor prim) {
   int ny = nspecies();
   auto Rd = gas_constant_dry();
   auto yfrac = prim.narrow(0, ICY, ny);
+  if (ny == 0) return prim[IPR] / (prim[IDN] * Rd);  // f_eps = 1, exact
   return prim[IPR] / (prim[IDN] * Rd * f_eps(yfrac));
 }
 

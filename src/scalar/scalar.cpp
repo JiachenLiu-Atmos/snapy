@@ -217,7 +217,11 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
 
   put(_div, pcoord->divergence(_flux1, _flux2, _flux3));
   auto ds = torch::zeros_like(_div);
-  ds.index(cells) = -dt * _div.index(cells);
+  auto dcells = ds.index(cells);  // the product in place, no temporary
+  if (_div.requires_grad() || _div._fw_grad(0).defined() || dt.on_device())
+    dcells.copy_(-dt * _div.index(cells));
+  else
+    at::mul_out(dcells, _div.index(cells), -dt.value());
   return ds;
 }
 

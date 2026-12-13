@@ -79,6 +79,8 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   explicit ImplicitHydroImpl(ImplicitOptions const& options,
                              torch::nn::Module* p = nullptr);
   void reset() override;
+  //! rebuild the grid-fixed values (reset(), and MeshBlock::to after a move)
+  void build_grid_constants();
 
   //! corrector for the implicit hydro
   torch::Tensor forward(torch::Tensor du, torch::Tensor w, torch::Tensor gamma,
@@ -153,6 +155,7 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   torch::Tensor _fp64_fallbacks;
   torch::Tensor _status;  // [nc3, nc2] int32: the step's VicStatusBit
   mutable torch::Tensor _status_lut;  // [32] bool: status() per low-bit word
+  torch::Tensor _sin_theta;  // sqrt(1 - cos^2) of the cell angle (grid-fixed)
   torch::Tensor _stage_status;  // [nc3, nc2] the stage's, solve dtype (kernel)
   torch::Tensor _stage_failed;  // [nc3, nc2] bool: the FP64 stage's predicate
   //! the FP64 stage's scratch, swapped in for that stage (I-6)
