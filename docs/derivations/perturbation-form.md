@@ -914,7 +914,7 @@ minimum $\theta'$ and mass/energy drift at 300, 600 and 900 s. Cheng’s
 CANOE-125 ruling (`nhz-20261213-1305-1`, Slack `1797185228.283159`)
 records that the formulation half (CANOE-116) passed at `cc82723e`.
 CANOE-125 is Done. Under item 5 of Cheng’s ruling `nhz-20261213-1609-1`,
-Gate 2 storage for lane 2 is pending until bound (b) passes (CANOE-136).
+Gate 2 storage for lane 2 is pending until the perturbation-form energy flux (CANOE-136, option (b) of CANOE-135) meets its criterion.
 [Formulation commit](https://github.com/cshsgy/snapy/commit/cc82723e722835041e43110b6cf845f4d09c512b) ·
 [Storage commit](https://github.com/cshsgy/snapy/commit/99a7317ec3b12755256a43ad3ce2bece0d0c213d)
 
@@ -922,7 +922,7 @@ Gate 2 storage for lane 2 is pending until bound (b) passes (CANOE-136).
 | --- | --- |
 | (a) | Apply bound (a) exactly as ruled in `nhz-20261212-1953-2`. |
 | (b) After one step, $\rho'$ and $\theta'$ | Maximum absolute error per row $\le 8\,\epsilon_{32}\max\lvert\mathrm{departure}\rvert$. Both rows already pass under CANOE-117. |
-| (b) After one step, $E'$ and $p'$ | Maximum absolute error per row $\le 8\,\epsilon_{32}\max\lvert\mathrm{departure}\rvert$. The reported ratios of 26–38 exceed the limit of 8. |
+| (b) After one step, $E'$ and $p'$ | Maximum absolute error per row $\le 8\,\epsilon_{32}\max\lvert\mathrm{departure}\rvert$. At `99a7317e`, the reported ratios of 26–38 exceeded the limit of 8. At the fix head `a947045b`, Xi reports that Sihe measured 1.40/1.41 (CPU/CUDA) for each of $E'$ and $p'$. Both rows pass. |
 | (c) Physical check | Apply bound (c) exactly as ruled in `nhz-20261212-1953-2`. The ruling records a pass at $1.82\times10^{-2}$ K and $0.187$ Pa. |
 
 | 128×512 FP64 key-on noise control (recorded only) | FP32 / control, $\theta'$ | FP32 / control, $p'$ |
