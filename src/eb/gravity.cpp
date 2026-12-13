@@ -72,6 +72,68 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
   // The booking mask is set by book_corrected_pe once the reach of state
   // redistribution is known; until then no cell books the work.
   cpe_cells = torch::zeros_like(phi, torch::kBool);
+
+  // Continuation of q = w / sigma across each reflecting x1 wall: the cubic
+  // through the four owned centroid heights nearest the wall, evaluated at
+  // each ghost's centroid height (the mirror of an owned one), in Lagrange
+  // form relative to the wall cell, so a uniform q continues exactly.
+  int ng = c->options->nghost(), n = phi.size(2);
+  const auto& boundaries = b.options->bfuncs();
+  for (int side = 0; side < 2 && n - 2 * ng >= 4; ++side) {
+    if (side >= static_cast<int>(boundaries.size()) ||
+        !is_reflecting(boundaries[side]))
+      continue;
+    int first = side ? n - ng - 1 : ng, step = side ? -1 : 1;
+    std::array<Tensor, 4> z;
+    auto open = torch::ones_like(phi.select(2, 0), torch::kBool);
+    for (int j = 0; j < 4; ++j) {
+      z[j] = eb.cell_centroid[0].select(2, first + step * j);
+      open &= eb.volume_fraction.select(2, first + step * j) > 0.;
+    }
+    std::vector<Tensor> layers;
+    for (int k = 0; k < ng; ++k) {
+      auto zg = eb.cell_centroid[0].select(2, side ? n - ng + k : ng - 1 - k);
+      for (int j = 1; j < 4; ++j) {
+        auto l = torch::ones_like(zg);
+        for (int m = 0; m < 4; ++m)
+          if (m != j) l = l * (zg - z[m]) / (z[j] - z[m]);
+        layers.push_back(l);
+      }
+    }
+    auto coeff = torch::stack(layers).view({ng, 3, phi.size(0), phi.size(1)});
+    wall_coeff[side] = coeff;
+    wall_open[side] = open & coeff.isfinite().all(0).all(0);
+  }
+}
+
+void EBGravity::continue_wall(Tensor q, int side) const {
+  int ng = wall_coeff[side].size(0), n = q.size(-1);
+  int first = side ? n - ng - 1 : ng, step = side ? -1 : 1;
+  auto keep = wall_open[side].clone();
+  std::array<Tensor, 2> ghosts;
+  for (int r = 0; r < 2; ++r) {
+    auto row = q[r ? IPR : IDN];
+    auto q0 = row.select(2, first);
+    std::vector<Tensor> layers;
+    for (int k = 0; k < ng; ++k) {
+      auto sum = wall_coeff[side][k][0] * (row.select(2, first + step) - q0);
+      for (int j = 2; j < 4; ++j)
+        sum +=
+            wall_coeff[side][k][j - 1] * (row.select(2, first + step * j) - q0);
+      layers.push_back(q0 + sum);
+    }
+    ghosts[r] = torch::stack(layers);
+    // Where the continued density or pressure is not positive, the column
+    // keeps its mirrored ghosts.
+    keep &= (ghosts[r] > 0.).all(0);
+  }
+  for (int r = 0; r < 2; ++r) {
+    auto row = q[r ? IPR : IDN];
+    for (int k = 0; k < ng; ++k) {
+      auto ghost = row.select(2, side ? n - ng + k : ng - 1 - k);
+      ghost.copy_(torch::where(keep, ghosts[r][k], ghost));
+    }
+  }
 }
 
 void EBGravity::book_corrected_pe(MeshBlockImpl const& b, Tensor writable) {
@@ -99,22 +161,22 @@ void EBGravity::book_corrected_pe(MeshBlockImpl const& b, Tensor writable) {
 
 Tensor EBGravity::normalized(Tensor const& w, MeshBlockImpl const& b) const {
   auto q = w.clone();
-  for (int row : {IDN, IPR}) {
-    q[row].div_(sigma);
-    // Reflect the normalized thermodynamic state even when the ghost and
-    // interior cut-cell centroids have different heights.
-    int ng = b.pcoord->options->nghost();
-    const auto& boundaries = b.options->bfuncs();
-    for (size_t face = 0; face < std::min<size_t>(6, boundaries.size());
-         ++face) {
-      int axis = 2 - static_cast<int>(face / 2);
-      int n = sigma.size(axis);
-      if (n == 1 || !is_reflecting(boundaries[face])) continue;
-      bool upper = face % 2;
+  for (int row : {IDN, IPR}) q[row].div_(sigma);
+  // Reflect the normalized thermodynamic state even when the ghost and
+  // interior cut-cell centroids have different heights. Across an x1 wall,
+  // normal to gravity, a stratified q is continued instead where it can be.
+  int ng = b.pcoord->options->nghost();
+  const auto& boundaries = b.options->bfuncs();
+  for (size_t face = 0; face < std::min<size_t>(6, boundaries.size()); ++face) {
+    int axis = 2 - static_cast<int>(face / 2);
+    int n = sigma.size(axis);
+    if (n == 1 || !is_reflecting(boundaries[face])) continue;
+    bool upper = face % 2;
+    for (int row : {IDN, IPR})
       q[row]
           .narrow(axis, upper ? n - ng : 0, ng)
           .copy_(q[row].narrow(axis, upper ? n - 2 * ng : ng, ng).flip({axis}));
-    }
+    if (face < 2 && wall_coeff[face].defined()) continue_wall(q, face);
   }
   return q;
 }

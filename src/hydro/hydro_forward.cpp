@@ -935,7 +935,22 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
             ? cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1)
             : faces;
     if (terrain && dir.dim == DIM2) terrain->side_faces(lr, terrain_coeff);
-    if (eg && covariance && !dir.disabled) normalized = lr.clone();
+    if (eg && covariance && !dir.disabled) {
+      normalized = lr.clone();
+      // CANOE-65: the covariance reads the x1-wall ghosts' density and
+      // pressure mirrored, as before the continuation; the continued ghosts
+      // (EBGravity::continue_wall) stay for every other consumer.
+      int ng = pmb->pcoord->options->nghost(), n = normalized.size(-1);
+      for (int side = 0; side < 2; ++side) {
+        if (!eg->wall_coeff[side].defined()) continue;
+        for (int k = 0; k < ng; ++k)
+          for (int r : {IDN, IPR})
+            normalized.select(1, r)
+                .select(-1, side ? n - ng + k : ng - 1 - k)
+                .copy_(normalized.select(1, r).select(
+                    -1, side ? n - ng - 1 - k : ng + k));
+      }
+    }
     if (eg) eg->restore(lr, 3 - dir.dim);
     solve_faces(*this, dir, lr, split, background, c2, covariance);
     if (dir.disabled) return false;

@@ -116,6 +116,23 @@ hydrostatic state with reference-state ``Pref`` at the bottom of the domain
 and the temperature ``eb-background-temperature`` under ``dynamics``. When
 that key is 0 (the default), ``reference-state`` ``Tref`` is used, so it must
 be set for moist decks whose ``Tref`` is the thermodynamic reference 0.
+The reconstruction reads density and pressure as ``q = w / sigma``, with
+``sigma`` the reference's height factor at each cell's fluid centroid. Across
+a reflecting x1 wall, normal to gravity, the ghosts continue ``q``: each takes
+the cubic through the fluid centroid heights of the four owned cells nearest
+the wall in its column, evaluated at the ghost's centroid height, so stretched
+x1 spacing and cut-cell centroids enter through those heights. The cubic is
+evaluated relative to the cell beside the wall, so a uniform ``q`` continues
+exactly and the dry isothermal reference stays at rest to round-off. Another
+hydrostatic column at rest between reflecting x1 walls is balanced to the
+reconstruction's truncation error, with no separate wall term: for states
+sampled at the centroids, its vertical acceleration falls at second order
+with the cell height. A column keeps mirrored ghosts where any of its four
+wall cells holds no fluid, where the continued density or pressure of any of
+its ghosts is not positive, or where the block has fewer than four x1 cells;
+walls parallel to gravity mirror ``q``. Velocity ghosts and wall fluxes are
+unchanged, so no mass crosses the wall. Faces next to cut cells take the
+cut-cell reconstruction, which does not read these ghosts.
 Vapor and condensates are departures from this reference: the potential
 energy, the gravitational work and the redistribution limiter use the total
 density (dry plus species), and a moist column at rest is balanced to

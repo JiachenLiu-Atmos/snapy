@@ -45,5 +45,13 @@ struct EBGravity {
   //! not depend on the ghost depth). Geometry and the block's seams only.
   torch::Tensor cpe_cells;
   std::array<torch::Tensor, 3> face_sigma, work_low, work_high;
+  //! per reflecting x1 wall (lower, upper): the cubic continuation weights
+  //! of q - q_wall_cell, (nghost, 3, nc3, nc2), and the columns whose four
+  //! wall cells hold fluid at distinct heights; undefined: mirror only
+  std::array<torch::Tensor, 2> wall_coeff, wall_open;
+
+ private:
+  //! continue q's density and pressure rows into the ghosts of x1 wall side
+  void continue_wall(torch::Tensor q, int side) const;
 };
 }  // namespace snap

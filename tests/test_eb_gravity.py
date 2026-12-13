@@ -9,7 +9,9 @@ import torch
 import yaml
 
 
-def make_block(directory, nx3=1, *, scheme=0, half_width=2400.0, solver="hllc"):
+def make_block(
+    directory, nx3=1, *, scheme=0, half_width=2400.0, solver="hllc", nx1=24, nx2=32
+):
     cfg = {
         "reference-state": {"Tref": 250.0, "Pref": 100000.0},
         "species": [{"name": "dry", "composition": {"N": 2}, "cv_R": 2.5}],
@@ -23,7 +25,7 @@ def make_block(directory, nx3=1, *, scheme=0, half_width=2400.0, solver="hllc"):
                 "x3min": 0.0,
                 "x3max": 150.0 * nx3 if nx3 > 1 else 1.0,
             },
-            "cells": {"nx1": 24, "nx2": 32, "nx3": nx3, "nghost": 3},
+            "cells": {"nx1": nx1, "nx2": nx2, "nx3": nx3, "nghost": 3},
         },
         "forcing": {"const-gravity": {"grav1": -9.81}},
         "dynamics": {
@@ -120,6 +122,58 @@ def check(directory, moving, height_field=False, *, scheme=0, solver="hllc"):
     assert error[:2].abs().max() < 2.0e-12
 
 
+def open_column_residual(directory, nx1, lapse):
+    """Largest first-stage vertical acceleration over g of a column at rest.
+
+    Every cell is open (the height field lies below the lowest ghost face),
+    and the temperature falls by lapse K/m from Tref at the floor.
+    """
+    block = make_block(directory, nx1=nx1, nx2=4)
+    z, x, y = [block.module("coord").buffer(f"x{i}f") for i in (1, 2, 3)]
+    floor = (z[0] - (z[1] - z[0])).item()
+    height = torch.full((y.numel(), x.numel()), floor, dtype=z.dtype)
+    eb = snapy.EmbeddedBoundaryGeometry.from_height_field(height, z, x, y)
+    block.set_embedded_boundary(eb)
+    rd = 8.31446261815324 / block.module("hydro.eos").species_weight()
+    height = eb.cell_centroid[0]
+    w = torch.zeros_like(block.buffer("hydro.D"))
+    if lapse:
+        temperature = 250.0 - lapse * height
+        w[snapy.kIPR] = 1.0e5 * (temperature / 250.0) ** (9.81 / (rd * lapse))
+    else:
+        temperature = torch.full_like(height, 250.0)
+        w[snapy.kIPR] = 1.0e5 * torch.exp(-9.81 * height / (rd * 250.0))
+    w[snapy.kIDN] = w[snapy.kIPR] / (rd * temperature)
+    fields, _ = block.initialize({"hydro_w": w})
+    interior = block.part((0, 0, 0), False)[1:]
+    before = fields["hydro_u"][snapy.kIV1].clone()
+    dt = 0.1
+    block.forward(fields, dt, 0)
+    change = (fields["hydro_u"][snapy.kIV1] - before)[interior]
+    density = fields["hydro_u"][snapy.kIDN][interior]
+    return (change / (dt * 9.81 * density)).abs().max().item()
+
+
+def check_open_column(directory):
+    """Reflecting walls continue the normalized state of a stratified column.
+
+    The reference is isothermal, so q = w/sigma of a column with a lapse rate
+    varies with height. Mirrored wall ghosts put an O(1) acceleration on the
+    wall rows; continued ghosts leave the interior's truncation error, which
+    falls at second order. The isothermal reference stays at rest.
+    """
+    isothermal = open_column_residual(directory, 16, 0.0)
+    coarse = open_column_residual(directory, 16, 0.0098)
+    fine = open_column_residual(directory, 32, 0.0098)
+    print(
+        f"open column at rest: isothermal {isothermal:.3e}, "
+        f"lapse nx1 16 {coarse:.3e}, nx1 32 {fine:.3e}, ratio {coarse / fine:.2f}"
+    )
+    assert isothermal < 1.0e-12
+    assert coarse < 1.0e-4
+    assert fine < coarse / 3.5
+
+
 def check_wall_pressure(directory, curvature):
     """Recover the wall pressure from the first-stage vertical momentum budget."""
     block = make_block(directory)
@@ -204,6 +258,7 @@ def check_saddle(directory):
 
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
+        check_open_column(Path(directory))
         for moving in (False, True):
             check(Path(directory), moving)
             check(Path(directory), moving, height_field=True)
