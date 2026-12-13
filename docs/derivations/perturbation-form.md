@@ -912,9 +912,9 @@ dungeon3 with the same script and pins.
 **Gate 2 accuracy.** Sihe’s plan records $\theta'$ fields, front position,
 minimum $\theta'$ and mass/energy drift at 300, 600 and 900 s. Cheng’s
 CANOE-125 ruling (`nhz-20261213-1305-1`, Slack `1797185228.283159`)
-records that the formulation half (CANOE-116) passed at `cc82723e` and
-the storage half (CANOE-117) passed for lane 2 at `99a7317e`. CANOE-125
-is Done. The ruling changes only the one-step storage bound for $E'$ and $p'$.
+records that the formulation half (CANOE-116) passed at `cc82723e`.
+CANOE-125 is Done. Under item 5 of Cheng’s ruling `nhz-20261213-1609-1`,
+Gate 2 storage for lane 2 is pending until bound (b) passes (CANOE-136).
 [Formulation commit](https://github.com/cshsgy/snapy/commit/cc82723e722835041e43110b6cf845f4d09c512b) ·
 [Storage commit](https://github.com/cshsgy/snapy/commit/99a7317ec3b12755256a43ad3ce2bece0d0c213d)
 
@@ -922,7 +922,7 @@ is Done. The ruling changes only the one-step storage bound for $E'$ and $p'$.
 | --- | --- |
 | (a) | Apply bound (a) exactly as ruled in `nhz-20261212-1953-2`. |
 | (b) After one step, $\rho'$ and $\theta'$ | Maximum absolute error per row $\le 8\,\epsilon_{32}\max\lvert\mathrm{departure}\rvert$. Both rows already pass under CANOE-117. |
-| (b) After one step, $E'$ and $p'$ | Maximum absolute error per row $\le 1\times\epsilon_{32}\max\lvert\mathrm{total}\rvert$, using the total for that row. Cheng accepted the reported ratios of 26–38 against the previous departure-scaled limit of 8. |
+| (b) After one step, $E'$ and $p'$ | Maximum absolute error per row $\le 8\,\epsilon_{32}\max\lvert\mathrm{departure}\rvert$. The reported ratios of 26–38 exceed the limit of 8. |
 | (c) Physical check | Apply bound (c) exactly as ruled in `nhz-20261212-1953-2`. The ruling records a pass at $1.82\times10^{-2}$ K and $0.187$ Pa. |
 
 | 128×512 FP64 key-on noise control (recorded only) | FP32 / control, $\theta'$ | FP32 / control, $p'$ |
@@ -933,7 +933,6 @@ is Done. The ruling changes only the one-step storage bound for $E'$ and $p'$.
 
 The 128×512 grid and the 600 and 900 s rows are outside the gate under
 `nhz-20261212-1953-2`. FP32 exceeds the control at all three times.
-The shrinking margins are consistent with a one-time storage error.
 In Sihe’s per-stage data, $\max\lvert\Delta E'\rvert$ was about
 $0.013\,\epsilon_{32} E_{\mathrm{total}}$ after stage 1 and did not grow.
 The far-field ratio was 0.6–1.2, and CPU and CUDA agreed. Scaling by the
