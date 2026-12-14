@@ -918,6 +918,19 @@ Gate 2 storage for lane 2 is pending until the perturbation-form energy flux (CA
 [Formulation commit](https://github.com/cshsgy/snapy/commit/cc82723e722835041e43110b6cf845f4d09c512b) ·
 [Storage commit](https://github.com/cshsgy/snapy/commit/99a7317ec3b12755256a43ad3ce2bece0d0c213d)
 
+**Item 4 (CANOE-138).** Cheng’s ruling `nhz-20261214-1152-1`
+(2026-12-14, 11:52 EST) supersedes the item-4 criterion Xi restated under
+`nhz-20261213-1609-1`.
+
+> Item 4's yardstick is replaced. All four rows (rho', theta', E', p') of
+> fp32pert minus pert64 stay within 3x of the storage-only arm at 1 step, 1,
+> 10 and 100 s on 64x256, dt 0.1 s, eager, hllc, on CPU and CUDA. The 300 s
+> row is recorded, not gating. The item-3 one-step bound and the physical
+> check (c) at 300 s gate as before. Reason: the storage-only arm is the floor
+> of any scheme that stores FP32, and Sihe's tables put it at 63x and about
+> 170x of the t = 0 control at 10 and 100 s, so the criterion as written
+> could not be met by the design itself.
+
 | Storage gate | Acceptance |
 | --- | --- |
 | (a) | Apply bound (a) exactly as ruled in `nhz-20261212-1953-2`. |
