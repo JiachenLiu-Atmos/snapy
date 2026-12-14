@@ -104,12 +104,12 @@ std::set<std::string> started_files;
 //! the local blocks that have recorded this interval, by series file
 std::map<std::string, std::vector<BudgetOutput*>> waiting;
 
+}  // namespace
+
 int local_blocks(LayoutOptionsImpl const& lo) {
   int bpp = std::max(1, lo.blocks_per_process());
   return std::max(1, std::min(bpp, lo.world_size() - lo.process_rank() * bpp));
 }
-
-}  // namespace
 
 void BudgetSeries::append(std::string const& path, BudgetRecord const& r,
                           bool resume) {

@@ -116,6 +116,43 @@ Mesh make_mesh(std::string const& dir) {
   return Mesh(mo);
 }
 
+// the deck with x2 wide enough for three blocks, so an uneven decomposition of
+// 3 blocks at 2 per process gives its tail process one block
+std::string uneven_deck(char const* tag) {
+  auto text = read_deck("test_forcing_3d.yaml");
+  auto pos = text.find("nx2: 4");
+  if (pos == std::string::npos)
+    throw std::runtime_error("the deck has no 'nx2: 4' to widen");
+  text.replace(pos, 6, "nx2: 6");
+  auto dir = std::filesystem::temp_directory_path() /
+             ("snapy_stream_deck_" + std::string(tag));
+  std::filesystem::create_directories(dir);
+  auto path = dir / "deck.yaml";
+  {
+    std::ofstream out(path);
+    out << text;
+  }
+  return path.string();
+}
+
+// the blocks of one process of that decomposition: process_rank 0 owns two,
+// process_rank 1 owns one
+std::vector<std::shared_ptr<MeshBlockImpl>> make_uneven_blocks(
+    std::string const& deck, std::string const& dir,
+    std::string const& basename, int process_rank, int count) {
+  std::vector<std::shared_ptr<MeshBlockImpl>> blocks;
+  for (int i = 0; i < count; ++i) {
+    auto op = MeshBlockOptionsImpl::from_yaml(deck);
+    op->layout()->px(3).world_size(3).blocks_per_process(2);
+    op->layout()->process_rank(process_rank).rank(process_rank * 2 + i);
+    op->coord()->repartition(op->layout());
+    op->output_dir(dir);
+    op->basename(basename);
+    blocks.push_back(std::make_shared<MeshBlockImpl>(op));
+  }
+  return blocks;
+}
+
 Variables make_vars(MeshBlockImpl* block) {
   auto co = block->pcoord->options;
   Variables vars;
@@ -300,6 +337,45 @@ TEST(OutputStream, a_finishing_mesh_closes_only_its_own_streams) {
   EXPECT_EQ(sink->closes, 2);
 }
 
+TEST(OutputStream, a_tail_process_completes_its_step_with_its_own_blocks) {
+  auto dir = unique_dir("uneven");
+  auto deck = uneven_deck("uneven");
+  // two processes in one test process: each writes an entry of its own, so
+  // each has the stream it would have in a run of its own
+  auto head = make_uneven_blocks(deck, dir, "head", 0, 2);
+  auto tail = make_uneven_blocks(deck, dir, "tail", 1, 1);
+  auto head_sink = std::make_shared<RecordingSink>();
+  auto tail_sink = std::make_shared<RecordingSink>();
+  auto opts = make_options(/*combine=*/false);
+
+  GriddedWriter h0(opts, head_sink), h1(opts, head_sink);
+  GriddedWriter t0(opts, tail_sink);
+
+  h0.write_output_file(head[0].get(), make_vars(head[0].get()), 0., false);
+  h1.write_output_file(head[1].get(), make_vars(head[1].get()), 0., false);
+  t0.write_output_file(tail[0].get(), make_vars(tail[0].get()), 0., false);
+  EXPECT_EQ(head_sink->ends, 1);
+  EXPECT_EQ(tail_sink->ends, 1) << "the tail process owns one block";
+
+  h0.file_number = h1.file_number = t0.file_number = 1;
+  h0.write_output_file(head[0].get(), make_vars(head[0].get()), 1., false);
+  h1.write_output_file(head[1].get(), make_vars(head[1].get()), 1., false);
+  t0.write_output_file(tail[0].get(), make_vars(tail[0].get()), 1., false);
+  EXPECT_EQ(head_sink->begins, 2);
+  EXPECT_EQ(head_sink->ends, 2);
+  EXPECT_EQ(tail_sink->begins, 2);
+  EXPECT_EQ(tail_sink->ends, 2) << "end_step once per step on the tail process";
+  EXPECT_EQ(tail_sink->calls, (std::vector<std::string>{
+                                  "open", "begin_step", "write:2", "end_step",
+                                  "begin_step", "write:2", "end_step"}));
+  EXPECT_EQ(head_sink->combines, 0) << "combine: false writes no merge";
+  EXPECT_EQ(tail_sink->combines, 0);
+
+  close_output_streams(head[0].get());
+  close_output_streams(head[1].get());
+  close_output_streams(tail[0].get());
+}
+
 TEST(OutputKeys, precision_is_the_key_of_every_gridded_format) {
   auto f32 = OutputOptionsImpl::from_yaml(
       YAML::Load("{type: netcdf, precision: float32}"));
@@ -318,13 +394,20 @@ TEST(OutputKeys, precision_is_the_key_of_every_gridded_format) {
   EXPECT_NE(bad.find("precision must be float32 or float64"), std::string::npos)
       << bad;
 
-  // the parallel writer is float only
+  // the parallel writer is float only: float32 stays accepted, float64 is
+  // refused at setup by name, pointing to type: netcdf
+  auto parallel_f32 = OutputOptionsImpl::from_yaml(
+      YAML::Load("{type: pnetcdf, precision: float32}"));
+  EXPECT_NO_THROW(check_output_keys(*parallel_f32));
+  EXPECT_FALSE(stream_is_double(*parallel_f32));
+
   auto parallel = setup_error([] {
     make_output_type(OutputOptionsImpl::from_yaml(
         YAML::Load("{type: pnetcdf, precision: float64}")));
   });
   EXPECT_NE(parallel.find("pnetcdf"), std::string::npos) << parallel;
   EXPECT_NE(parallel.find("precision"), std::string::npos) << parallel;
+  EXPECT_NE(parallel.find("type: netcdf"), std::string::npos) << parallel;
 
   // not a gridded format
   for (auto type : {"restart", "budget"}) {

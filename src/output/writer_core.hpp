@@ -132,10 +132,11 @@ class Sink {
   //! one contributing block of the step
   virtual void write(WriteContext const& ctx, Frame const& fr,
                      OutputOptionsImpl const& op) = 0;
-  //! the step is complete: the format's own step completion. The step's
-  //! collectives and failure sharing run in combine, which the stream calls
-  //! right after this, so they are still in the same stream order on every
-  //! process.
+  //! the step is complete: the format's own step completion, called once per
+  //! step on every process, after that process's own local blocks have
+  //! checked in. The step's collectives and failure sharing run in combine,
+  //! which the stream calls right after this, so they are still in the same
+  //! stream order on every process.
   virtual void end_step(OutputOptionsImpl const& op) {}
   //! the stream is done
   virtual void close(OutputOptionsImpl const& op) {}
@@ -149,8 +150,8 @@ class Sink {
 
 //! one output entry of one process, shared by its local blocks: open (lazily,
 //! on the first due step), begin_step, one write per contributing block,
-//! end_step once every local block has checked in (an empty selection
-//! included), close.
+//! end_step once every local block of the process has checked in (an empty
+//! selection included), close.
 class OutputStream {
  public:
   OutputStream(OutputOptions const& options, std::shared_ptr<Sink> sink);
@@ -160,7 +161,8 @@ class OutputStream {
   OutputStream& operator=(OutputStream const&) = delete;
 
   //! block pmb checks in for the step (time, file_number); `fr` is written
-  //! when `contributes`, and the step completes on the last local block.
+  //! when `contributes`, and the step completes on the last of the process's
+  //! local blocks.
   void arrive(MeshBlockImpl* pmb, std::shared_ptr<Frame> const& fr,
               bool contributes, double time, int file_number);
 

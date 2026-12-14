@@ -402,8 +402,11 @@ void OutputStream::arrive(MeshBlockImpl* pmb, std::shared_ptr<Frame> const& fr,
     sink_->write(make_write_context(pmb), *fr, *options_);
   }
   step_blocks_.push_back(pmb);
+  // the process's own local blocks: the tail process of an uneven
+  // decomposition owns fewer than blocks_per_process, and its step still
+  // completes
   if (static_cast<int>(step_blocks_.size()) <
-      std::max(1, pmb->get_layout()->options->blocks_per_process()))
+      local_blocks(*pmb->get_layout()->options))
     return;
   sink_->end_step(*options_);
   // the step's collectives and failure sharing run in the merge, not in
