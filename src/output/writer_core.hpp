@@ -189,8 +189,9 @@ class OutputStream {
 std::shared_ptr<OutputStream> open_output_stream(MeshBlockImpl* pmb,
                                                  OutputOptions const& op,
                                                  std::shared_ptr<Sink> sink);
-//! closes the streams of `block`'s mesh, and no other mesh's
-//! (MeshBlockImpl::finish_run)
+//! ends the streams `block` takes part in (MeshBlockImpl::finish_run): a Mesh
+//! ends with all of its blocks, while blocks built outside a Mesh all carry
+//! mesh id 0, so a stream of theirs ends with its last block
 void close_output_streams(MeshBlockImpl* block);
 
 //! netcdf (one file per block, combined) or pnetcdf (one shared file)

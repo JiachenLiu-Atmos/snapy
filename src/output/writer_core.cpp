@@ -354,6 +354,9 @@ std::mutex stream_mutex;
 struct StreamEntry {
   int64_t mesh = 0;
   std::weak_ptr<OutputStream> stream;
+  //! the blocks that joined this stream; only blocks built outside a Mesh
+  //! need it, since they all carry mesh id 0
+  std::vector<MeshBlockImpl*> blocks;
 };
 std::map<std::string, StreamEntry> streams;
 
@@ -432,10 +435,16 @@ std::shared_ptr<OutputStream> open_output_stream(MeshBlockImpl* pmb,
   auto key = stream_key(pmb, op);
   std::lock_guard<std::mutex> lock(stream_mutex);
   auto it = streams.find(key);
-  if (it != streams.end())
-    if (auto live = it->second.stream.lock()) return live;
+  if (it != streams.end()) {
+    if (auto live = it->second.stream.lock()) {
+      auto& blocks = it->second.blocks;
+      if (std::find(blocks.begin(), blocks.end(), pmb) == blocks.end())
+        blocks.push_back(pmb);
+      return live;
+    }
+  }
   auto stream = std::make_shared<OutputStream>(op, std::move(sink));
-  streams[key] = {mesh, stream};
+  streams[key] = {mesh, stream, {pmb}};
   return stream;
 }
 
@@ -445,11 +454,25 @@ void close_output_streams(MeshBlockImpl* block) {
   {
     std::lock_guard<std::mutex> lock(stream_mutex);
     for (auto it = streams.begin(); it != streams.end();) {
-      if (it->second.mesh != mesh) {
+      auto& entry = it->second;
+      bool done;
+      if (entry.mesh != 0) {
+        // a Mesh ends with all of its blocks
+        done = entry.mesh == mesh;
+      } else {
+        // blocks built outside a Mesh all carry mesh id 0, so a stream of
+        // theirs ends with its last block: one block finishing never closes
+        // a neighbour's stream
+        auto& blocks = entry.blocks;
+        blocks.erase(std::remove(blocks.begin(), blocks.end(), block),
+                     blocks.end());
+        done = blocks.empty();
+      }
+      if (!done) {
         ++it;
         continue;
       }
-      if (auto stream = it->second.stream.lock()) live.push_back(stream);
+      if (auto stream = entry.stream.lock()) live.push_back(stream);
       it = streams.erase(it);
     }
   }

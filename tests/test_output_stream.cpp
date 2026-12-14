@@ -116,6 +116,17 @@ Mesh make_mesh(std::string const& dir) {
   return Mesh(mo);
 }
 
+// a block built outside a Mesh, writing an entry of its own: every such block
+// carries mesh id 0
+std::shared_ptr<MeshBlockImpl> make_block(std::string const& dir,
+                                          std::string const& basename) {
+  auto op = MeshBlockOptionsImpl::from_yaml(find_deck("test_forcing_3d.yaml"));
+  op->coord()->repartition(op->layout());
+  op->output_dir(dir);
+  op->basename(basename);
+  return std::make_shared<MeshBlockImpl>(op);
+}
+
 // the deck with x2 wide enough for three blocks, so an uneven decomposition of
 // 3 blocks at 2 per process gives its tail process one block
 std::string uneven_deck(char const* tag) {
@@ -236,9 +247,11 @@ TEST(OutputStream, one_stream_per_entry_is_shared_by_the_local_blocks) {
                              "end_step", "combine", "begin_step", "write:0",
                              "write:1", "end_step", "combine"}));
 
-  close_output_streams(blocks.front().get());
+  // the stream ends with its last block
+  close_output_streams(blocks[0].get());
+  close_output_streams(blocks[1].get());
   EXPECT_EQ(sink->closes, 1);
-  close_output_streams(blocks.front().get());
+  close_output_streams(blocks[0].get());
   EXPECT_EQ(sink->closes, 1) << "close runs once";
 }
 
@@ -334,6 +347,36 @@ TEST(OutputStream, a_finishing_mesh_closes_only_its_own_streams) {
 
   MeshBlockImpl::finish_run({second->blocks[0].get(), second->blocks[1].get()},
                             1.);
+  EXPECT_EQ(sink->closes, 2);
+}
+
+TEST(OutputStream, a_finishing_standalone_block_closes_only_its_own_streams) {
+  auto dir = unique_dir("standalone");
+  // both blocks are built outside a Mesh, so both carry mesh id 0
+  auto first = make_block(dir, "alpha");
+  auto second = make_block(dir, "beta");
+  auto sink = std::make_shared<RecordingSink>();
+  auto opts = make_options();
+
+  GriddedWriter a(opts, sink), b(opts, sink);
+  a.write_output_file(first.get(), make_vars(first.get()), 0., false);
+  b.write_output_file(second.get(), make_vars(second.get()), 0., false);
+  EXPECT_EQ(sink->opens, 2);
+  EXPECT_EQ(sink->ends, 2);
+
+  // the first block ends its run
+  MeshBlockImpl::finish_run({first.get()}, 0.);
+  EXPECT_EQ(sink->closes, 1) << "only the finishing block's stream closes";
+
+  // the second block writes on
+  b.file_number = 1;
+  EXPECT_NO_THROW(
+      b.write_output_file(second.get(), make_vars(second.get()), 1., false));
+  EXPECT_EQ(sink->begins, 3);
+  EXPECT_EQ(sink->ends, 3);
+  EXPECT_EQ(sink->closes, 1);
+
+  MeshBlockImpl::finish_run({second.get()}, 1.);
   EXPECT_EQ(sink->closes, 2);
 }
 
