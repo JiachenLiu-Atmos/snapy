@@ -11,6 +11,8 @@
 #include <vector>
 
 // snap
+#include <kintera/species.hpp>
+#include <kintera/thermo/thermo.hpp>
 #include <snap/chemistry/chemistry_source.hpp>
 #include <snap/coord/coord_utils.hpp>
 #include <snap/coord/gnomonic_equiangle.hpp>
@@ -38,7 +40,8 @@ namespace snap {
 void MeshBlockImpl::_reset_policy(torch::Device device) {
   auto const &icorr = phydro->options->icorr();
   policy = PrecisionPolicy(phydro->options->precision(), device,
-                           icorr ? icorr->precision() : "auto");
+                           icorr ? icorr->precision() : "auto",
+                           phydro->options->perturbation());
 }
 
 void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,
@@ -311,7 +314,11 @@ void MeshBlockImpl::initialize_local(Variables &vars) {
 
   TORCH_CHECK(vars.count("hydro_w"),
               "initialize: hydro_w is required for hydro model.");
-  if (policy.fp32())
+  // The FP32 perturbation mode keeps the initial primitives in FP64 until
+  // the stored departures are formed (finalize_initialization): casting the
+  // totals first would round every cell's departure at the ulp of the total
+  // (8e-3 Pa, 4e-5 K at 1e5 Pa, 300 K), a seed the flow then amplifies.
+  if (policy.fp32() && !policy.fp32_perturbation())
     vars["hydro_w"] = policy.cast(Quantity::kPrimitive, vars.at("hydro_w"));
   hydro_w = vars.at("hydro_w");
 
@@ -359,6 +366,10 @@ void MeshBlockImpl::build_hydro_reference(Variables &vars) {
   // fills (reflect, periodic, exchange copies) BC(ref + u') = BC(ref) + BC(u')
   TORCH_CHECK(!phydro->has_reference(),
               "build_hydro_reference: the reference already exists");
+  if (phydro->options->perturbation()) {
+    build_reference_column(vars.at("hydro_w"));
+    return;
+  }
   auto w_ref = vars.at("hydro_w").clone();
   w_ref.narrow(0, IVX, 3).zero_();
   auto u_ref = phydro->peos->compute("W->U", {w_ref});
@@ -375,6 +386,99 @@ void MeshBlockImpl::build_hydro_reference(Variables &vars) {
     SINFO(MeshBlock) << "anomaly reference built, shape "
                      << phydro->u_ref().sizes() << std::endl;
   }
+}
+
+void MeshBlockImpl::build_reference_column(torch::Tensor const &hydro_w) {
+  // CANOE-77: the whole global x1 column in FP64, the same arithmetic on
+  // every block, then this block's slice; ghosts stay hydrostatic
+  auto const &co = pcoord->options;
+  auto peos = phydro->peos;
+  for (int f : {0, 1})  // the parity of rho', p' is for reflecting walls
+    TORCH_CHECK(!phydro->is_x1_wall(f) || is_reflecting(options->bfuncs()[f]),
+                "dynamics: perturbation is refused: the x1 ",
+                f ? "outer" : "inner",
+                " boundary must be a reflecting wall, periodic or an exchange");
+  int nvar = peos->nvar(), ny = nvar - ICY;
+  auto f64 = torch::TensorOptions().dtype(torch::kFloat64);
+  auto probe = torch::zeros({nvar, 1, 1, 1}, f64);
+  probe[IDN].fill_(1.), probe[IPR].fill_(1.);
+  double gamma = peos->adiabatic_index(probe).item<double>();
+  auto inv_rf = [&](std::vector<double> const &y) {
+    for (int n = 0; n < ny; ++n) probe[ICY + n].fill_(y[n]);
+    return peos->compute("W->T", {probe}).item<double>();
+  };
+  std::vector<std::string> names;
+  for (int n = 0; n < ny; ++n)
+    names.push_back(kintera::species_names.at(n + 1));
+  auto col = snap::build_reference_column(
+      phydro->options->refcol(), co->global_x1f(), co->x1f_ghosts(),
+      phydro->options->grav()->grav1(), inv_rf, (gamma - 1.) / gamma, names);
+  // CANOE-79: a column with reacting species is equilibrated once by
+  // kintera's solve, in FP64 before the slice and cast, at fixed rho and
+  // e = W->I (the IPR row of W->U at rest); p and T follow from (rho, e, y)
+  auto const &th = phydro->options->eos()->thermo();
+  int n = col.rho_c.size(0);
+  if (ny > 0 && th && th->reactions().size() > 0) {
+    // the solve runs where the EOS and kintera live (the block's device)
+    for (auto *t :
+         {&col.rho_c, &col.pres_c, &col.temp_c, &col.yfrac, &col.pres_f})
+      *t = t->to(hydro_w.device());
+    auto w = torch::zeros({nvar, 1, 1, n}, f64.device(hydro_w.device()));
+    auto energy = [&](torch::Tensor const &p) {
+      w[IDN].copy_(col.rho_c.view({1, 1, n}));
+      w[IPR].copy_(p.view({1, 1, n}));
+      w.narrow(0, ICY, ny).copy_(col.yfrac.view({ny, 1, 1, n}));
+      return peos->compute("W->I", {w}).view({n}).clone();
+    };
+    auto rows = [&] {
+      return torch::cat({(col.rho_c * (1. - col.yfrac.sum(0))).unsqueeze(0),
+                         col.rho_c * col.yfrac});
+    };
+    auto e = energy(col.pres_c);
+    auto eq = thermo()->equilibrate_reference(rows(), e);
+    col.yfrac = eq.narrow(0, 1, ny) / col.rho_c;  // the builder's rho kept
+    auto e0 = energy(torch::zeros_like(e));       // W->I is linear in p
+    col.pres_c = (e - e0) / (energy(torch::ones_like(e)) - e0);
+    e = energy(col.pres_c);
+    col.temp_c = peos->compute("W->T", {w}).view({n}).clone();
+    // the setup refusal: the stored column's own increment, kintera's bound
+    auto inc = thermo()->equilibrate_reference(rows(), e) - rows();
+    double rel = (inc.abs().amax(0) / col.rho_c).max().item<double>();
+    TORCH_CHECK(rel <= kintera::ThermoYImpl::kReferenceIncrementBound,
+                "dynamics: perturbation is refused: the reference column is "
+                "not equilibrated: its own adjustment moves a species row by ",
+                rel, " of the cell density, above kintera's bound ",
+                kintera::ThermoYImpl::kReferenceIncrementBound);
+  }
+  // CANOE-82 A1: how far the stored p_c is from the mean of its faces
+  auto mean = 0.5 * (col.pres_f.narrow(0, 0, n) + col.pres_f.narrow(0, 1, n));
+  SINFO(MeshBlock)
+      << "reference column: max |p_c - face mean| / p_c = "
+      << ((col.pres_c - mean).abs() / col.pres_c).max().item<double>() << "\n";
+  auto [cells, faces] = column_slice(col, *co);
+  phydro->pref->set("column_faces", faces.to(hydro_w.device()));
+  phydro->pref->set("column_cells", cells.to(hydro_w.device()));
+  // u0 = W->U of the column at rest, on the block's full shape
+  auto c = phydro->column_cells().to(hydro_w.device());
+  auto w_ref =
+      torch::zeros_like(hydro_w, hydro_w.options().dtype(torch::kFloat64));
+  for (int row : {(int)IDN, (int)IPR})
+    w_ref[row] = c[row == IDN ? 0 : 1].view({1, 1, -1});
+  for (int n = 0; n < ny; ++n) w_ref[ICY + n] = c[3 + n].view({1, 1, -1});
+  phydro->set_reference(peos->compute("W->U", {w_ref}));
+  prime_reference_increment();
+}
+
+void MeshBlockImpl::prime_reference_increment() {
+  auto const &th = phydro->options->eos()->thermo();
+  if (!th || th->reactions().empty() || !phydro->species_ref().defined() ||
+      phydro->species_ref().size(0) == 0)
+    return;
+  // the block-shaped views a stage passes, by reference_for
+  auto const &c = pcoord->options;
+  auto [rho, e] = phydro->reference_for({c->nc3(), c->nc2(), c->nc1()});
+  thermo()->forward_increments(rho, e, torch::zeros_like(rho),
+                               torch::zeros_like(e), /*warm_start=*/false);
 }
 
 void MeshBlockImpl::finalize_initialization(Variables &vars) {
@@ -398,6 +502,11 @@ void MeshBlockImpl::finalize_initialization(Variables &vars) {
     if (vars.count("scalar_s"))
       vars["scalar_s"] =
           policy.store(Quantity::kScalarState, vars.at("scalar_s"));
+    // the departures are stored; the primitives now take their dtype
+    if (policy.fp32_perturbation()) {
+      vars["hydro_w"] = policy.cast(Quantity::kPrimitive, vars.at("hydro_w"));
+      hydro_w = vars.at("hydro_w");
+    }
   }
 
   if (_eb) {
@@ -531,7 +640,8 @@ void MeshBlockImpl::prepare_thermo(torch::Device device, torch::Dtype dtype,
   // table is the adjustment's (prepare), so no call inside a capture swaps
   // it (alloc_epoch(m) stays put, K.rst 3.3); the state's table only has to
   // exist in kintera's store before the capture (tables_for)
-  auto totals = dtype == torch::kFloat32 && phydro->has_reference()
+  auto totals = dtype == torch::kFloat32 && phydro->has_reference() &&
+                        !phydro->options->perturbation()
                     ? torch::kFloat64
                     : dtype;
   if (totals != dtype)

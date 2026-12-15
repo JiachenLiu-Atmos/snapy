@@ -15,6 +15,12 @@
 #include "geometry.hpp"
 
 namespace snap {
+torch::Tensor mass(const torch::Tensor& u, int hydro_rows) {
+  auto rho = u[IDN];
+  if (hydro_rows > ICY) rho = rho + u.slice(0, ICY, hydro_rows).sum(0);
+  return rho;
+}
+
 namespace {
 using Index = int64_t;
 using Indices = std::array<Index, 3>;
@@ -269,12 +275,6 @@ torch::Tensor gather(const torch::Tensor& state, const torch::Tensor& rows) {
 
 // All functions below accept [components, cells, members] or
 // [components,cells].
-torch::Tensor mass(const torch::Tensor& u, int hydro_rows) {
-  auto rho = u[IDN];
-  if (hydro_rows > ICY) rho = rho + u.slice(0, ICY, hydro_rows).sum(0);
-  return rho;
-}
-
 torch::Tensor thermal_margin(const torch::Tensor& u, int hydro_rows,
                              const torch::Tensor& minima) {
   auto rho = mass(u, hydro_rows);
@@ -306,26 +306,6 @@ torch::Tensor chord_factor(const torch::Tensor& start, const torch::Tensor& end,
                       safety * (start / denom).clamp(0, 1), 1.);
 }
 
-torch::Tensor limit_members(const torch::Tensor& center,
-                            torch::Tensor increment, int hydro_rows,
-                            const torch::Tensor& minima, double safety) {
-  auto end = center + increment;
-  auto factor = chord_factor(center[IDN], end[IDN], safety);
-  if (end.size(0) > ICY) {
-    auto partials =
-        chord_factor(center.slice(0, ICY), end.slice(0, ICY), safety);
-    factor = torch::minimum(factor, partials.amin(0));
-  }
-  factor = torch::minimum(factor, chord_factor(mass(center, hydro_rows),
-                                               mass(end, hydro_rows), safety));
-  increment = increment * factor.amin(-1, true);
-  // E - |m|^2/(2 rho) - sum(rho_s e_min,s) is concave for positive total rho.
-  auto energy_factor = chord_factor(
-      thermal_margin(center, hydro_rows, minima),
-      thermal_margin(center + increment, hydro_rows, minima), safety);
-  return center + increment * energy_factor.amin(-1, true);
-}
-
 // Departures d -> absolute states u with the reference rows r gathered to
 // the same cells: u = d + r (hydro rows) and u[IPR] -= phi * mass(d).
 torch::Tensor absolute(const torch::Tensor& d, const torch::Tensor& r,
@@ -336,15 +316,20 @@ torch::Tensor absolute(const torch::Tensor& d, const torch::Tensor& r,
   return u;
 }
 
-// limit_members for departures: the chords run between absolute states,
-// and the scaled departure increment is returned.
-torch::Tensor limit_departures(const torch::Tensor& center,
-                               const torch::Tensor& increment,
-                               const torch::Tensor& r, int hydro_rows,
-                               const torch::Tensor& minima, double safety) {
-  auto start = absolute(center.expand_as(increment), r, hydro_rows);
-  auto step = increment.clone();
-  step[IPR].sub_(r[hydro_rows] * mass(increment, hydro_rows));
+// With a reference r, center and increment are departures: the chords run
+// between the absolute states and the scaled departure increment is returned.
+torch::Tensor limit_members(const torch::Tensor& center,
+                            const torch::Tensor& increment, int hydro_rows,
+                            const torch::Tensor& minima, double safety,
+                            const torch::Tensor& r = {}) {
+  auto start = r.defined()
+                   ? absolute(center.expand_as(increment), r, hydro_rows)
+                   : center;
+  auto step = increment;
+  if (r.defined()) {
+    step = increment.clone();
+    step[IPR].sub_(r[hydro_rows] * mass(increment, hydro_rows));
+  }
   auto end = start + step;
   auto factor = chord_factor(start[IDN], end[IDN], safety);
   if (end.size(0) > ICY) {
@@ -355,6 +340,7 @@ torch::Tensor limit_departures(const torch::Tensor& center,
   factor = torch::minimum(factor, chord_factor(mass(start, hydro_rows),
                                                mass(end, hydro_rows), safety));
   auto f1 = factor.amin(-1, true);
+  // E - |m|^2/(2 rho) - sum(rho_s e_min,s) is concave for positive total rho.
   auto energy_factor = chord_factor(
       thermal_margin(start, hydro_rows, minima),
       thermal_margin(start + step * f1, hydro_rows, minima), safety);
@@ -668,24 +654,23 @@ torch::Tensor WeightedStateRedistribution::apply(
   auto factor = torch::where(nonzero, (delta / safe).clamp(0, 1), 1.);
   auto increment = factor.amin({0, 2}, true) * reconstructed;
   auto limited = center + increment;
-  if (hydro_rows && ref_flat.defined()) {
-    // Each member's reconstruction lands on that member cell; rebuild its
-    // absolute state from the member's own reference.
+  if (hydro_rows) {
+    // With a reference, each member's reconstruction lands on that member
+    // cell; rebuild its absolute state from the member's own reference.
     double eps = state.scalar_type() == torch::kFloat64 ? 2.22e-16 : 1.20e-7;
-    auto members = q_cells_.index_select(0, owner_rows_)
-                       .narrow(1, 0, increment.size(-1))
-                       .contiguous();
-    auto r = gather(ref_flat.to(center.scalar_type()), members);
-    limited = limit_departures(center, increment, r, hydro_rows, minima,
-                               1. - 16. * eps);
-    if (bad)
-      *bad = inadmissible(absolute(center.expand_as(increment), r, hydro_rows),
-                          hydro_rows, minima);
-  } else if (hydro_rows) {
-    double eps = state.scalar_type() == torch::kFloat64 ? 2.22e-16 : 1.20e-7;
+    torch::Tensor r;
+    if (ref_flat.defined())
+      r = gather(ref_flat.to(center.scalar_type()),
+                 q_cells_.index_select(0, owner_rows_)
+                     .narrow(1, 0, increment.size(-1))
+                     .contiguous());
     limited =
-        limit_members(center, increment, hydro_rows, minima, 1. - 16. * eps);
-    if (bad) *bad = inadmissible(center, hydro_rows, minima);
+        limit_members(center, increment, hydro_rows, minima, 1. - 16. * eps, r);
+    if (bad)
+      *bad = inadmissible(
+          r.defined() ? absolute(center.expand_as(increment), r, hydro_rows)
+                      : center,
+          hydro_rows, minima);
   }
   auto output = (gather(limited.flatten(1), edge_rows_) * edge_weight_).sum(-1);
   auto result = flat.index_copy(1, targets_, output.to(state.scalar_type()));

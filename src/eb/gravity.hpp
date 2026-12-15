@@ -5,9 +5,11 @@
 #include <array>
 #include <memory>
 
+#include "redistribution.hpp"
 #include "topography.hpp"
 
 namespace snap {
+class EquationOfStateImpl;
 class MeshBlockImpl;
 
 // Temperature of the dry isothermal background: dynamics
@@ -26,8 +28,14 @@ struct EBGravity {
   void add(torch::Tensor du, torch::Tensor const& rho,
            const std::array<torch::Tensor, 3>& flux, double dt) const;
 
-  //! total density of a conserved or flux tensor: IDN plus rows ICY..nvar
-  torch::Tensor total_mass(torch::Tensor const& u) const;
+  //! moist reference rows [nvar + 1, ...] of states u on the cells of rho0
+  //! and phi: rho0 split by the vapor mass fractions Y of u (condensates 0),
+  //! the EOS energy at (rho0, pref * sigma, Y), then phi. A column at rest
+  //! with the dry reference's total density and pressure departs by zero.
+  torch::Tensor moist_reference(torch::Tensor const& u,
+                                torch::Tensor const& rho0,
+                                torch::Tensor const& phi,
+                                EquationOfStateImpl& eos, int vapors) const;
   //! #405: set cpe_cells from the cells state redistribution can write
   //! (block layout, ghosts included)
   void book_corrected_pe(MeshBlockImpl const& b, torch::Tensor writable);

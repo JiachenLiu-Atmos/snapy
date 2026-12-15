@@ -15,6 +15,7 @@
 #include <snap/forcing/x1_momentum.hpp>
 #include <snap/hydro/flux_register.hpp>
 #include <snap/hydro/fp64_store.hpp>
+#include <snap/hydro/reference_column.hpp>
 #include <snap/implicit/implicit_hydro.hpp>
 #include <snap/layout/layout.hpp>
 #include <snap/recon/reconstruct.hpp>
@@ -22,6 +23,7 @@
 #include <snap/recon/x1_rows.hpp>
 #include <snap/riemann/riemann.hpp>
 #include <snap/sedimentation/sedimentation.hpp>
+#include <snap/utils/tensor_cast_cache.hpp>
 
 // arg
 #include <snap/add_arg.h>
@@ -69,6 +71,10 @@ struct HydroOptionsImpl {
 
   ADD_ARG(ImplicitOptions, icorr) = nullptr;
   ADD_ARG(SedHydroOptions, sed) = nullptr;
+
+  //! dynamics/reference-column, or an environment column a problem setup
+  //! sets here before the block is built (CANOE-77)
+  ADD_ARG(ReferenceColumnOptions, refcol) = nullptr;
 };
 
 using HydroOptions = std::shared_ptr<HydroOptionsImpl>;
@@ -229,7 +235,26 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
 
   //! anomaly storage is on for this block
   bool fp32() const { return options->precision() == "float32"; }
-  bool anomaly() const { return options->anomaly(); }
+  bool anomaly() const { return options->anomaly() || options->perturbation(); }
+  //! the static column of dynamics.perturbation, this block's x1 slice:
+  //! "column_cells" (3 + ny, nc1) rows rho, p, T, then the species mass
+  //! fractions; "column_faces" (nc1 + 1) the face pressures; needs pref
+  torch::Tensor column_cells() const { return pref->get("column_cells"); }
+  torch::Tensor column_faces() const { return pref->get("column_faces"); }
+  //! the FP64 masters in `like`'s dtype and device, converted once and
+  //! reused until the master changes (lane 2: the FP32 stage reads these)
+  torch::Tensor column_cells_as(torch::Tensor const& like) const {
+    return colc_cast_.get(column_cells(), like);
+  }
+  torch::Tensor column_faces_as(torch::Tensor const& like) const {
+    return colf_cast_.get(column_faces(), like);
+  }
+  torch::Tensor species_ref_as(torch::Tensor const& like) const {
+    auto s = species_ref();
+    return s.defined() ? species_cast_.get(s, like) : s;
+  }
+  //! the stored perturbation and its totals share one FP32 dtype
+  bool fp32_perturbation() const { return fp32() && options->perturbation(); }
   //! the reference has been built (anomaly on and initialization done)
   bool has_reference() const { return pref && pref->has("u0"); }
   //! rows {IDN, IPR} of the conserved reference (undefined if none)
@@ -242,6 +267,18 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
     auto r = pref ? pref->get("species0") : torch::Tensor();
     return r.defined() && r.dim() == 4 ? r : torch::Tensor();
   }
+  //! kintera's rho_ref: the reference's dry row then its species rows, FP64
+  //! (stored once by store_reference_rows, so every caller gets one storage)
+  torch::Tensor reference_rows() const { return pref->get("rows0"); }
+  void store_reference_rows();
+  //! kintera's (rho_ref, e_ref) for a block of shape `n` (n3, n2, n1): views
+  //! of the stored rows and energy, so every caller (the setup call, a
+  //! stage) passes the same data pointer, sizes and strides (kintera#170)
+  std::pair<torch::Tensor, torch::Tensor> reference_for(
+      torch::IntArrayRef n) const {
+    auto rho = reference_rows();
+    return {rho.expand({rho.size(0), n[0], n[1], n[2]}), u_ref()[1].expand(n)};
+  }
   //! `t` has the full block shape the reference covers (nvar, n3, n2, n1)
   bool is_full_block(torch::Tensor const& t) const {
     if (!has_reference() || t.dim() != 4 || t.size(0) <= IPR) return false;
@@ -250,7 +287,8 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
            (r.size(2) == 1 || t.size(2) == r.size(2)) && t.size(3) == r.size(3);
   }
   //! rows {IDN, IPR} of the reference expanded to the block shape of `u`
-  //! (nvar, n3, n2, n1), retaining FP64; checks that `u` is a full block
+  //! (nvar, n3, n2, n1), retaining FP64 (in `u`'s dtype, cast once, under
+  //! fp32_perturbation); checks that `u` is a full block
   torch::Tensor u_ref_like(torch::Tensor const& u) const;
   //! store the reference from a full-row conserved state `u_full`
   //! (velocities already zero). Keeps a broadcast column when `u_full` is
@@ -264,7 +302,8 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   torch::Tensor dry_density(torch::Tensor const& u) const {
     return has_reference() ? u[IDN] + u_ref_like(u)[0] : u[IDN];
   }
-  //! FP64 totals from the stored representation (new tensor; `u` if no ref)
+  //! FP64 totals from the stored representation (new tensor; `u` if no ref;
+  //! in the stored FP32 under fp32_perturbation)
   torch::Tensor total_u(torch::Tensor const& u) const;
 
  protected:
@@ -316,6 +355,7 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   void _check_stretched_x1(torch::Tensor const& u) const;
   //! SNAP_X1_CENTROID_EXACT r^2 -> plain-mean stencils, built on first use
   mutable std::shared_ptr<X1PlainMeanStencils> x1pm_;
+  mutable TensorCastCache uref_cast_, species_cast_, colc_cast_, colf_cast_;
   //! and its pressure-force stencils, for the hydrostatic correction
   mutable std::shared_ptr<X1PressureSourceStencils> x1src_;
   //! conversion order 4 (its x1 rows and wall ghosts), built on first use and

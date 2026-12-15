@@ -89,7 +89,10 @@ jobs:
       # energy flux sum by 7.6e-7 (its reference is re-recorded). 2.6.14
       # (chengcli/kintera#160) keeps the log-SVP state per call, so Mesh blocks run
       # chemistry concurrently; pinned exactly so every leg compares
-      # like for like.
+      # like for like. 2.7.0 adds equilibrate_reference() and
+      # forward_increments(), which dynamics.perturbation's static reference
+      # column needs; 2.7.4 the per-species eval_const_cv_pressure_delta
+      # (kintera #174) that IdealMoistImpl::perturbations calls for p'.
       - name: Install kintera 2.7.4
         run: pip install 'kintera==2.7.4'
 

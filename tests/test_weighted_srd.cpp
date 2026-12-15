@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <snap/eb/geometry.hpp>
 #include <snap/eb/redistribution.hpp>
 
@@ -12,6 +14,36 @@ EBGeometry line(const torch::Tensor &phi) {
   auto transverse = torch::tensor({0., 1.}, torch::kFloat64);
   return EBGeometry::from_level_set(phi.expand({2, 2, -1}), xf, transverse,
                                     transverse);
+}
+
+// CANOE-87 promise 2, per row: |sum V (after - before)| <= 1e-12 sum V
+// max(|before|, |after|) over fluid cells, compensated sums; exact zero when
+// the scale is zero.
+void expect_conserved(torch::Tensor before, torch::Tensor after,
+                      torch::Tensor volume) {
+  auto b = before.reshape({before.size(0), -1}).contiguous();
+  auto a = after.reshape({after.size(0), -1}).contiguous();
+  auto v = volume.flatten().contiguous();
+  auto add = [](double &sum, double &carry, double x) {  // Neumaier
+    double t = sum + x;
+    carry += std::abs(sum) >= std::abs(x) ? (sum - t) + x : (x - t) + sum;
+    sum = t;
+  };
+  for (int64_t r = 0; r < b.size(0); ++r) {
+    double dq = 0, cq = 0, s = 0, cs = 0;
+    for (int64_t i = 0; i < v.numel(); ++i) {
+      double vi = v[i].item<double>(), x = b[r][i].item<double>(),
+             y = a[r][i].item<double>();
+      if (vi <= 0) continue;
+      add(dq, cq, vi * y);
+      add(dq, cq, -vi * x);
+      add(s, cs, vi * std::max(std::abs(x), std::abs(y)));
+    }
+    if (s + cs == 0)
+      EXPECT_EQ(dq + cq, 0.) << "row " << r;
+    else
+      EXPECT_LE(std::abs(dq + cq), 1e-12 * (s + cs)) << "row " << r;
+  }
 }
 
 TEST(WeightedStateRedistribution,
@@ -123,8 +155,18 @@ TEST(WeightedStateRedistribution,
   auto out = srd.apply(u, 6, &bad, minima);
   EXPECT_FALSE(bad.item<bool>());
   EXPECT_GT(margin(out).min().item<double>(), 0.);
-  EXPECT_TRUE(torch::allclose((out * vf).sum({1, 2, 3}),
-                              (u * vf).sum({1, 2, 3}), 1e-13, 1e-13));
+  expect_conserved(u, out, vf);
+  // Promise 2 across a rank boundary: two owned boxes split the cut cell's
+  // neighborhood {0, 1}; each rank writes its own box, the limiter binds.
+  WeightedStateRedistribution lo(g, torch::ones_like(vf), {}, {}, {0, 0, 0},
+                                 {1, -1, -1});
+  WeightedStateRedistribution hi(g, torch::ones_like(vf), {}, {}, {1, 0, 0},
+                                 {-1, -1, -1});
+  auto split = hi.apply(u, 6, nullptr, minima);
+  split.narrow(-1, 0, 1).copy_(
+      lo.apply(u, 6, nullptr, minima).narrow(-1, 0, 1));
+  EXPECT_TRUE(torch::allclose(split, out, 1e-14, 1e-14));
+  expect_conserved(u, split, vf);
   // An inadmissible mean cannot be repaired by scaling its own slope.
   u[4].fill_(-11.);
   srd.apply(u, 6, &bad, minima);
@@ -170,6 +212,16 @@ TEST(WeightedStateRedistribution, reference_limiter_acts_on_absolute_states) {
   auto zero = torch::zeros({7, 1, 1, 5}, torch::kFloat64);
   EXPECT_TRUE(torch::equal(srd.apply(zero, 6, &bad, {}, ref), zero));
   EXPECT_FALSE(bad.item<bool>());
+  // Promise 1 with a moist reference (vapor row): zero departures stay zero
+  // and the cells outside the cut cell's neighborhood keep their input.
+  auto moist = ref.clone();
+  moist[5].copy_(0.01 * ref[0]);
+  EXPECT_TRUE(torch::equal(srd.apply(zero, 6, &bad, {}, moist), zero));
+  EXPECT_FALSE(bad.item<bool>());
+  auto e = 1e-3 * torch::rand({7, 1, 1, 5}, torch::kFloat64);
+  auto moved = srd.apply(e, 6, nullptr, {}, moist);
+  EXPECT_FALSE(torch::equal(moved, e));
+  EXPECT_TRUE(torch::equal(moved.narrow(-1, 2, 3), e.narrow(-1, 2, 3)));
   // Negative density departures are admissible when rho0 + d > 0; without
   // the reference the same numbers would be flagged. The species row is
   // absolute and its unlimited reconstruction crosses zero.
@@ -188,8 +240,7 @@ TEST(WeightedStateRedistribution, reference_limiter_acts_on_absolute_states) {
   EXPECT_GT(u[0].min().item<double>(), 0.);
   EXPECT_TRUE(torch::allclose(out[6], 2. * out[5], 1e-13, 1e-13));
   // The departure budgets are those of the input (linear in d).
-  EXPECT_TRUE(torch::allclose((out * vf).sum({1, 2, 3}),
-                              (d * vf).sum({1, 2, 3}), 1e-13, 1e-13));
+  expect_conserved(d, out, vf);
   // An absolute density below zero is inadmissible.
   d[0].copy_(-1.5 * ref[0]);
   d[5].fill_(0.);
@@ -219,5 +270,24 @@ TEST(WeightedStateRedistribution, roundoff_species_departure_keeps_slopes) {
   out = srd.apply(d, 7, nullptr, {}, ref);
   EXPECT_TRUE(torch::allclose(out[6], d[6], 1e-12, 1e-15))
       << (out[6] - d[6]).abs().max().item<double>();
+  // A genuine violation is still limited on a moist reference: beside a
+  // sliver, a cloud row crossing zero (under ulp vapor noise) keeps every
+  // member nonnegative.
+  auto h = line(torch::arange(6, torch::kFloat64) - 0.8);
+  WeightedStateRedistribution line_srd(h, torch::ones_like(h.volume_fraction));
+  auto r = torch::zeros({8, 1, 1, 5}, torch::kFloat64);
+  r[0].fill_(1.);
+  r[4].fill_(1e5);
+  r[5].fill_(0.01);
+  auto e = torch::zeros({7, 1, 1, 5}, torch::kFloat64);
+  e[6].copy_(h.cell_centroid[0] - 1.);
+  e[5].copy_(4e-18 * torch::tensor({1., -1., 1., -1., 1.}, torch::kFloat64));
+  auto plain = e.clone();  // without the noise, which here sets no slope
+  plain[5].zero_();
+  EXPECT_LT(line_srd.apply(plain)[6].min().item<double>(), 0.);
+  torch::Tensor bad;
+  auto limited = line_srd.apply(e, 7, &bad, {}, r);
+  EXPECT_FALSE(bad.item<bool>());
+  EXPECT_GE(limited[6].min().item<double>(), 0.);
 }
 }  // namespace

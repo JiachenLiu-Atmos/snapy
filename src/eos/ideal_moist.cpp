@@ -84,14 +84,14 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
     torch::Tensor const& stored, bool defer_check) const {
   TORCH_CHECK(phydro->has_reference(),
               "ideal-moist perturbations require an anomaly background");
-  auto species0 = phydro->species_ref();
+  auto u = phydro->fp32_perturbation() ? stored : stored.to(torch::kFloat64);
+  auto species0 = phydro->species_ref_as(u);
   TORCH_CHECK(species0.defined(),
               "ideal-moist perturbations require the original species "
               "background; this legacy restart only supports anomaly storage");
   auto const& thermo = pthermo->options;
   TORCH_CHECK(!thermo->use_nasa9_cp() && !thermo->use_h2_cp(),
               "ideal-moist perturbations require constant heat capacities");
-  auto u = stored.to(torch::kFloat64);
   auto ref = phydro->u_ref_like(u);
   int ny = nvar() - ICY;
   TORCH_CHECK(stored.size(0) == nvar() && species0.size(0) == ny,
@@ -108,9 +108,9 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
   // Module::to(float32). Warmup populates device tensors before graph capture.
   int ngas = thermo->vapor_ids().size(), ncloud = thermo->cloud_ids().size();
   if (!split_cv_.defined() || split_cv_.device() != u.device() ||
-      split_mu_ != thermo->mu() || split_cref_ != thermo->cref_R() ||
-      split_uref_ != thermo->uref_R() || split_ngas_ != ngas ||
-      split_ncloud_ != ncloud) {
+      split_cv_.scalar_type() != u.scalar_type() || split_mu_ != thermo->mu() ||
+      split_cref_ != thermo->cref_R() || split_uref_ != thermo->uref_R() ||
+      split_ngas_ != ngas || split_ncloud_ != ncloud) {
     auto inv_mu = 1. / torch::tensor(thermo->mu(), u.options());
     split_cv_ = torch::tensor(thermo->cref_R(), u.options()) *
                 kintera::constants::Rgas * inv_mu;
@@ -136,7 +136,7 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
   auto density = density0 + density_delta;
   auto momentum = u.narrow(0, IVX, 3);
   auto raised = momentum.clone();
-  coord_vec_raise_(raised, phydro->pmb->pcoord->cosine_cell_kj);
+  coord_vec_raise_(raised, phydro->pmb->pcoord->cosine_cell_kj_as(raised));
   auto ke = 0.5 * (momentum * raised).sum(0) / density;
   auto thermal0 = ref[1] - dot(rho0, offset);
   auto dthermal = u[IPR] - ke - dot(drho, offset);
@@ -153,14 +153,31 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
     // The latched failure rejects the step even if later stages repair them.
     cv0 = torch::where(valid, cv0, 1.);
     dcv = torch::where(valid, dcv, 0.);
+    // the per-species call below forms dcv from drho itself: zero the
+    // departures there too (under the key only: main's path stays bitwise)
+    if (phydro->options->perturbation()) drho = torch::where(valid, drho, 0.);
   } else {
     TORCH_CHECK(valid.all().item<bool>(),
                 "ideal-moist perturbations require finite positive background "
                 "and total volumetric heat capacities");
   }
   auto pressure0 = thermal0 * gas0 / cv0;
-  auto pressure_delta = kintera::eval_const_cv_pressure_delta(
-      thermal0, gas0, cv0, dthermal, dot(drho, gas), dcv);
+  // Under dynamics.perturbation, the pressure increment of the constant-cv
+  // mixture from the species departures (kintera >= 2.7.4, CANOE-137): the
+  // composition share is formed as
+  // thermal0 / cv0 * sum_s drho_s sum_t rho0_t (g_s c_t - g_t c_s), whose
+  // coefficient matrix is antisymmetric with a zero diagonal, instead of the
+  // difference thermal0 * dgas - p0 * dcv of two totals-scale products, which
+  // in the stored FP32 leaves ~5e-4 Pa of per-cell noise in p' wherever
+  // drho != 0 (CANOE-68). The species contraction is elementwise, with no
+  // matmul (no TF32 path on CUDA). Without the key (perturbation-flux in
+  // FP64) the totals-scale call runs as before, bitwise with main.
+  auto pressure_delta =
+      phydro->options->perturbation()
+          ? kintera::eval_const_cv_pressure_delta(thermal0, cv0, dthermal, drho,
+                                                  rho0, gas, cv)
+          : kintera::eval_const_cv_pressure_delta(thermal0, gas0, cv0, dthermal,
+                                                  dot(drho, gas), dcv);
   return {density0, pressure0, density_delta.to(stored.scalar_type()),
           pressure_delta.to(stored.scalar_type())};
 }
@@ -180,12 +197,12 @@ torch::Tensor IdealMoistImpl::compute(std::string ab,
     // limit the stored anomalies in place (anomaly-space floors), then
     // convert the totals they stand for; `u` itself keeps anomalies
     auto u = args[0];
-    auto w =
-        args.size() > 1
-            ? args[1]
-            : torch::empty(u.sizes(), phydro->fp32()
-                                          ? u.options().dtype(torch::kFloat64)
-                                          : u.options());
+    auto w = args.size() > 1
+                 ? args[1]
+                 : torch::empty(u.sizes(),
+                                phydro->fp32() && !phydro->fp32_perturbation()
+                                    ? u.options().dtype(torch::kFloat64)
+                                    : u.options());
     if (!phydro->has_reference()) {
       _cons2prim(u, w);
       return w;
@@ -320,7 +337,7 @@ torch::Tensor IdealMoistImpl::species_enthalpy(torch::Tensor prim) {
   c.narrow(0, 0, nvapor) += (inv_mu_ratio_m1.narrow(0, 0, nvapor) + 1.) * Rd;
 
   auto vel = prim.narrow(0, IVX, 3).clone();
-  coord_vec_lower_(vel, pcoord->cosine_cell_kj);
+  coord_vec_lower_(vel, pcoord->cosine_cell_kj_as(vel));
   auto ke = kinetic_energy_(prim, vel);
 
   std::vector<int64_t> vec(prim.dim(), 1);

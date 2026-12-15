@@ -8,6 +8,10 @@
 namespace snap {
 struct EBGeometry;
 
+//! total density of conserved rows [components, ...]: IDN plus the species
+//! rows ICY..hydro_rows
+torch::Tensor mass(const torch::Tensor& u, int hydro_rows);
+
 //! Geometry and least-squares stencils for weighted state redistribution.
 //! Spatial tensor axes are (z,y,x); geometry arguments below use (x,y,z).
 class WeightedStateRedistribution {
