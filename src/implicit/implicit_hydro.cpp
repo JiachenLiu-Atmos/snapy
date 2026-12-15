@@ -128,6 +128,7 @@ void ImplicitHydroImpl::reset() {
               "0 in YAML, for no implicit correction");
   _fp64_fallbacks =
       register_buffer("fp64_fallbacks", torch::zeros({}, torch::kInt64));
+  build_grid_constants();
   _a = register_buffer("a", torch::empty({0}, torch::kFloat64));
   _b = register_buffer("b", torch::empty({0}, torch::kFloat64));
   _c = register_buffer("c", torch::empty({0}, torch::kFloat64));
@@ -244,6 +245,13 @@ torch::Tensor ImplicitHydroImpl::status() const {
   return _status_lut.index_select(0, word).any();
 }
 
+// fixed for the grid; called by reset() and after MeshBlock::to (device/dtype)
+void ImplicitHydroImpl::build_grid_constants() {
+  // the cell angle's sine sqrt(1 - cos^2); not a buffer (the FP64 boundary)
+  if (auto pc = phydro->pmb->pcoord)
+    _sin_theta = torch::sqrt(1.0 - pc->cosine_cell_kj * pc->cosine_cell_kj);
+}
+
 void ImplicitHydroImpl::reset_status() {
   if (_status.defined()) _status.zero_();
   if (_stage_failed.defined()) _stage_failed.zero_();
@@ -310,7 +318,7 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
   auto pcoord = phydro->pmb->pcoord;
   auto interior = phydro->pmb->part({0, 0, 0}, PartOptions().exterior(false));
   auto cos_theta = pcoord->cosine_cell_kj;
-  auto sin_theta = torch::sqrt(1.0 - cos_theta * cos_theta);
+  auto sin_theta = _sin_theta;
 
   /*if (torch::isnan(du.index(interior)).any().item<bool>()) {
     TORCH_CHECK(false, "[ImplicitHydro] NaN encountered before implicit solve");
@@ -629,7 +637,8 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
   auto bad = [&](torch::Tensor const& t) {
     return torch::isfinite(t.index(interior)).logical_not().any(0).any(-1);
   };
-  auto result_bad = bad(du) | bad(_mass_corr) | bad(_corr);
+  // _corr = du - _du0 in one dtype: a nonfinite du makes _corr nonfinite
+  auto result_bad = bad(_mass_corr) | bad(_corr);
   status_in.copy_(torch::where(
       result_bad,
       (status_in.to(torch::kInt32) | kVicResultNonfinite).to(w.options()),

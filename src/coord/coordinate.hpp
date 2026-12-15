@@ -213,6 +213,12 @@ class CoordinateImpl {
   std::array<torch::Tensor, 3> zero_cosines_() const;
 
   //! module methods
+  //! rebuild the grid-fixed buffers (reset(), and MeshBlock::to after a move).
+  //! Contract: the grid, and so every constant built from it, is fixed for the
+  //! block's lifetime; it changes only through reset() (new buffers) or a move.
+  //! Buffers built only in reset() are FP64 there; a later dtype conversion
+  //! converts those cached values, it does not recompute them.
+  virtual void build_grid_constants() {}
   virtual torch::Tensor center_width1() const;
   virtual torch::Tensor center_width1(int is, int ie) const {
     return center_width1().slice(2, is, ie);
@@ -401,6 +407,7 @@ class CoordinateImpl {
 
  protected:
   mutable TensorCastCache area1_cast_, area2_cast_, area3_cast_, volume_cast_;
+  torch::Tensor x1_moment2_, x1_shift_;  // radial grids: x1 constants, reset()
 
   //! one cached face_area1/2/3() or cell_volume() and its grid inputs
   struct GeomCache {

@@ -47,6 +47,8 @@ void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,
     torch::nn::Module::to(device, non_blocking);
   else
     torch::nn::Module::to(device, dtype, non_blocking);
+  if (pcoord) pcoord->build_grid_constants();  // on the new device/dtype
+  if (phydro && phydro->picorr) phydro->picorr->build_grid_constants();
   _reinstall_embedded_boundary();
   _state.reallocate();  // like the moved u0 and s0
   _reset_policy(device);
@@ -55,12 +57,16 @@ void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,
 void MeshBlockImpl::to(torch::Dtype dtype, bool non_blocking) {
   if (policy.fp32()) return;
   torch::nn::Module::to(dtype, non_blocking);
+  if (pcoord) pcoord->build_grid_constants();  // on the new device/dtype
+  if (phydro && phydro->picorr) phydro->picorr->build_grid_constants();
   _reinstall_embedded_boundary();
   _state.reallocate();
   if (_executor) _executor->invalidate(_executor_index);
 }
 void MeshBlockImpl::to(torch::Device device, bool non_blocking) {
   torch::nn::Module::to(device, non_blocking);
+  if (pcoord) pcoord->build_grid_constants();  // on the new device/dtype
+  if (phydro && phydro->picorr) phydro->picorr->build_grid_constants();
   _reinstall_embedded_boundary();
   _state.reallocate();
   _reset_policy(device);

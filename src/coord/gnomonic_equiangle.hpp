@@ -48,6 +48,7 @@ class GnomonicEquiangleImpl
     reset();
   }
   void reset() override;
+  void build_grid_constants() override;
   void pretty_print(std::ostream& stream) const override {
     stream << "GnomonicEquiangle coordinate:" << std::endl;
     print(stream);
@@ -93,10 +94,20 @@ class GnomonicEquiangleImpl
   torch::Tensor _interp_ghost_BT(torch::Tensor buf, bool flip) const;
   //! global cells along a panel edge (nx2 * px), for the cubic ghost rule
   int usrc_ncell = 0;
-  //! interpolation of a received strip along the edge (dim -3 or -2): linear
-  //! (interp_order 2) or 4-point Lagrange (interp_order 4)
-  torch::Tensor _interp_ghost(torch::Tensor buf, torch::Tensor usrc_t,
-                              int shift, int dim) const;
+  //! interpolation of a received strip along the edge (dim -3 or -2) with
+  //! the plan `p` (LR/BT, flip): linear or 4-point Lagrange (interp_order 4)
+  torch::Tensor _interp_ghost(torch::Tensor buf, int p, int dim) const;
+  //! {indices, weights} of a (possibly flipped) usrc for a strip of length len
+  std::pair<torch::Tensor, torch::Tensor> ghost_plan_(torch::Tensor usrc_t,
+                                                      int shift,
+                                                      int64_t len) const;
+
+  // fixed for the grid, per block: build_grid_constants() (reset(), and again
+  // after MeshBlock::to, on the new device and dtype):
+  torch::Tensor area1_, area2_, area3_, volume_;  // face areas, cell volume
+  torch::Tensor ones2_, ones3_, gi2_, gi3_;       // x2/x3 face metric (g, gi)
+  torch::Tensor sq2_, rsq2_, t32_, sq3_, rsq3_, t23_;  // face rotation scales
+  torch::Tensor ghost_idx_[4], ghost_w_[4];  // edge interpolation (LR/BT, flip)
 
   //! set metric terms at face 2
   void _set_face2_metric() const;
