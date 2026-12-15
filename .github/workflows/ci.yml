@@ -90,8 +90,8 @@ jobs:
       # (chengcli/kintera#160) keeps the log-SVP state per call, so Mesh blocks run
       # chemistry concurrently; pinned exactly so every leg compares
       # like for like.
-      - name: Install kintera 2.6.14
-        run: pip install 'kintera==2.6.14'
+      - name: Install kintera 2.7.4
+        run: pip install 'kintera==2.7.4'
 
       - name: Install commux UCX backend
         if: runner.os == 'Linux'
