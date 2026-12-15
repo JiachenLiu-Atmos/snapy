@@ -523,6 +523,12 @@ TEST(OutputKeys, storage_keys_are_refused_by_name_where_unimplemented) {
       EXPECT_NE(msg.find(type), std::string::npos) << msg;
     }
   }
+
+  // an entry built in code carries no deck key, so the value alone refuses it
+  auto code_built = make_options();
+  code_built->chunks({1, 2});
+  auto msg = setup_error([&] { make_output_type(code_built); });
+  EXPECT_NE(msg.find("does not implement 'chunks'"), std::string::npos) << msg;
 }
 
 TEST(OutputKeys, an_unknown_type_is_refused_by_name) {
@@ -539,13 +545,6 @@ TEST(OutputKeys, the_setup_error_fires_when_a_block_builds_its_writers) {
   op->outputs().push_back(OutputOptionsImpl::from_yaml(YAML::Load(
       "{type: netcdf, precision: float64, double_precision: false}")));
   EXPECT_THROW(std::make_shared<MeshBlockImpl>(op), std::exception);
-}
-
-TEST(OutputKeys, a_code_built_entry_is_refused_by_value) {
-  auto opts = make_options();
-  opts->chunks({1, 2});
-  auto msg = setup_error([&] { make_output_type(opts); });
-  EXPECT_NE(msg.find("does not implement 'chunks'"), std::string::npos) << msg;
 }
 
 TEST(OutputQueueDepth, defaults_to_zero_and_is_read_at_the_block_level) {
