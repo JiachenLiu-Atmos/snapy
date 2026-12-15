@@ -271,6 +271,15 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   void stage_advance(Variables& vars, StepDt dt, int stage);
   void stage_forcing(Variables& vars, StepDt dt, int stage);
   void stage_combine(Variables& vars, StepDt dt, int stage);
+  //! the FP32 RK combine of the perturbation form without the fused kernel
+  //! (CPU, or the kernel's guards failing): the delta form
+  //! u0 + w1 (u1 - u0) + w2 du as u0.add(d, w1).add(du, w2), torch's
+  //! add-with-alpha rounding (CANOE-136); exact at rest. stage_combine takes
+  //! it for an FP32 state under dynamics.perturbation when w0 + w1 = 1
+  //! (every Shu-Osher stage); tests/test_rk_stage_eager.cpp calls it.
+  static void rk_stage_delta(torch::Tensor const& initial, torch::Tensor& state,
+                             torch::Tensor const& tendency, double w1,
+                             double w2);
   void stage_saturation(Variables& vars, StepDt dt, int stage);
   void stage_chemistry(Variables& vars, StepDt dt, int stage);
   void stage_boundaries(Variables& vars, StepDt dt, int stage);
@@ -293,6 +302,12 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! a Mesh hands its blocks its executor; this block is its index-th block
   void use_executor(std::shared_ptr<StageExecutor> executor, int index);
 
+  //! dynamics.perturbation (CANOE-77): build the static column into
+  //! hydro.ref and the reference u0 from it
+  void build_reference_column(torch::Tensor const& hydro_w);
+  //! fill kintera's per-reference cache with the rows and energy a stage
+  //! passes (outside capture); refuses an unequilibrated reference
+  void prime_reference_increment();
   //! build the anomaly reference (hydro.ref) from the initial hydro_w;
   //! called by finalize_initialization and by a restart without one
   void build_hydro_reference(Variables& vars);

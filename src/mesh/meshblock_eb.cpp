@@ -392,14 +392,15 @@ class EmbeddedBoundaryUpdate {
         // A dry reference would mix the vapor and energy of a moist column
         // across heights (#407). Take the moist reference with the vapor of
         // the stage input instead; halo members use their owner's reference.
-        auto r = moist_reference(
-            block, ref, box(stage.defined() ? stage : state, lo_, hi_));
+        auto r = ref.moist_reference(
+            box(stage.defined() ? stage : state, lo_, hi_),
+            box(ref.rho0, lo_, hi_), phi, *block.phydro->peos, vapors_);
         departure.narrow(0, 0, hydro_rows_).sub_(r.narrow(0, 0, hydro_rows_));
-        departure[IPR].add_(ref.total_mass(departure) * phi);
+        departure[IPR].add_(mass(departure, hydro_rows_) * phi);
         reference = extend(block, r, blocks_, false, periods_);
       } else {
         departure[IDN].sub_(box(ref.rho0, lo_, hi_));
-        departure[IPR].add_(ref.total_mass(departure) * phi -
+        departure[IPR].add_(mass(departure, hydro_rows_) * phi -
                             box(ref.energy0, lo_, hi_));
       }
       auto full = extend(block, departure, blocks_, false, periods_);
@@ -408,12 +409,12 @@ class EmbeddedBoundaryUpdate {
           box(op_->apply(full, hydro_rows_, &bad, min_energy_, reference),
               inner_lo_, inner_hi_) -
           departure;
-      change[IPR].sub_(ref.total_mass(change) * phi);
+      change[IPR].sub_(mass(change, hydro_rows_) * phi);
       owned.add_(change);
       auto rho = owned[IDN];
-      auto mass = ref.total_mass(owned);
+      auto total = mass(owned, hydro_rows_);
       auto ie = owned[IPR] - 0.5 * owned.narrow(0, IVX, 3).square().sum(0) /
-                                 torch::where(mass > 0., mass, 1.);
+                                 torch::where(total > 0., total, 1.);
       auto floor = rho * min_energy_[0];
       auto negative = rho <= 0.;
       for (int i = ICY; i < hydro_rows_; ++i) {
@@ -491,35 +492,6 @@ class EmbeddedBoundaryUpdate {
           ax, torch::tensor(index, torch::kInt64).to(writable.device()));
     }
     gravity->book_corrected_pe(block, writable);
-  }
-
-  // Owned-box reference rows of a moist EOS for the conserved state u: the
-  // dry reference rho0 split by the vapor mass fractions Y of u (dry row
-  // rho0 (1 - sum Y), vapor rows rho0 Y, condensates 0), the EOS energy at
-  // (rho0, pref * sigma, Y) and the potential phi. A column at rest whose
-  // total density and pressure are the dry reference's has zero departure.
-  Tensor moist_reference(MeshBlockImpl const& block, EBGravity const& ref,
-                         Tensor u) const {
-    auto rho0 = box(ref.rho0, lo_, hi_);
-    auto mass = ref.total_mass(u);
-    auto positive = mass > 0.;
-    auto vapor = torch::where(
-        positive, u.narrow(0, ICY, vapors_) / torch::where(positive, mass, 1.),
-        0.);
-    auto w =
-        torch::zeros({hydro_rows_, rho0.size(0), rho0.size(1), rho0.size(2)},
-                     rho0.options());
-    w[IDN].copy_(rho0);
-    w[IPR].copy_(rho0 * ref.rt);  // pref * sigma
-    w.narrow(0, ICY, vapors_).copy_(vapor);
-    auto r = torch::zeros(
-        {hydro_rows_ + 1, rho0.size(0), rho0.size(1), rho0.size(2)},
-        rho0.options());
-    r[IDN].copy_(rho0 * (1. - vapor.sum(0)));
-    r.narrow(0, ICY, vapors_).copy_(rho0 * vapor);
-    r[IPR].copy_(block.phydro->peos->compute("W->I", {w}));
-    r[hydro_rows_].copy_(box(ref.phi, lo_, hi_));
-    return r;
   }
 
   std::unique_ptr<SphereExchange> sphere_;

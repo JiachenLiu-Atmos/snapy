@@ -118,12 +118,41 @@ void HydroImpl::reset() {
     }
   }
 
+  if (options->perturbation()) {
+    std::string const why = "dynamics: perturbation is refused: ";
+    TORCH_CHECK(options->refcol(), why,
+                "it needs a reference column (CANOE-77), set as "
+                "dynamics/reference-column (pressure plus temperature or "
+                "potential-temperature against height) or passed by the "
+                "problem setup; it is never sampled from the initial state");
+    TORCH_CHECK(
+        !options->anomaly() && !options->perturbation_flux(), why,
+        "it replaces dynamics/anomaly and perturbation-flux; unset them");
+    auto const& eos = options->eos()->type();
+    auto const& rs = options->riemann()->type();
+    TORCH_CHECK(eos == "ideal-gas" || eos == "ideal-moist", why,
+                "it needs the ideal-gas or ideal-moist equation of state");
+    TORCH_CHECK(rs == "lmars" || rs == "hllc", why,
+                "it needs the lmars or hllc riemann solver");
+    TORCH_CHECK(options->conversion_order() == 2, why,
+                "conversion-order 4 is not covered");
+    TORCH_CHECK(!pmb->pcoord || pmb->pcoord->options->type() == "cartesian",
+                why,
+                "lane 1 covers Cartesian grids only; radial columns "
+                "are lane 5");
+    TORCH_CHECK(
+        options->grav() && options->grav()->grav1() < 0. &&
+            options->grav()->grav2() == 0. && options->grav()->grav3() == 0.,
+        why, "it needs gravity along -x1 only (const-gravity grav1 < 0)");
+  }
+
   //// ---- (5b) anomaly storage (fp32 roadmap, Step 1) ---- ////
-  if (options->anomaly()) {
-    TORCH_CHECK(options->eos()->type() == "ideal-moist",
-                "dynamics: anomaly is implemented for the ideal-moist "
-                "equation of state only, got '",
-                options->eos()->type(), "'; unset it (or SNAP_ANOMALY)");
+  if (anomaly()) {
+    TORCH_CHECK(
+        options->perturbation() || options->eos()->type() == "ideal-moist",
+        "dynamics: anomaly is implemented for the ideal-moist "
+        "equation of state only, got '",
+        options->eos()->type(), "'; unset it (or SNAP_ANOMALY)");
     TORCH_CHECK(
         !pmb->pcoord || pmb->pcoord->options->type() == "cartesian" ||
             pmb->pcoord->options->type() == "gnomonic-equiangle",
@@ -217,8 +246,10 @@ void HydroImpl::reset() {
   // R-4's coordinate reset: replace and apply_prescribed (S step (4)) book
   // with the face areas A_f; kFlux is float32 under precision float32, else
   // float64, as before
-  freg.reset(pmb->pcoord.get(), PrecisionPolicy(options->precision()), nvar,
-             req);
+  freg.reset(pmb->pcoord.get(),
+             PrecisionPolicy(options->precision(), torch::kCPU, "auto",
+                             options->perturbation()),
+             nvar, req);
   _flux1 = register_buffer("F1", freg.totals()[0]);
   _flux2 = register_buffer("F2", freg.totals()[1]);
   _flux3 = register_buffer("F3", freg.totals()[2]);
@@ -232,7 +263,9 @@ void HydroImpl::reset() {
     register_buffer(name, part);
   }
   _face_pressure1 = register_buffer(
-      "P1", nc1 > 1 ? torch::zeros({nc3, nc2, nc1}, torch::kFloat64)
+      "P1", nc1 > 1 ? torch::zeros({nc3, nc2, nc1}, fp32_perturbation()
+                                                        ? torch::kFloat32
+                                                        : torch::kFloat64)
                     : torch::Tensor());
 
   _div = register_buffer("D",
@@ -579,11 +612,24 @@ void HydroImpl::set_reference(torch::Tensor const& u_full) {
   if (torch::equal(species, species_col.expand_as(species)))
     species = species_col;
   pref->set("species0", species);
+  store_reference_rows();
+}
+
+void HydroImpl::store_reference_rows() {
+  // u0 and species0 collapse to a column independently: cat them on their
+  // common horizontal shape
+  auto s = species_ref();
+  if (!s.defined() || s.size(0) == 0) return;
+  auto r = u_ref()[0].unsqueeze(0);
+  int64_t n3 = std::max(r.size(1), s.size(1)),
+          n2 = std::max(r.size(2), s.size(2));
+  pref->set("rows0", torch::cat({r.expand({1, n3, n2, r.size(3)}),
+                                 s.expand({s.size(0), n3, n2, s.size(3)})}));
 }
 
 torch::Tensor HydroImpl::u_ref_like(torch::Tensor const& u) const {
   TORCH_CHECK(has_reference(), "Hydro: no anomaly reference");
-  auto r = u_ref();
+  auto r = fp32_perturbation() ? uref_cast_.get(u_ref(), u) : u_ref();
   TORCH_CHECK(u.dim() == 4 && u.size(0) > IPR && u.size(1) >= r.size(1) &&
                   (r.size(1) == 1 || u.size(1) == r.size(1)) &&
                   (r.size(2) == 1 || u.size(2) == r.size(2)) &&
@@ -615,8 +661,9 @@ torch::Tensor HydroImpl::total_u(torch::Tensor const& u) const {
   if (!has_reference()) return u;
   // Promote BEFORE adding the background: casting the rounded total back to
   // double cannot recover the small increment retained by anomaly storage.
-  auto t =
-      u.scalar_type() == torch::kFloat32 ? u.to(torch::kFloat64) : u.clone();
+  auto t = u.scalar_type() == torch::kFloat32 && !fp32_perturbation()
+               ? u.to(torch::kFloat64)
+               : u.clone();
   add_reference_(t);
   return t;
 }

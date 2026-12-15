@@ -350,6 +350,32 @@ def check_wall_pressure_moist(directory, eos, curvature):
 EOS = ("ideal-moist", "moist-mixture")
 
 
+def rejects_at_initialization(directory, *, dry, temp, cell_only):
+    """Initialize the ideal-moist ridge deck at rest and report whether the
+    embedded-boundary admissibility check refuses it. With cell_only, one
+    regular top-row cell takes the dry fraction and temperature; otherwise
+    every fluid cell does. The limiter is off, so the floor is 1e-12 K."""
+    block = deck(directory, "ideal-moist")
+    eb = terrain(block, 2400.0)
+    zc, fluid = eb.cell_centroid[0], eb.volume_fraction > 0
+    rd, rv = RGAS / 0.02897025, RGAS / 0.01801528
+    w = torch.zeros_like(block.buffer("hydro.D"))
+    w[snapy.kIPR] = P0 * torch.exp(-G * zc / (rd * T0))
+    w[snapy.kIDN] = w[snapy.kIPR] / (rd * T0)
+    cell = (0, w.shape[2] // 2, w.shape[3] - 4) if cell_only else fluid
+    assert not cell_only or float(eb.volume_fraction[cell]) == 1.0
+    rmix = dry * rd + (1.0 - dry) * rv
+    w[snapy.kIPR][cell] = w[snapy.kIDN][cell] * rmix * temp
+    w[snapy.kICY][cell] = 1.0 - dry
+    w[:, ~fluid] = 0.0
+    try:
+        block.initialize({"hydro_w": w})
+    except RuntimeError as error:
+        assert "inadmissible initial embedded-boundary" in str(error)
+        return True
+    return False
+
+
 class MoistEmbeddedGravityTest(unittest.TestCase):
     def setUp(self):
         self._dir = TemporaryDirectory()
@@ -424,6 +450,21 @@ class MoistEmbeddedGravityTest(unittest.TestCase):
         for eos, scheme in cases:
             with self.subTest(eos=eos, scheme=scheme):
                 check_moist_column_at_reference_rest(self.dir, eos, scheme, 0.01)
+
+    def test_rest_admissibility_matches_main(self):
+        # A pure-vapor column (dry density exactly zero) and a cell at the
+        # floor temperature are refused, as on main; nearby states are not.
+        for dry, temp, cell_only, refused in (
+            (0.0, T0, False, True),
+            (1e-9, T0, False, False),
+            (0.99, 1e-12, True, True),
+            (0.99, 2e-12, True, False),
+        ):
+            with self.subTest(dry=dry, temp=temp):
+                self.assertEqual(
+                    rejects_at_initialization(self.dir, dry=dry, temp=temp,
+                                              cell_only=cell_only),
+                    refused)
 
     def test_wall_pressure_composition_varies_along_wall(self):
         for eos in EOS:

@@ -1,6 +1,7 @@
 #include "gravity.hpp"
 
 #include <kintera/thermo/thermo.hpp>
+#include <snap/eos/equation_of_state.hpp>
 #include <snap/hydro/gravity_work.hpp>
 #include <snap/layout/exchange.hpp>
 #include <snap/mesh/meshblock.hpp>
@@ -15,9 +16,26 @@ double eb_background_temperature(MeshBlockImpl const& b) {
   return th ? th->Tref() : 0.;
 }
 
-Tensor EBGravity::total_mass(Tensor const& u) const {
-  if (nvar <= ICY) return u[IDN];
-  return u[IDN] + u.narrow(0, ICY, nvar - ICY).sum(0);
+Tensor EBGravity::moist_reference(Tensor const& u, Tensor const& rho0,
+                                  Tensor const& phi, EquationOfStateImpl& eos,
+                                  int vapors) const {
+  auto total = mass(u, nvar);
+  auto positive = total > 0.;
+  auto vapor = torch::where(
+      positive, u.narrow(0, ICY, vapors) / torch::where(positive, total, 1.),
+      0.);
+  auto w = torch::zeros({nvar, rho0.size(0), rho0.size(1), rho0.size(2)},
+                        rho0.options());
+  w[IDN].copy_(rho0);
+  w[IPR].copy_(rho0 * rt);  // pref * sigma
+  w.narrow(0, ICY, vapors).copy_(vapor);
+  auto r = torch::zeros({nvar + 1, rho0.size(0), rho0.size(1), rho0.size(2)},
+                        rho0.options());
+  r[IDN].copy_(rho0 * (1. - vapor.sum(0)));
+  r.narrow(0, ICY, vapors).copy_(rho0 * vapor);
+  r[IPR].copy_(eos.compute("W->I", {w}));
+  r[nvar].copy_(phi);
+  return r;
 }
 
 EBGravity::EBGravity(MeshBlockImpl const& b) {
@@ -192,9 +210,9 @@ void EBGravity::add(Tensor du, Tensor const& rho,
   for (int d = 0; d < 3; ++d) {
     if (!flux[d].defined() || !work_low[d].defined()) continue;
     // The work of the total mass flux, as the regular path books it.
-    auto mass = total_mass(flux[d]);
+    auto flow = mass(flux[d], nvar);
     du[IPR].add_(dt *
-                 (work_high[d] * mass.roll(-1, 2 - d) - work_low[d] * mass));
+                 (work_high[d] * flow.roll(-1, 2 - d) - work_low[d] * flow));
   }
 }
 

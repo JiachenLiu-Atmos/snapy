@@ -340,6 +340,14 @@ void MeshBlockImpl::stage_forcing(Variables& vars, StepDt dt, int stage) {
   }
 }
 
+void MeshBlockImpl::rk_stage_delta(torch::Tensor const& initial,
+                                   torch::Tensor& state,
+                                   torch::Tensor const& tendency, double w1,
+                                   double w2) {
+  auto d = state - initial;
+  state.copy_(initial.add(d, w1).add(tendency, w2));
+}
+
 void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
   auto& freg = phydro->flux_register();
@@ -357,7 +365,15 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   // -------- (4) multi-stage averaging --------
   auto combine = [&](torch::Tensor const& initial, torch::Tensor& state,
                      torch::Tensor const& tendency) {
-    if (state.is_cuda() && state.scalar_type() == torch::kFloat64 &&
+    // the fused kernel (rk_stage.cu) rounds as pyharp does in FP64, bitwise
+    // with the integrator; in FP32 it takes the delta form instead (below);
+    // the FP32 state is the perturbation form's, the anomaly path keeps FP64
+    // the FP32 (delta-form) combine belongs to the perturbation form: with
+    // the key off an FP32 state takes the integrator's path on every device
+    auto fused_dtype = state.scalar_type() == torch::kFloat64 ||
+                       (state.scalar_type() == torch::kFloat32 &&
+                        phydro->options->perturbation());
+    if (state.is_cuda() && fused_dtype &&
         initial.options().type_equal(state.options()) &&
         tendency.options().type_equal(state.options()) &&
         initial.device() == state.device() &&
@@ -371,6 +387,18 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
       at::native::call_rk_stage(at::kCUDA, initial, state, tendency,
                                 weight.wght0(), weight.wght1(), weight.wght2());
       torch::autograd::increment_version(state);
+    } else if (state.scalar_type() == torch::kFloat32 &&
+               phydro->options->perturbation() &&
+               std::abs(pintg->stages.at(stage).wght0() +
+                        pintg->stages.at(stage).wght1() - 1.) < 1.e-14) {
+      // the perturbation form's FP32 state without the fused kernel (CPU,
+      // or the kernel's guards failing): the delta form (rk_stage_delta),
+      // the same form as rk_stage.cu but not its operation order, so this
+      // path and the fused CUDA path are not bitwise; both leave a state at
+      // rest exactly unchanged. Without the key an FP32 state (MPS, which
+      // has no FP64) keeps the integrator's weighted form as before.
+      auto const& weight = pintg->stages.at(stage);
+      rk_stage_delta(initial, state, tendency, weight.wght1(), weight.wght2());
     } else {
       pintg->forward(stage, initial, state, tendency, state);
     }
