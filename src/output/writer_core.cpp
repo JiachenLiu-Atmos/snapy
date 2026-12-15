@@ -413,9 +413,11 @@ void OutputStream::arrive(MeshBlockImpl* pmb, std::shared_ptr<Frame> const& fr,
     return;
   sink_->end_step(*options_);
   // the step's collectives and failure sharing run in the merge, not in
-  // end_step: a barrier in end_step would hang a `combine: false` run whose
-  // tail process owns fewer blocks than blocks_per_process, where main does
-  // no collective at all
+  // end_step: end_step now fires once per step on every process, so a
+  // collective there would not hang a `combine: false` run whose tail process
+  // owns fewer blocks than blocks_per_process. They stay in the merge as on
+  // main, and the stream calls combine right after this, so they are still in
+  // the same stream order on every process
   if (options_->combine()) sink_->combine(pmb, *options_, file_number);
   step_blocks_.clear();
   begun_ = false;
