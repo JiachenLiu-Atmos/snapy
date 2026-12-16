@@ -1,4 +1,5 @@
 // C/C++ headers
+#include <algorithm>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -48,7 +49,19 @@ OutputOptions OutputOptionsImpl::from_yaml(YAML::Node const &node, int fid) {
   options->fid() = fid;
   // the rows of src/options/output.yaml
   read_output_rows(*options, node, "outputs/" + std::to_string(fid));
+  // what the deck asked for, so a key rule can tell "not given" from "given
+  // with the default value"
+  if (node && node.IsMap()) {
+    for (auto const &entry : node)
+      if (entry.first.IsScalar())
+        options->given_keys().push_back(entry.first.as<std::string>());
+  }
   return options;
+}
+
+bool OutputOptionsImpl::given(std::string const &key) const {
+  return std::find(given_keys().begin(), given_keys().end(), key) !=
+         given_keys().end();
 }
 
 void OutputOptionsImpl::check_domain(CoordinateOptionsImpl const &co) const {

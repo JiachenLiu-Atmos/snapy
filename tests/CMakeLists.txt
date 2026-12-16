@@ -227,6 +227,8 @@ add_test(NAME test_budget_cuda.${buildl} COMMAND test_budget.${buildl})
 set_tests_properties(test_budget_cuda.${buildl} PROPERTIES
   ENVIRONMENT "SNAP_BUDGET_CUDA=1" SKIP_REGULAR_EXPRESSION "no CUDA")
 setup_test(test_user_output)
+# lane 1: one stream per output entry per process, and the key rules
+setup_test(test_output_stream)
 setup_test(test_process_group)
 setup_test(test_diffusion)
 setup_test(test_diffusion_cubed_sphere)
@@ -886,6 +888,27 @@ if (NOT APPLE)
       TIMEOUT 600
       LABELS "restart;examples"
     )
+
+    # a failed netCDF-C call in the netcdf writer stops the run (#429): a
+    # preloaded library makes one call fail (RTLD_NEXT, Linux only)
+    if(NETCDF)
+      add_library(netcdf_fault_inject MODULE netcdf_fault_inject.c)
+      target_link_libraries(netcdf_fault_inject PRIVATE ${CMAKE_DL_LIBS})
+      add_test(
+        NAME test_netcdf_return_codes
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_netcdf_return_codes.py
+                --build-dir ${CMAKE_BINARY_DIR}
+                --build-type release
+                --inject $<TARGET_FILE:netcdf_fault_inject>
+      )
+      set_tests_properties(test_netcdf_return_codes PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+        TIMEOUT 300
+        SKIP_RETURN_CODE 125
+        LABELS "output;examples"
+      )
+    endif()
 
     # a failed combine on the root rank stops every rank (two ranks, gloo)
     add_test(

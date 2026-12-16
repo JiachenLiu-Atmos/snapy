@@ -83,6 +83,14 @@ MeshBlockOptions MeshBlockOptionsImpl::from_yaml(std::string input_file,
       op->outputs().push_back(OutputOptionsImpl::from_yaml(out_cfg, fid++));
     }
   }
+  // one queue per process for all its streams, so the depth is a block-level
+  // key and not a key of an output entry (where the reader refuses it)
+  if (config["output_queue_depth"]) {
+    op->output_queue_depth() = config["output_queue_depth"].as<int>();
+  }
+  TORCH_CHECK(op->output_queue_depth() >= 0,
+              "output_queue_depth must be >= 0, got ",
+              op->output_queue_depth());
 
   // ------------- coordinate ------------- //
   op->coord() = CoordinateOptionsImpl::from_yaml(input_file);

@@ -1,6 +1,7 @@
 // C/C++ headers
 #include <glob.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -12,6 +13,7 @@
 // snap
 #include <snap/mesh/meshblock.hpp>
 
+#include "budget_series.hpp"
 #include "output_utils.hpp"
 #include "writer_core.hpp"
 
@@ -189,9 +191,300 @@ std::string sanitize_netcdf_name(std::string name) {
   return name;
 }
 
+WriteContext make_write_context(MeshBlockImpl* pmb) {
+  WriteContext ctx;
+  ctx.block = pmb;
+  auto layout = pmb->get_layout();
+  ctx.rank = layout->options->rank();
+  ctx.blocks_per_process = layout->options->blocks_per_process();
+  ctx.output_dir = pmb->options->output_dir();
+  ctx.basename = pmb->options->basename();
+  ctx.coord_type = pmb->options->coord()->type();
+  ctx.cubed_sphere = layout->options->is_cubed_sphere();
+  ctx.location = output_block_location(layout, ctx.rank);
+  for (int d = 1; d <= 3; ++d) ctx.layout_nb[d - 1] = layout->options->nb(d);
+  ctx.coord = pmb->pcoord->options;
+  ctx.x1v = pmb->pcoord->x1v;
+  ctx.x2v = pmb->pcoord->x2v;
+  ctx.x3v = pmb->pcoord->x3v;
+  ctx.x1f = pmb->pcoord->x1f;
+  ctx.x2f = pmb->pcoord->x2f;
+  ctx.x3f = pmb->pcoord->x3f;
+  return ctx;
+}
+
+std::vector<OutputTypeSpec> const& output_type_table() {
+  static std::vector<OutputTypeSpec> const table = [] {
+    std::vector<OutputTypeSpec> t;
+    // both gridded sinks take a host float64 frame and narrow it themselves
+    t.push_back({"netcdf",
+                 true,
+                 {torch::kFloat64},
+                 {MemorySpace::Host},
+                 false,
+                 {},
+                 [](OutputOptions const& op) {
+                   return std::static_pointer_cast<OutputType>(
+                       std::make_shared<GriddedWriter>(op));
+                 }});
+    t.push_back({"pnetcdf",
+                 true,
+                 {torch::kFloat64},
+                 {MemorySpace::Host},
+                 false,
+                 {},
+                 [](OutputOptions const& op) {
+                   return std::static_pointer_cast<OutputType>(
+                       std::make_shared<GriddedWriter>(op));
+                 }});
+    t.push_back(
+        {"restart", false, {}, {}, false, {}, [](OutputOptions const& op) {
+           return std::static_pointer_cast<OutputType>(
+               std::make_shared<RestartOutput>(op));
+         }});
+    t.push_back(
+        {"budget", false, {}, {}, false, {}, [](OutputOptions const& op) {
+           return std::static_pointer_cast<OutputType>(
+               std::make_shared<BudgetOutput>(op));
+         }});
+    return t;
+  }();
+  return table;
+}
+
+OutputTypeSpec const* find_output_type(std::string const& type) {
+  for (auto const& spec : output_type_table())
+    if (spec.type == type) return &spec;
+  return nullptr;
+}
+
+void check_output_keys(OutputOptionsImpl const& op) {
+  auto const* spec = find_output_type(op.file_type());
+  if (!spec)
+    throw std::runtime_error("Output type '" + op.file_type() +
+                             "' is not implemented.");
+  auto const& type = spec->type;
+  std::string const where = "outputs/" + std::to_string(op.fid());
+
+  auto implements = [&](char const* key) {
+    return std::find(spec->storage_keys.begin(), spec->storage_keys.end(),
+                     key) != spec->storage_keys.end();
+  };
+  auto refused = [&](char const* key) {
+    TORCH_CHECK(false, "Output type '", type, "' does not implement '", key,
+                "' (", where,
+                "); the key is accepted only by the sinks that implement it.");
+  };
+  // the storage keys, refused by name wherever they are not implemented
+  if ((op.given("chunks") || !op.chunks().empty()) && !implements("chunks"))
+    refused("chunks");
+  if ((op.given("shards") || !op.shards().empty()) && !implements("shards"))
+    refused("shards");
+  if ((op.given("compression") || !op.compression().empty()) &&
+      !implements("compression"))
+    refused("compression");
+  if ((op.given("engine") || !op.engine().empty()) && !implements("engine"))
+    refused("engine");
+  if ((op.given("engine_params") || !op.engine_params().empty()) &&
+      !implements("engine_params"))
+    refused("engine_params");
+
+  // precision is the key of every gridded format
+  if (op.given("precision") || !op.precision().empty()) {
+    TORCH_CHECK(spec->gridded, "Output type '", type,
+                "' does not implement 'precision' (", where,
+                "); it is the key of the gridded formats.");
+    TORCH_CHECK(op.precision() == "float32" || op.precision() == "float64",
+                "precision must be float32 or float64, got '", op.precision(),
+                "' (", where, ").");
+    // the parallel writer is float only; its own refusals stay in its factory
+    TORCH_CHECK(type != "pnetcdf" || op.precision() == "float32",
+                "Output type 'pnetcdf' does not implement precision: float64 (",
+                where,
+                "); it would silently write NC_FLOAT. Use type: netcdf for "
+                "double-precision output.");
+  }
+
+  // double_precision stays accepted on netcdf only. pnetcdf keeps its own
+  // value-based refusal (make_pnetcdf_sink), so it is not refused here.
+  if (type != "netcdf" && type != "pnetcdf" &&
+      (op.given("double_precision") || op.double_precision())) {
+    TORCH_CHECK(false, "Output type '", type,
+                "' does not implement 'double_precision' (", where,
+                "); it is accepted on netcdf only.");
+  }
+
+  // both keys on netcdf: accepted when they agree, refused naming both
+  if (type == "netcdf" && !op.precision().empty() &&
+      (op.given("double_precision") || op.double_precision())) {
+    bool dbl = op.double_precision();
+    TORCH_CHECK(dbl == (op.precision() == "float64"), where,
+                ": 'precision: ", op.precision(),
+                "' and 'double_precision: ", dbl ? "true" : "false",
+                "' conflict; give one of them, or both with the same "
+                "precision.");
+  }
+}
+
+std::shared_ptr<OutputType> make_output_type(OutputOptions const& op) {
+  check_output_keys(*op);
+  return find_output_type(op->file_type())->make(op);
+}
+
+bool stream_is_double(OutputOptionsImpl const& op) {
+  if (!op.precision().empty()) return op.precision() == "float64";
+  return op.double_precision();
+}
+
+void prepare_frame(Frame& fr, OutputTypeSpec const& spec) {
+  if (spec.dtypes.empty() || spec.spaces.empty()) return;
+  auto dtype = spec.dtypes.front();
+  bool host = std::find(spec.spaces.begin(), spec.spaces.end(),
+                        MemorySpace::Host) != spec.spaces.end();
+  for (auto& f : fr.fields) {
+    if (!f.data.defined()) continue;
+    auto device = host ? torch::Device(torch::kCPU) : f.data.device();
+    f.data = f.data.to(device, dtype, false, false).contiguous();
+  }
+}
+
+namespace {
+std::mutex stream_mutex;
+
+struct StreamEntry {
+  int64_t mesh = 0;
+  std::weak_ptr<OutputStream> stream;
+  //! the blocks that joined this stream; only blocks built outside a Mesh
+  //! need it, since they all carry mesh id 0
+  std::vector<MeshBlockImpl*> blocks;
+};
+std::map<std::string, StreamEntry> streams;
+
+// the mesh `pmb` belongs to: a finishing mesh closes its own streams only,
+// so a second mesh in this process keeps writing
+int64_t mesh_of(MeshBlockImpl* pmb) {
+  return pmb->options->layout()->mesh_id();
+}
+
+std::string stream_key(MeshBlockImpl* pmb, OutputOptions const& op) {
+  return std::to_string(mesh_of(pmb)) + "|" + pmb->options->output_dir() + "|" +
+         pmb->options->basename() + "|" + op->file_id();
+}
+}  // namespace
+
+OutputStream::OutputStream(OutputOptions const& options,
+                           std::shared_ptr<Sink> sink)
+    : options_(options), sink_(std::move(sink)) {}
+
+OutputStream::~OutputStream() { close(); }
+
+void OutputStream::arrive(MeshBlockImpl* pmb, std::shared_ptr<Frame> const& fr,
+                          bool contributes, double time, int file_number) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(!closed_, "[output] a closed stream was written to");
+  if (!opened_) {
+    sink_->open(*options_);
+    opened_ = true;
+  }
+  // a step is (time, file_number) seen once per local block; a block that
+  // checks in twice starts the next step
+  bool next_step = !begun_ || file_number != step_number_ ||
+                   time != step_time_ ||
+                   std::find(step_blocks_.begin(), step_blocks_.end(), pmb) !=
+                       step_blocks_.end();
+  if (next_step) {
+    step_blocks_.clear();
+    step_number_ = file_number;
+    step_time_ = time;
+    begun_ = true;
+    sink_->begin_step(*options_, time, file_number);
+  }
+  if (contributes) {
+    if (auto const* spec = find_output_type(options_->file_type()))
+      prepare_frame(*fr, *spec);
+    sink_->write(make_write_context(pmb), *fr, *options_);
+  }
+  step_blocks_.push_back(pmb);
+  // the process's own local blocks: the tail process of an uneven
+  // decomposition owns fewer than blocks_per_process, and its step still
+  // completes
+  if (static_cast<int>(step_blocks_.size()) <
+      local_blocks(*pmb->get_layout()->options))
+    return;
+  sink_->end_step(*options_);
+  // the step's collectives and failure sharing run in the merge, not in
+  // end_step: end_step now fires once per step on every process, so a
+  // collective there would not hang a `combine: false` run whose tail process
+  // owns fewer blocks than blocks_per_process. They stay in the merge as on
+  // main, and the stream calls combine right after this, so they are still in
+  // the same stream order on every process
+  if (options_->combine()) sink_->combine(pmb, *options_, file_number);
+  step_blocks_.clear();
+  begun_ = false;
+}
+
+void OutputStream::close() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (closed_) return;
+  closed_ = true;
+  sink_->close(*options_);
+}
+
+std::shared_ptr<OutputStream> open_output_stream(MeshBlockImpl* pmb,
+                                                 OutputOptions const& op,
+                                                 std::shared_ptr<Sink> sink) {
+  auto mesh = mesh_of(pmb);
+  auto key = stream_key(pmb, op);
+  std::lock_guard<std::mutex> lock(stream_mutex);
+  auto it = streams.find(key);
+  if (it != streams.end()) {
+    if (auto live = it->second.stream.lock()) {
+      auto& blocks = it->second.blocks;
+      if (std::find(blocks.begin(), blocks.end(), pmb) == blocks.end())
+        blocks.push_back(pmb);
+      return live;
+    }
+  }
+  auto stream = std::make_shared<OutputStream>(op, std::move(sink));
+  streams[key] = {mesh, stream, {pmb}};
+  return stream;
+}
+
+void close_output_streams(MeshBlockImpl* block) {
+  auto mesh = mesh_of(block);
+  std::vector<std::shared_ptr<OutputStream>> live;
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    for (auto it = streams.begin(); it != streams.end();) {
+      auto& entry = it->second;
+      bool done;
+      if (entry.mesh != 0) {
+        // a Mesh ends with all of its blocks
+        done = entry.mesh == mesh;
+      } else {
+        // blocks built outside a Mesh all carry mesh id 0, so a stream of
+        // theirs ends with its last block: one block finishing never closes
+        // a neighbour's stream
+        auto& blocks = entry.blocks;
+        blocks.erase(std::remove(blocks.begin(), blocks.end(), block),
+                     blocks.end());
+        done = blocks.empty();
+      }
+      if (!done) {
+        ++it;
+        continue;
+      }
+      if (auto stream = entry.stream.lock()) live.push_back(stream);
+      it = streams.erase(it);
+    }
+  }
+  for (auto& stream : live) stream->close();
+}
+
 GriddedWriter::GriddedWriter(OutputOptions const& options_,
                              std::shared_ptr<Sink> sink)
     : OutputType(options_), sink_(std::move(sink)) {
+  if (!options->file_type().empty()) check_output_keys(*options);
   if (!sink_)
     sink_ = options->file_type() == "pnetcdf" ? make_pnetcdf_sink(*options)
                                               : make_netcdf_sink();
@@ -204,14 +497,18 @@ void GriddedWriter::write_output_file(MeshBlockImpl* pmb, Variables const& vars,
   std::tie(fr->is, fr->ie, fr->js, fr->je, fr->ks, fr->ke) =
       output_range(pmb, options->include_ghost_zones());
   fr->to_host();
-  if (fr->transform(pmb, *options))
-    sink_->write(pmb, *fr, *options, file_number, time);
+  bool contributes = fr->transform(pmb, *options);
+  if (!stream_) stream_ = open_output_stream(pmb, options, sink_);
+  stream_->arrive(pmb, fr, contributes, time, file_number);
   frame_.reset();
-  if (options->combine()) combine_blocks(pmb, final_write);
 }
 
 void GriddedWriter::combine_blocks(MeshBlockImpl* pmb, bool) {
-  sink_->combine(pmb, *options, file_number);
+  // a writer that has joined a stream merges through the stream's sink
+  if (stream_)
+    stream_->sink()->combine_arrival(pmb, *options, file_number);
+  else
+    sink_->combine_arrival(pmb, *options, file_number);
 }
 
 std::tuple<int, int, int, int, int, int> output_range(
@@ -309,12 +606,7 @@ bool ready_to_combine(Layout const& layout, std::string const& key) {
 }
 }  // namespace
 
-void combine_on_root(Layout const& layout, std::string const& key,
-                     std::function<void()> const& root_work) {
-  if (!ready_to_combine(layout, key)) {
-    return;
-  }
-
+void run_on_root(Layout const& layout, std::function<void()> const& root_work) {
   if (layout->has_process_group()) {
     layout->comm->barrier();
   }
@@ -352,6 +644,14 @@ void combine_on_root(Layout const& layout, std::string const& key,
   TORCH_CHECK(status[0].item<int>() == 0,
               "[combine_on_root] combine failed on the root rank",
               root ? ": " + what : std::string());
+}
+
+void combine_on_root(Layout const& layout, std::string const& key,
+                     std::function<void()> const& root_work) {
+  if (!ready_to_combine(layout, key)) {
+    return;
+  }
+  run_on_root(layout, root_work);
 }
 
 std::vector<std::string> glob_block_files(std::string const& pattern,
