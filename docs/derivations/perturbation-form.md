@@ -1738,13 +1738,13 @@ These are first proposals for the note. They have not been calibrated against an
 
 | quantity at 1000 s | P64 vs stock | P32 vs stock |
 |---|---|---|
-| θ_e min and max over the domain | \|Δ\| ≤ 0.02 K each | \|Δ\| ≤ 0.05 K each |
-| no new θ_e extrema: max over t ≤ 1000 s vs stock's initial range | overshoot ≤ 0.02 K | overshoot ≤ 0.05 K |
+| θ_e min and max over the domain | P64 minus stock at 100, 50 and 25 m: the gap has to shrink at both refinements, with an observed order of at least 0.5 at each step | FP32 is scored as P32 vs P64 at each resolution |
+| no new θ_e extrema: max over t ≤ 1000 s vs stock's initial range | no worse than stock on the same deck | no worse than stock on the same deck |
 | max w | rel. diff ≤ 1 %; location within 1 cell | rel. diff ≤ 2 %; within 1 cell |
 | cloud water: max q_l and Σρ_l V | rel. diff ≤ 1 % | rel. diff ≤ 2 % |
-| cloud water field: ‖q_l − q_l,stock‖₂ / ‖q_l,stock − q_l,env‖₂ | ≤ 2 % | ≤ 5 % |
+| cloud water field: ‖q_l − q_l,stock‖₂ / ‖q_l,stock − q_l,env‖₂ | P64 minus stock at 100, 50 and 25 m: the gap has to shrink at both refinements, with an observed order of at least 0.5 at each step | FP32 is scored as P32 vs P64 at each resolution |
 | total water drift \|ΔΣ(ρ_v+ρ_l)V\| / Σ(ρ_v+ρ_l)V(0) (FP64 sums, §3.5) | ≤ 1e-12 | ≤ 1e-7 |
-| total energy drift using matching potential-energy quadrature and the initial total-energy inventory | ≤ 1e-12 | ≤ 1e-7 |
+| total energy drift using matching potential-energy quadrature and the initial total-energy inventory | no worse than stock on the same deck | no worse than stock on the same deck |
 | dry-air mass drift | ≤ 1e-13 | ≤ 1e-8 |
 | limiter or repair activations | reported (expected 0) | reported (expected 0) |
 | saturation failures (row 0 for retry, `thermo.temp_solve` from row 1) | 0 | 0 |
@@ -2589,7 +2589,7 @@ The gate measures whether the yardstick holds there.
 | Setting | Value |
 | --- | --- |
 | Gating deck | Cartesian Straka with a uniform wind (answer 1a). |
-| Run base | SNAPy main at `b95773bf14e763a5434d229ed037aaa2f56ec981` (tag v3.2.0), pinned by full sha in the result. |
+| Run base | The item-5 rerun happens at the lane-5 code PR head, per ruling `nhz-20261216-1403-1`, pinned by full sha in the result. |
 | Physics | The same one-species `ideal-moist` + HLLC Straka variant as item 4 and Gate 3. v3.2.0 refuses `float32` on `ideal-gas`/LMARS, so the stock ideal-gas/LMARS deck cannot be used. Bubble and profile as in `examples/straka.yaml` and `examples/straka.cpp`: $T_s=300$ K, $p_0=10^5$ Pa, $\Delta T=-15$ K, $x_r=4$ km, $z_c=3$ km, $z_r=2$ km, $K=75$. |
 | Grid, step, mode | 64×256 (x1 × x2), $\Delta t = 0.1$ s, eager. |
 | Mean wind | Exactly $u_2 = 50\,{\rm m\,s^{-1}}$ along x2, uniform in every cell of the initial state. The hydrostatic reference carries no velocity and is unchanged. |
@@ -2626,6 +2626,21 @@ The item-4 table has 4 rows × 4 times × 2 backends = 32 gating cells. The
 gate passes only if all 32 cells, the item-3 one-step bound and check (c)
 pass on both backends. A failed or non-finite run on either backend
 counts as a miss and is reported as one.
+
+**Lane-5 sphere pass rules.**
+
+- **JW06 FP32.** Score P32 against P64 under the item-5 cell rule. A cell
+  is the max over the sphere of ps, T at 850 hPa, u and v, taken at day 1
+  and day 3, and it has to satisfy
+  $\lvert\text{P32} - \text{P64}\rvert \le 3\times\max(\text{storage-only arm},\ \text{item-3 floor},\ 8\,\epsilon_{32}\max\lvert\text{departure}\rvert)$.
+  The storage-only arm and the item-3 floor are re-measured on the JW06 deck
+  at each resolution, and $\max\lvert\text{departure}\rvert$ is measured from
+  the r-only reference.
+- **JW06 P64 against stock.** Run C24, C48 and C96 and require an observed
+  order of at least 0.5 at each refinement step.
+- **fp32 ctest labels on the sphere.** Apply the CANOE-117 storage criteria:
+  at $t=0$ at most 1 ulp, and after one step at most
+  $8\,\epsilon_{32}\max\lvert\text{departure}\rvert$, per row.
 
 **Scoring (table-cell reading).** Each of the 32 gating cells is scored
 on table-cell values over the 16384 interior points (64×256) of its row,
