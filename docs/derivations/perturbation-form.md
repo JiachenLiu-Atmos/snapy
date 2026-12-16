@@ -354,6 +354,16 @@ and registrations at the baseline.
 
 ## Lane sections
 
+| Scope | Author or assembler | Reviewers identified in available context |
+| --- | --- | --- |
+| Common note and five-lane assembly | Jiachen | Cheng for design rulings |
+| 1. Cartesian dry core | Xinyue | Jiachen, Tianhao, Sihe (CUDA) |
+| 2. FP32 and speed | Sihe | Tianhao (timing verification), Zoey (CUDA), Linfeng |
+| 3. Kintera increments | Sihe | Xinyue, Zoey, Jiheng |
+| 3. SNAPy moisture | Zoey | Jiachen, Xinyue, Sihe (CUDA) |
+| 4. Tracers (CANOE-71) | Jiachen, stand-in draft for Linfeng | Zoey (CUDA), Jiheng |
+| 5. Cubed sphere | Jiheng | Jiachen, Xinyue |
+
 ### Lane 1 — Cartesian core dry path
 
 *Author: Xinyue (XinyueWang05). Draft at SNAPy `2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f`.*
@@ -2229,7 +2239,7 @@ exact checks, is unverified until a run on its specified fixture supports it.**
 
 ### Lane 5 — cubed sphere
 
-*Author: Jiheng (jihenghu), revision 2. Reviewers: Jiachen and Xinyue.*
+*Author: Jiheng (jihenghu), revision 3. It adds L5.9 for item 5 of Cheng’s ruling `nhz-20261214-1152-1`, settled by `nhz-20261215-2157-1`. Reviewers: Jiachen and Xinyue.*
 Source read at `2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f`.
 The attached `lane5-cubed-sphere-v2.md` (Slack file `F0CQL7P4JKG`)
 has SHA-256 `83ac0cd9024d5b55d5dbd2312ee4c382a43288af9245133b958f301b2edd6e2d`.
@@ -2490,6 +2500,10 @@ the count and command.
 - **T5. Moving flow.** The proposed relative pressure-departure
   check is at most `1e-10` over 10 steps against stock FP64.
   The FP32 threshold comes from lane 2. Both await paired runs.
+- **T7. Mean wind (item 5, CANOE-138).** Run the item-4 table on
+  Cartesian Straka with a uniform 50 m/s x2 wind, on CPU and CUDA,
+  under `nhz-20261215-2157-1`. L5.9 gives the deck, the gate and the
+  escalation. The lane-5 code PR records a cubed-sphere companion.
 - **T6. Metric cache.** With the new key on, compare every cached
   value to the single cast of its FP64 source and check the
   pressure operators at zero departures. With the new key off,
@@ -2505,7 +2519,8 @@ the count and command.
   demand-build rule if a reader requires x1 face density.
 - **Lane 2 (Sihe).** Supply the cast-once metric and rotation
   cache, FP32 `kHydroState`, and the off-rest FP32 accuracy
-  threshold. The accepted face-mass and energy flux conventions
+  threshold. L5.9 uses item 4’s arms of `nhz-20261214-1152-1`
+  on main `b95773bf` (v3.2.0). The accepted face-mass and energy flux conventions
   carry over with radial area weighting.
 - **Lane 3 (Sihe, Zoey).** Round-one sphere scope is dry.
   For a future moist sphere, apply CANOE-79’s setup equilibration
@@ -2539,15 +2554,88 @@ come from the revision-1 standalone model.
 | gravity work, potential-flux vs face-mass, FP32 | 3.930e-03 vs 1.066e-07 W m⁻³ (max\|work\| 1.790); FP64 agree to 4.9e-12 |
 | radial cell form minus face form on the reference, FP64 | 1.356e-08 N m⁻³ |
 
-| Scope | Author or assembler | Reviewers identified in available context |
-| --- | --- | --- |
-| Common note and five-lane assembly | Jiachen | Cheng for design rulings |
-| 1. Cartesian dry core | Xinyue | Jiachen, Tianhao, Sihe (CUDA) |
-| 2. FP32 and speed | Sihe | Tianhao (timing verification), Zoey (CUDA), Linfeng |
-| 3. Kintera increments | Sihe | Xinyue, Zoey, Jiheng |
-| 3. SNAPy moisture | Zoey | Jiachen, Xinyue, Sihe (CUDA) |
-| 4. Tracers (CANOE-71) | Jiachen, stand-in draft for Linfeng | Zoey (CUDA), Jiheng |
-| 5. Cubed sphere | Jiheng | Jiachen, Xinyue |
+#### L5.9 Item 5 gate: the item-4 table at a mean wind of 50 m/s (CANOE-138, CANOE-139)
+
+*Thresholds stated before any run. No run exists for this gate yet. No
+number below is a measurement unless it is labelled as one.*
+
+**Rulings.** Item 5 of Cheng’s ruling `nhz-20261214-1152-1` on
+[CANOE-138](https://fridica.atlassian.net/browse/CANOE-138) moves to lane 5
+the flow-speed concern that motivated option (b) (`5ce3ef3c`):
+“the same table on a deck with a mean wind of about 50 m/s. If it misses
+the 3x yardstick there, (b) comes back to me.” The yardstick is item 4
+of the same ruling, quoted in L2.5. Cheng’s ruling `nhz-20261215-2157-1`
+([CANOE-139](https://fridica.atlassian.net/browse/CANOE-139)) settles the
+deck, the gating checks and the pass condition below. Under the same
+ruling, CANOE-136 is Done, and the record of (b) is `5ce3ef3c`.
+
+**Why a mean wind matters (hypothesis, not run).** In the perturbation
+form the momentum rows are totals, not departures, and $E'$ carries the
+full kinetic energy $\rho\lvert\mathbf u\rvert^2/2$. Take $U = 50\,{\rm m\,s^{-1}}$
+and the dry-air surface density of the Straka deck,
+$\rho \approx 1.16\,{\rm kg\,m^{-3}}$ ($p_0/(R_d T_s)$, $R_d = 8.314/0.029$).
+The kinetic share is then $\approx 1.45\times10^{3}\,{\rm J\,m^{-3}}$. One
+FP32 rounding of that ($\epsilon_{32} = 2^{-23}$) is
+$\approx 1.7\times10^{-4}\,{\rm J\,m^{-3}}$. In
+$p' = (\gamma-1)(E' - {\rm KE} - \rho' g z)$ that is
+$\approx 6.9\times10^{-5}\,{\rm Pa}$. The Straka deck starts at rest, and its
+kinetic energy stays in the bubble’s circulation. A mean wind puts that share
+in every cell from the first step, so item 4’s table does not exercise it.
+This arithmetic only says the deck reaches a regime item 4 does not reach.
+The gate measures whether the yardstick holds there.
+
+**Deck (`nhz-20261215-2157-1`, answers 1a and 2a).**
+
+| Setting | Value |
+| --- | --- |
+| Gating deck | Cartesian Straka with a uniform wind (answer 1a). |
+| Run base | SNAPy main at `b95773bf14e763a5434d229ed037aaa2f56ec981` (tag v3.2.0), pinned by full sha in the result. |
+| Physics | The same one-species `ideal-moist` + HLLC Straka variant as item 4 and Gate 3. v3.2.0 refuses `float32` on `ideal-gas`/LMARS, so the stock ideal-gas/LMARS deck cannot be used. Bubble and profile as in `examples/straka.yaml` and `examples/straka.cpp`: $T_s=300$ K, $p_0=10^5$ Pa, $\Delta T=-15$ K, $x_r=4$ km, $z_c=3$ km, $z_r=2$ km, $K=75$. |
+| Grid, step, mode | 64×256 (x1 × x2), $\Delta t = 0.1$ s, eager. |
+| Mean wind | Exactly $u_2 = 50\,{\rm m\,s^{-1}}$ along x2, uniform in every cell of the initial state. The hydrostatic reference carries no velocity and is unchanged. |
+| x2 boundaries | Periodic on both x2 faces. |
+| Bubble centre | $x_c = 12.8$ km. |
+| x1 boundaries | Reflecting, as in the stock deck. |
+| Arms | pert64, fp32pert and the storage-only arm. All three run on this deck, base and device. The storage-only arm is re-measured on this deck, not reused from item 4. |
+
+**Cubed-sphere companion (answer 1a).** The lane-5 code PR records a
+cubed-sphere run with a 50 m/s mean wind: the same three arms, rows and
+times, on CPU and CUDA. It does not gate. A clear miss there also goes
+back to Cheng.
+
+Checks on the deck, from arithmetic only:
+- The bubble advects $U t = 5$ km by 100 s and 15 km by 300 s, inside one
+  25.6 km periodic length.
+- The dry-air x2 acoustic Courant number is
+  $(c + U)\Delta t/\Delta x \approx (347 + 50)\times0.1/100 \approx 0.40$,
+  with $c = \sqrt{\gamma R_d T_s}$ and $\Delta x = 100$ m.
+
+How far the cold front is from its periodic image at 300 s is a hypothesis
+that the first run checks.
+
+**Gate (`nhz-20261215-2157-1`, answers 3b and 4; stated before any run).**
+
+| Check | Rows and times | Backends | Pass condition |
+| --- | --- | --- | --- |
+| Item-4 table | $\rho'$, $\theta'$, $E'$, $p'$ after 1 step and at 1, 10 and 100 s | CPU and CUDA | Each cell needs $\lvert\text{fp32pert} - \text{pert64}\rvert \le 3\times\max(\text{storage-only arm},\ \text{item-3 floor of that row},\ 8\,\epsilon_{32}\max\lvert\text{departure}\rvert)$. The norm and arm definitions are item 4’s (L2.5). |
+| Item-3 one-step bound | As item 3 defines it (L2.5) | CPU and CUDA | Gates on this deck (answer 3b). |
+| Check (c) | At 300 s, as ruled in `nhz-20261212-1953-2` (L2.5) | CPU and CUDA | Gates on this deck (answer 3b). |
+| Item-4 table at 300 s | Same four rows | CPU and CUDA | Recorded, not gating. |
+
+The item-4 table has 4 rows × 4 times × 2 backends = 32 gating cells. The
+gate passes only if all 32 cells, the item-3 one-step bound and check (c)
+pass on both backends. A failed or non-finite run on either backend
+counts as a miss and is reported as one.
+
+**Escalation.** Any gating miss returns option (b) (`5ce3ef3c`) to Cheng
+under CANOE-138. Lane 5 does not loosen the yardstick, change the deck
+after seeing results, or decide (b) itself.
+
+**Report.** Give one table per backend: rows × times, with
+$\lvert\text{fp32pert} - \text{pert64}\rvert$, each of the three terms
+inside the max, and the ratio to their maximum. Add the item-3 and
+check (c) results. Include the base sha, the device, the exact command
+and the deck YAML.
 
 ## Campaign line-budget roll-up
 
