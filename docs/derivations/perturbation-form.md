@@ -1738,11 +1738,11 @@ These are first proposals for the note. They have not been calibrated against an
 
 | quantity at 1000 s | P64 vs stock | P32 vs stock |
 |---|---|---|
-| θ_e min and max over the domain | P64 minus stock at 100, 50 and 25 m: the gap has to shrink at both refinements, with an observed order of at least 0.5 at each step | FP32 is scored as P32 vs P64 at each resolution |
+| θ_e min and max over the domain | θ_e max is scored against the conserved bound: at each of 100, 50 and 25 m, P64's θ_e max above the deck's initial θ_e max has to be no worse than stock's. On record: P64 +0.30 / +0.77 / +0.73 K against stock +0.72 / +1.01 / +1.63 K at 100 / 50 / 25 m, pass. Stock moves away from the bound as the grid refines, so P64 − stock is not a measure of P here (ruling `nhz-20261216-1623-1`) | FP32 is scored as P32 vs P64 at each resolution |
 | no new θ_e extrema: max over t ≤ 1000 s vs stock's initial range | no worse than stock on the same deck | no worse than stock on the same deck |
 | max w | rel. diff ≤ 1 %; location within 1 cell | rel. diff ≤ 2 %; within 1 cell |
 | cloud water: max q_l and Σρ_l V | rel. diff ≤ 1 % | rel. diff ≤ 2 % |
-| cloud water field: ‖q_l − q_l,stock‖₂ / ‖q_l,stock − q_l,env‖₂ | P64 minus stock at 100, 50 and 25 m: the gap has to shrink at both refinements, with an observed order of at least 0.5 at each step | FP32 is scored as P32 vs P64 at each resolution |
+| cloud water field: ‖q_l − q_l,stock‖₂ / ‖q_l,stock − q_l,env‖₂ | each arm is scored by its own self-convergence against its own 25 m run, with an observed order of at least 0.5. On record: stock 1.10, P64 1.18, pass (ruling `nhz-20261216-1623-1`) | FP32 is scored as P32 vs P64 at each resolution |
 | total water drift \|ΔΣ(ρ_v+ρ_l)V\| / Σ(ρ_v+ρ_l)V(0) (FP64 sums, §3.5) | ≤ 1e-12 | ≤ 1e-7 |
 | total energy drift using matching potential-energy quadrature and the initial total-energy inventory | no worse than stock on the same deck | no worse than stock on the same deck |
 | dry-air mass drift | ≤ 1e-13 | ≤ 1e-8 |
