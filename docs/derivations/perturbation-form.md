@@ -2638,7 +2638,7 @@ time and backend:
   are taken at each checkpoint’s own time (after 1 step, or at 1, 10 or 100 s).
 - Check (c) is the CANOE-117 maximum difference at 300 s.
 
-The per-grid-cell reading is still open with Cheng under CANOE-138, and it changes only option (b) at 100 s (1 CUDA and 4 CPU $\rho'$ cells under the one-step floor).
+The per-grid-cell reading is recorded, not gating, under Cheng’s ruling `nhz-20261216-1403-1` (CANOE-138), because its verdict depends on a handful of points whose number changes with the GPU (failing grid points: L40S 1 $\rho'$; 5090 2 $\rho'$ + 2 $\theta'$).
 
 **Escalation.** Any gating miss returns option (b) (`5ce3ef3c`) to Cheng
 under CANOE-138. Lane 5 does not loosen the yardstick, change the deck
