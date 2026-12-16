@@ -2596,7 +2596,7 @@ The gate measures whether the yardstick holds there.
 | x2 boundaries | Periodic on both x2 faces. |
 | Bubble centre | $x_c = 12.8$ km. |
 | x1 boundaries | Reflecting, as in the stock deck. |
-| Arms | pert64, fp32pert and the storage-only arm. All three run on this deck, base and device. The storage-only arm is re-measured on this deck, not reused from item 4. |
+| Arms | pert64, fp32pert and the storage-only arm. All three run on this deck, base and device. The storage-only arm is re-measured on this deck, not reused from item 4. The scoring paragraph under the gate defines each arm’s table-cell value. |
 
 **Cubed-sphere companion (answer 1a).** The lane-5 code PR records a
 cubed-sphere run with a 50 m/s mean wind: the same three arms, rows and
@@ -2617,15 +2617,28 @@ that the first run checks.
 
 | Check | Rows and times | Backends | Pass condition |
 | --- | --- | --- | --- |
-| Item-4 table | $\rho'$, $\theta'$, $E'$, $p'$ after 1 step and at 1, 10 and 100 s | CPU and CUDA | Each cell needs $\lvert\text{fp32pert} - \text{pert64}\rvert \le 3\times\max(\text{storage-only arm},\ \text{item-3 floor of that row},\ 8\,\epsilon_{32}\max\lvert\text{departure}\rvert)$. The norm and arm definitions are item 4’s (L2.5). |
+| Item-4 table | $\rho'$, $\theta'$, $E'$, $p'$ after 1 step and at 1, 10 and 100 s | CPU and CUDA | Each cell needs $\lvert\text{fp32pert} - \text{pert64}\rvert \le 3\times\max(\text{storage-only arm},\ \text{item-3 floor of that row},\ 8\,\epsilon_{32}\max\lvert\text{departure}\rvert)$, with each term as defined in the scoring paragraph below. |
 | Item-3 one-step bound | As item 3 defines it (L2.5) | CPU and CUDA | Gates on this deck (answer 3b). |
-| Check (c) | At 300 s, as ruled in `nhz-20261212-1953-2` (L2.5) | CPU and CUDA | Gates on this deck (answer 3b). |
+| Check (c) | The CANOE-117 maximum difference at 300 s, as ruled in `nhz-20261212-1953-2` (L2.5) | CPU and CUDA | Gates on this deck (answer 3b). |
 | Item-4 table at 300 s | Same four rows | CPU and CUDA | Recorded, not gating. |
 
 The item-4 table has 4 rows × 4 times × 2 backends = 32 gating cells. The
 gate passes only if all 32 cells, the item-3 one-step bound and check (c)
 pass on both backends. A failed or non-finite run on either backend
 counts as a miss and is reported as one.
+
+**Scoring (table-cell reading).** Each of the 32 gating cells is scored
+on table-cell values over the 16384 interior points (64×256) of its row,
+time and backend:
+- $\lvert\text{fp32pert} - \text{pert64}\rvert$ is the table cell’s
+  $\max\lvert\text{fp32pert} - \text{pert64}\rvert$ over those points.
+- The storage-only arm is the table cell’s
+  $\max\lvert\text{storage} - \text{pert64}\rvert$ over the same points.
+- The item-3 floor of that row and $8\,\epsilon_{32}\max\lvert\text{departure}\rvert$
+  are taken at each checkpoint’s own time (after 1 step, or at 1, 10 or 100 s).
+- Check (c) is the CANOE-117 maximum difference at 300 s.
+
+The per-grid-cell reading is still open with Cheng under CANOE-138, and it changes only option (b) at 100 s (1 CUDA and 4 CPU $\rho'$ cells under the one-step floor).
 
 **Escalation.** Any gating miss returns option (b) (`5ce3ef3c`) to Cheng
 under CANOE-138. Lane 5 does not loosen the yardstick, change the deck
