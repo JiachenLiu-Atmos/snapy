@@ -180,6 +180,7 @@ state dump and budget's observe/save/load hooks on their existing paths.
 | `begin_step(time, file_number)` | Once per due stream per process. Use the pre-increment counter. Track arrivals by stream and counter, including blocks with an empty selection. |
 | `write(context, frame)` | Once per contributing local block. The step thread supplies an immutable context with block ID, process rank, local and global extents, offsets, face and panel location, slice offsets, coordinate values and field metadata. A sink can issue one put per field. Deferred puts retain owned buffers until completion. |
 | `end_step()` | After all local blocks have checked in. Even a process with no selected data participates in required collectives. Run shared publication and failure propagation in the same stream order on all processes. Keep NetCDF part merging conditional on `combine`. A format's own step completion is independent of that key. |
+| `end_step()` — CANOE-130 ruling | Supersedes the proposal in the row above: `end_step` runs on the process's real local block count, and the step's collectives and failure sharing run in the merge right after `end_step`. |
 | `close()` | Once for each opened stream, after outstanding work completes and before process-group shutdown. Propagate errors with the stream, step and, for a block write, block ID. Closing a stream must not create a final gridded record. |
 
 Construct the context while the block and its coordinates are available.
