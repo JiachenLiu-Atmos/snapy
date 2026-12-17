@@ -1122,13 +1122,13 @@ again products of a reference and an increment only. Proposed helper, same style
     inline torch::Tensor eval_const_cv_temperature_delta(thermal0, cv0, dthermal, dcv)
         { return (dthermal - thermal0 / cv0 * dcv) / (cv0 + dcv); }
 
-(T_h = thermal0/cv0 is a reference-only quotient; pass T_h precomputed if the caller has it, to avoid one FP32 division of reference quantities.) T' is what the saturation step (3.4) and the sedimentation/limiter code of the snapy lane consume; the totals T = T_h + T' are formed only where kintera's tables need an absolute temperature (log svp, 3.4), in FP64 under option A.
+(T_h = thermal0/cv0 is a reference-only quotient; pass T_h precomputed if the caller has it, to avoid one FP32 division of reference quantities.) The helper itself is kintera's and is outside #437's diff, but **[dropped in #437]** its SNAPy consumer is gone: `a20bc6aa` removed the `eval_const_cv_temperature_delta` call and the `temperature_delta` field, so at `51e747b3` `IdealMoist::perturbations()` forms no T′ and `IdealMoistPerturbations` carries no `temperature_delta` for the saturation, sedimentation or limiter code to read. The totals T = T_h + T' are formed only where kintera's tables need an absolute temperature (log svp, 3.4), in FP64 under option A.
 
 ##### Kintera 3.4 Phase change at fixed E': return species increments
 
 `ThermoY::forward(rho, intEng, yfrac)` solves the UV problem (`equilibrate_uv`): at fixed internal energy and volume, find T and the composition on the saturation manifold. Because u0 carries the latent heat, a reaction extent ξ_j moving mass between a vapor and its cloud changes T but not e. In the perturbation mode e' is therefore unchanged by the adjustment, and the only outputs needed are the species increments
 
-    Δρ_i = μ_i Σ_j ν_ij ξ_j,     ρ_i' ← ρ_i' + Δρ_i,     E' unchanged,     (p', T') recomputed from 3.2–3.3.
+    Δρ_i = μ_i Σ_j ν_ij ξ_j,     ρ_i' ← ρ_i' + Δρ_i,     E' unchanged,     p' recomputed from 3.2  (T' dropped in #437: not formed in SNAPy).
 
 The existing KKT branch computes a step in reaction extents from the log residual and applies it to concentrations. Sihe’s option A can reuse the UV solver and return increments through an API wrapper. The partition branch directly writes concentrations for its trial state. [KKT residual and step](https://github.com/chengcli/kintera/blob/e34f5753240764f131619a274ce82ebf84090825/src/thermo/equilibrate_uv.h#L452-L505) · [Partition concentration updates](https://github.com/chengcli/kintera/blob/e34f5753240764f131619a274ce82ebf84090825/src/thermo/equilibrate_uv.h#L61-L83)
 
@@ -1287,7 +1287,7 @@ The caloric stopping rule is the maximum of `1e-4 K` and
 | ρ_i', E' | working dtype | state | — | — |
 | ΔΘ, ΔG, ΔC | working dtype | sums over species rows | Sihe estimates a 1e-5 Pa-equivalent contribution | same scale proposed |
 | p' (3.2) | working dtype | helper | ≈ 3 ε₃₂·p'·(G_h/C_h factor ~1) ≈ 4e-5 Pa | thermal0·ΔG term: Θ_h ≈ 2.5e5 J m⁻³, ΔG = R_v Δρ_v ≈ 0.46 J m⁻³ K⁻¹ per g kg⁻¹ → ≈ 130 Pa, rounding ≈ 2e-5 Pa |
-| T' (3.3) | working dtype | helper | ε₃₂·T' ≈ 1e-6 K | same |
+| T' (3.3) | working dtype | helper — **[dropped in #437: no SNAPy caller at `51e747b3`]** | ε₃₂·T' ≈ 1e-6 K | same |
 | Δρ_i (3.4, option A) | FP64 solve and cached subtraction, cast once | once per step after the last stage | n/a (dry) | cast term ε₃₂·\|Δρ_i\| plus FP64 solve and conversion error. Relating the energy tolerance to mass error requires conditioning of the phase solve. |
 | T, p totals for log svp | FP64 (option A) | inside the adjustment | n/a | FP64 rounding and solver tolerances |
 
@@ -1422,7 +1422,7 @@ and CANOE-79 to the round 1 phase adjustment.
 
 **Notation.** Row `IDN` holds dry-air density ρ_d. Rows `ICY+i` hold species densities ρ_i: vapours first, then clouds. This matches `S:src/hydro/hydro.hpp:264-266` (`dry_density`) and the mixture sum at `S:src/eos/ideal_moist.cpp:130-131`. The index *i* runs over dry air and every species, so *i* = d, v, l for Bryan. Φ = −g₁x₁. In this section "reference" or subscript *h* means the static hydrostatic column defined by lane 1.
 
-##### SNAPy 3.1 State rows, p′ and T′
+##### SNAPy 3.1 State rows, p′ and T′ (T′ dropped in #437)
 
 **What exists today.** Anomaly mode stores only rows {IDN, IPR} about the FP64 reference. See `S:src/hydro/hydro.hpp:226-227` and `S:src/hydro/hydro.cpp:607-612`. The species rows are stored as **totals**. The FP64 initial species densities are kept separately as `species0` (`S:src/hydro/hydro.cpp:576-581`). `IdealMoist::perturbations` forms the species departures itself: it promotes the stored state to FP64 (`S:src/eos/ideal_moist.cpp:90`) and subtracts `species0` (`:96-101`). It casts back only ρ′ and p′ (`:160-161`). The reference is also the **initial state with the velocities zeroed**, not a hydrostatic environment (`S:src/mesh/meshblock.cpp:365-382`). For Bryan, that would put the warm bubble into the reference.
 
@@ -1460,20 +1460,20 @@ p' = [dthermal (gas0 + dgas) + thermal0 dgas - p0 dcv] / (cv0 + dcv),   p0 = the
 
 This is p − p0 in exact arithmetic, evaluated from the split inputs. Expanding (th0+dth)(g0+dg)/(c0+dc) − th0 g0/c0 over the common denominator gives the same numerator. The function already exists and is called at `S:src/eos/ideal_moist.cpp:157-159`.
 
-**Matching T′** (new; one line):
+**Matching T′** (new; one line; **dropped in #437**):
 
 ```
 T' = (dthermal - T0 dcv) / (cv0 + dcv),    T0 = thermal0 / cv0
 ```
 
-Check: T0 + T′ = (thermal0 + dthermal)/(cv0 + dcv). The two helpers agree identically, p′ = (gas0 + dgas)·T′ + T0·dgas, so a test can assert that relation to round-off. I'd ask Sihe to add `eval_const_cv_temperature_delta(thermal0, cv0, dthermal, dcv)` next to `K:src/thermo/eval_uhs.hpp:44`. If Sihe's PR does not include it, snapy computes the one line inline.
+Check: T0 + T′ = (thermal0 + dthermal)/(cv0 + dcv). The two helpers agree identically, p′ = (gas0 + dgas)·T′ + T0·dgas, so a test could assert that relation to round-off. **[Dropped in #437: `a20bc6aa` removed the `eval_const_cv_temperature_delta` call from `perturbations()`, the `temperature_delta` field and the gtest that compared T′ with the totals, so at `51e747b3` SNAPy neither computes T′ inline nor tests it. The formula is kept here as the derivation only.]**
 
 **What changes in `perturbations()`** (`S:src/eos/ideal_moist.cpp:79-162`):
 
 1. `drho` for species is read straight from rows `ICY..`. The `u.narrow(0, ICY, ny) - s0` at `:100` goes.
 2. The static set (thermal0, gas0, cv0, p0, T0, plus ρ_j,h at cells and faces) is computed once in FP64 from the reference and cast once to `T_w`. It is cached with the existing `split_*` members (`:103-122`), which today hold only the per-species constants.
-3. The `stored.to(kFloat64)` at `:90` goes. dthermal, dgas, dcv, p′ and T′ are evaluated in `T_w`.
-4. The return struct `IdealMoistPerturbations` (`S:src/eos/ideal_moist.hpp:9-11`) gains `temperature_delta`.
+3. The `stored.to(kFloat64)` at `:90` goes. dthermal, dgas, dcv and p′ are evaluated in `T_w`; T′ is not evaluated at all **[dropped in #437]**.
+4. The return struct `IdealMoistPerturbations` (`S:src/eos/ideal_moist.hpp:9-11`) gains `temperature_delta` **[dropped in #437: at `51e747b3` the struct holds `density0, pressure0, density_delta, pressure_delta` only]**.
 5. The c_v positivity guard (`:142-156`) stays as it is.
 
 The kinetic energy at `:136` uses the total ρ = density0 + density_delta, formed in `T_w`. That is one of the "totals where a face needs them" in lane 1's sense.
@@ -1714,7 +1714,7 @@ Lane 4's tracer positivity limiter needs the same "total in FP64 where active, w
 | E′ | T_w | T_w | lane 1 row |
 | ρ_j,h (cells, faces), E_h | FP64 master | T_w, cast once, cached | today `species0` is FP64 per call |
 | thermal0, gas0, cv0, p0, T0 | derived FP64 | T_w, cast once, cached | today recomputed per call (`S:src/eos/ideal_moist.cpp:130-157`) |
-| dthermal, dgas, dcv, p′, T′ | n/a | T_w | today FP64 (`:90`) |
+| dthermal, dgas, dcv, p′ | n/a | T_w | today FP64 (`:90`); T′ is **dropped in #437**, no SNAPy row |
 | S_h, ln ρ_sat,h | FP64 (kintera `prepare`) | T_w, cast once | option B |
 | saturation increments, round 1 | FP64 master and FP64 reference-increment cache | FP64 totals, solve and subtraction; cast once to T_w | closure (ii); skip exact-zero increments and write NaNs |
 | limiter and repair totals | n/a | FP64 (FP32 state) / T_w (FP64 state) | read only, masked write-back |
@@ -1724,7 +1724,7 @@ Lane 4's tracer positivity limiter needs the same "total in FP64 where active, w
 
 **FP32 error budget.** Every row is a **[hypothesis]**, estimated per cell per stage at Bryan's lower levels. It sits next to Cheng's dry estimate of ≈ 2e-3 Pa for E′, which lane 1 checks.
 
-- **dthermal.** |E′| and |Σρ′u0| are each up to ≈ 3e3–6e3 J/m³ in cloud, where latent heat and the u0_l offset cancel. That gives ε·6e3 ≈ 7e-4 J/m³, which is ≈ 3e-4 Pa in p′ (× R/c_v ≈ 0.4) and ≈ 9e-7 K in T′.
+- **dthermal.** |E′| and |Σρ′u0| are each up to ≈ 3e3–6e3 J/m³ in cloud, where latent heat and the u0_l offset cancel. That gives ε·6e3 ≈ 7e-4 J/m³, which is ≈ 3e-4 Pa in p′ (× R/c_v ≈ 0.4). The ≈ 9e-7 K figure in T′ is **[dropped in #437: no T′ is computed in SNAPy at `51e747b3`]**.
 - **p0·dcv term.** p0 cast once has ε·1e5 ≈ 1e-2 Pa, times dcv/cv0 ≲ 1e-2, giving ≲ 1e-4 Pa.
 - **Background latent enthalpy flux.** Bryan's saturated environment has ρ_l,h|u0_l| ≈ 2e4 J/m³ near the surface **[unchecked: depends on lane 1's environment column]**. On the same eps·M scaling as Cheng's term, that adds ≈ 1.2e-7 × 0.03 × 2e4 ≈ 7e-5 J/m³, about 30× below the dry term.
 - **Saturation increment, option B follow-up estimate.** In departure form ≈ 5e-10 kg/m³ per adjustment, against a signal of ≈ 5e-6 kg/m³ per step (§3.2).
@@ -1781,7 +1781,7 @@ The deferred sink is outside the round-one lane budget.
 
 | file | change | est. net |
 |---|---|---|
-| `src/eos/ideal_moist.cpp`, `.hpp` | species departures in `perturbations()`, cached statics in T_w, T′, struct field | +35 |
+| `src/eos/ideal_moist.cpp`, `.hpp` | species departures in `perturbations()`, cached statics in T_w, T′, struct field **[the T′ cache and the struct field are dropped in #437; this estimate is not recomputed here]** | +35 |
 | `src/hydro/hydro.cpp`, `.hpp` | species rows in `sub_/add_reference_`, `total_u` under the key (shared with lane 1, which may own the edit) | +20 |
 | `src/eos/equation_of_state.cpp` | species totals for KE, `UT->I`, cloud deficit, `fix_vapor` and masked write-back (§3.4) | +55 |
 | `src/mesh/meshblock_advance.cpp` | call option A with the FP64 master after the last RK stage; skip exact-zero increments and write NaNs | +30 |
@@ -1789,7 +1789,7 @@ The deferred sink is outside the round-one lane budget.
 | `src/sedimentation/*`, `src/hydro/hydro_forward.cpp` | upwind-cell condensate totals feed round 1 fallout; accepted settling mass enters face-mass work once (§3.3a) | +20 |
 | **total** | | **≈ 175 (range 145–215)**, under the 300 budget |
 
-Not counted (tests, examples, docs): a Bryan perturbation deck and test script, the moist rest test, the T′ and p′ identity test, and limiter masked-write tests. Sihe’s Kintera changes count separately against the 2,000-line campaign total. The 300-line budget here is for SNAPy.
+Not counted (tests, examples, docs): a Bryan perturbation deck and test script, the moist rest test, and limiter masked-write tests. The T′ identity test is **[dropped in #437: `a20bc6aa` removed `temperature_delta_matches_totals_in_working_dtype` and its `snap/eos/ideal_moist.hpp` include from `tests/test_perturbation_moist.cpp`]**. Sihe’s Kintera changes count separately against the 2,000-line campaign total. The 300-line budget here is for SNAPy.
 
 **Dependencies.**
 
@@ -2005,8 +2005,9 @@ notation uses $B,C,A$ for offset-free thermal energy, volumetric heat
 capacity, and gas coefficient, which are Sihe’s $\Theta,C,G$.
 For the shared constant-$c_v$ form, $B'=e'-\sum_i\rho_i'u_{0,i}$ with
 $e'=E'-\mathrm{KE}$. The phase step keeps $E'$ and total mass and
-momentum fixed. Its species transfer changes $T'$ and $p'$ through the
-same EOS recovery.
+momentum fixed. Its species transfer changes $p'$ through the same EOS
+recovery; the $T'$ it also changes is **[dropped in #437: the SNAPy
+perturbation recovery forms p′ only at `51e747b3`]**.
 
 ### Lane 4 — passive tracers (CANOE-71)
 
