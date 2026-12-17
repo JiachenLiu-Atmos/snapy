@@ -1,0 +1,98 @@
+reference-state:
+  Tref: 0.
+  Pref: 1.e5
+
+species:
+  - name: dry
+    composition: {O: 0.4200039819342909, N: 1.560014790041652, Ar: 0.01}
+    cv_R: 2.5
+
+  # The energy equation is exactly consistent with kintera's h2o_bryan curve
+  # (beta = 24.815845, delta = 4.986009, T_r = 273.16): u0_R(l) = -beta T_r and
+  # cv_R(l) - cv_R(v) - 1 = delta. Against the Bryan & Fritsch (2002, MWR 130)
+  # appendix, p. 2928: c_pv = 1885 exact, c_pl 4186.19 (+0.005 %). c_pd, c_vd
+  # come from the composition (0.05 %).
+  - name: H2O
+    composition: {H: 2, O: 1}
+    cv_R: 3.08424
+    u0_R: 0.
+
+  - name: H2O(l)
+    composition: {H: 2, O: 1}
+    cv_R: 9.070249
+    u0_R: -6778.6962
+
+geometry:
+  type: cartesian
+  bounds: {x1min: 0., x1max: 10.e3, x2min: 0., x2max: 20.e3, x3min: -0.5, x3max: 0.5}
+  cells: {nx1: 200, nx2: 400, nx3: 1, nghost: 3}
+
+distribute:
+  layout: slab
+
+dynamics:
+  # the perturbation form in FP32 (FP32 storage needs ideal-moist and hllc).
+  # bryan.cpp replaces this column with the bubble-free environment it
+  # builds; the deck only has to name one for the key to be admitted
+  perturbation: true
+  precision: float32
+  reference-column: {pressure: 1.e5, temperature: [289.85]}
+  equation-of-state:
+    type: ideal-moist
+    density-floor: 1.e-10
+    pressure-floor: 1.e-10
+    limiter: true
+    max-iter: 20
+    ftol: 1.e-8
+
+  reconstruct:
+    vertical: {type: weno5, scale: false, shock: false}
+    horizontal: {type: weno5, scale: false, shock: false}
+
+  riemann-solver:
+    type: hllc
+
+boundary-condition:
+  external:
+    x1-inner: reflecting
+    x1-outer: reflecting
+    x2-inner: reflecting
+    x2-outer: reflecting
+    x3-inner: periodic
+    x3-outer: periodic
+
+integration:
+  type: rk3
+  cfl: 0.9
+  implicit-scheme: 0
+  nlim: -1
+  tlim: 1000.
+  ncycle_out: 10
+
+outputs:
+  - type: netcdf
+    variables: [prim, uov, thermo]
+    dt: 100.
+
+forcing:
+  const-gravity:
+    grav1: -9.81
+
+reactions:
+  - equation: H2O <=> H2O(l)
+    type: nucleation
+    rate-constant: {formula: h2o_bryan}
+
+problem:
+  dT: 2.0
+  xc: 10.e3
+  zc: 2.e3
+  xr: 2.e3
+  zr: 2.e3
+  p0: 1.e5
+  Ts: 289.85
+  qt: 0.0196
+  # true: project the IC onto the solver's discrete rest state (#250 D1);
+  # the moist loop throws after balance-ic-passes passes
+  balance-ic: false
+  balance-ic-passes: 8

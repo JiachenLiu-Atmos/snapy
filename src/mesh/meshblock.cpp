@@ -474,9 +474,11 @@ void MeshBlockImpl::prime_reference_increment() {
   if (!th || th->reactions().empty() || !phydro->species_ref().defined() ||
       phydro->species_ref().size(0) == 0)
     return;
-  // the block-shaped views a stage passes, by reference_for
+  // the views a stage passes: reference_for's, on the interior (lane 3)
   auto const &c = pcoord->options;
-  auto [rho, e] = phydro->reference_for({c->nc3(), c->nc2(), c->nc1()});
+  auto [rho_b, e_b] = phydro->reference_for({c->nc3(), c->nc2(), c->nc1()});
+  auto rho = rho_b.index(part({0, 0, 0}, PartOptions().exterior(false)));
+  auto e = e_b.index(part({0, 0, 0}, PartOptions().exterior(false).ndim(3)));
   thermo()->forward_increments(rho, e, torch::zeros_like(rho),
                                torch::zeros_like(e), /*warm_start=*/false);
 }
@@ -640,8 +642,14 @@ void MeshBlockImpl::prepare_thermo(torch::Device device, torch::Dtype dtype,
   // table is the adjustment's (prepare), so no call inside a capture swaps
   // it (alloc_epoch(m) stays put, K.rst 3.3); the state's table only has to
   // exist in kintera's store before the capture (tables_for)
-  auto totals = dtype == torch::kFloat32 && phydro->has_reference() &&
-                        !phydro->options->perturbation()
+  // (dynamics.perturbation: the phase step's solve is FP64 whatever the state,
+  // CANOE-79 option A, lane 3)
+  auto const &th = phydro->options->eos()->thermo();
+  bool phase64 =
+      phydro->options->perturbation() && th && !th->reactions().empty();
+  auto totals = (dtype == torch::kFloat32 && phydro->has_reference() &&
+                 !phydro->options->perturbation()) ||
+                        phase64
                     ? torch::kFloat64
                     : dtype;
   if (totals != dtype)

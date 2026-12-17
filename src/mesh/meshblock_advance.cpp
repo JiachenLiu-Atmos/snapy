@@ -329,7 +329,7 @@ void MeshBlockImpl::stage_forcing(Variables& vars, StepDt dt, int stage) {
   }
   if (clip_species) {
     auto du = fut_hydro_du.narrow(0, ICY, nspec);
-    auto floor = torch::minimum(species_base, -hydro_u.narrow(0, ICY, nspec));
+    auto floor = torch::minimum(species_base, -phydro->species_total(hydro_u));
     // only the binding cells are rewritten (signed zeros stay as they are)
     du.copy_(torch::where(du < floor, floor, du));
   }
@@ -437,7 +437,27 @@ void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
     auto ut = phydro->total_u(hydro_u);
     auto pthermo = thermo();
     TORCH_CHECK(pthermo, "saturation adjustment needs hydro.eos.thermo");
-    if (_eb) {
+    if (phydro->species_departures(hydro_u)) {
+      // dynamics.perturbation (CANOE-79 option A, closure (ii)): one FP64
+      // solve about the stored FP64 reference, passed as the interior of
+      // reference_for's views (the ones the setup call filled kintera's
+      // cache with) on prepare_thermo's interior shape, so a capture keeps
+      // kintera's buffers; kintera returns the species increments less the
+      // reference's own, exactly zero where the solve changed nothing
+      auto drho =
+          torch::cat({hydro_u[IDN].unsqueeze(0), hydro_u.narrow(0, ICY, ny)});
+      // E' less the kinetic energy in the stored dtype (kintera upcasts the
+      // departures exactly for its FP64 solve)
+      auto de = hydro_u[IPR] - phydro->peos->compute("U->K", {ut});
+      auto [rho_ref, e_ref] = phydro->reference_for(de.sizes());
+      auto sub = part({0, 0, 0}, PartOptions().exterior(false));
+      auto sub3 = part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
+      auto inc =
+          pthermo->forward_increments(rho_ref.index(sub), e_ref.index(sub3),
+                                      drho.index(sub), de.index(sub3));
+      apply_phase_increments_(hydro_u.narrow(0, ICY, ny).index(sub),
+                              inc.narrow(0, 1, ny));
+    } else if (_eb) {
       // Kintera stores one warm-start active set per adjusted cell. Its
       // ordering agrees with prepare_thermo and stays fixed across retries.
       auto const& ids = eb_fluid_indices();
@@ -477,6 +497,13 @@ void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
     freg.monitor().count("thermo.temp_solve", fails[1]);
     freg.monitor().count("thermo.pres_solve", fails[2]);
   }
+}
+
+void apply_phase_increments_(torch::Tensor rows, torch::Tensor const& inc) {
+  // Cheng's ruling 2 (lane 3): skip every element whose increment is exactly
+  // zero (+0.0 and -0.0 alike, so a stored -0.0 survives); NaN is not zero
+  // and is written
+  rows.copy_(torch::where(inc.eq(0), rows, rows + inc));
 }
 
 void MeshBlockImpl::stage_chemistry(Variables& vars, StepDt dt, int stage) {

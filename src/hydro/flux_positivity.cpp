@@ -228,11 +228,16 @@ void PositivityLimiter::census_(PositivityInputs const& in,
     status_->slot(hits_) += (theta.index(cells) < 1.).sum();
     return;
   }
-  auto wide = PrecisionPolicy::wide(theta.device());
+  // the counters are wide; the FP32 perturbation form reduces in its stored
+  // dtype and adds the 0-d results (no FP64 field inside a stage, lane 3)
+  auto wide = pmb_->phydro->fp32_perturbation()
+                  ? theta.scalar_type()
+                  : PrecisionPolicy::wide(theta.device());
   auto ti = theta.index(cells).to(wide);
   status_->slot(hits_) += (ti < 1.).sum();
   // severe: theta < 0.9 and withheld mass above round-off of the gas (#256)
-  auto cell_mass = (in.rho_dry[0] + in.u.sum(0)) * pmb_->pcoord->cell_volume();
+  auto cell_mass =
+      (in.rho_dry[0] + in.u.sum(0)) * pmb_->pcoord->cell_volume_as(in.u);
   auto withheld = ((1. - theta) * drain).index(cells).to(wide);
   auto above = withheld > positivity_roundoff(in.u.scalar_type()) *
                               cell_mass.unsqueeze(0).index(cells).to(wide);
@@ -265,7 +270,9 @@ void PositivityLimiter::post_(FluxRegister& reg, PositivityInputs const& in,
     if (d == 1 && hits_ == EfStatus::kPosHits) {
       // the flux theta removes (>= 0 while the ghost theta is in [0,1])
       auto cells = pmb_->part({0, 0, 0}, PartOptions().exterior(false));
-      auto wide = PrecisionPolicy::wide(theta.device());
+      auto wide = pmb_->phydro->fp32_perturbation()
+                      ? f.scalar_type()
+                      : PrecisionPolicy::wide(theta.device());
       auto pre = f.abs();
       auto cut = pre - (f * factor).to(f.scalar_type()).abs();
       status_->slot(EfStatus::kLimFlux) += pre.index(cells).to(wide).sum();

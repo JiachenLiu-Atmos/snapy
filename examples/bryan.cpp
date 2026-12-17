@@ -20,6 +20,8 @@
 #include <snap/snap.h>
 
 #include <snap/hydro/balance_column.hpp>
+#include <snap/hydro/hydro.hpp>
+#include <snap/hydro/reference_column.hpp>
 #include <snap/mesh/mesh.hpp>
 
 using namespace snap;
@@ -325,6 +327,33 @@ void initialize_block(MeshBlock block, Variables& vars,
           temp, pres, xfrac,
           kintera::ExtrapOptions().dz(dz).grav(grav).ds_dz(0.).rainout(false));
     }
+  }
+
+  // dynamics.perturbation: the bubble-free environment is the static
+  // reference column (CANOE-77), T and mass fractions at the cell centres
+  // and p0 at the ground; the builder makes it hydrostatic and equilibrates
+  // it once. The stored departures are then the bubble.
+  if (block->phydro->options->perturbation()) {
+    int j = pcoord->jl(), k = pcoord->kl(), n = iu - il + 1;
+    auto rc = std::make_shared<ReferenceColumnOptionsImpl>();
+    rc->pressure = Ps;
+    auto z = pcoord->x1v.narrow(0, il, n).cpu();
+    auto T = temp_state[k][j].narrow(0, il, n).cpu();
+    auto Y =
+        thermo_x
+            ->compute(
+                "X->Y",
+                std::vector<torch::Tensor>{xfrac_state[k][j].narrow(0, il, n)})
+            .cpu();
+    for (int i = 0; i < n; ++i) {
+      rc->height.push_back(z[i].item<double>());
+      rc->temperature.push_back(T[i].item<double>());
+    }
+    for (int s = 0; s < ny; ++s) {
+      auto& col = rc->mass_fractions[species[s + 1]];
+      for (int i = 0; i < n; ++i) col.push_back(Y[s][i].item<double>());
+    }
+    block->phydro->options->refcol() = rc;
   }
 
   auto x2 = pcoord->x2v.view({1, nc2}).expand({nc3, nc2});

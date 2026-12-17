@@ -151,14 +151,15 @@ double MeshBlockImpl::_init_from_restart(Variables &vars, std::string fname) {
   if (phydro->options->perturbation()) {
     // CANOE-77: resume on the file's column, never one rebuilt from a
     // moving state
-    for (auto key : kHydroReferenceColumn)
-      TORCH_CHECK(data.count(key) && data.count("hydro_ref") &&
-                      data.count(kHydroRestartMetadata),
+    for (auto key : {kHydroReferenceColumn[0], kHydroReferenceColumn[1],
+                     "hydro_ref", "hydro_ref_species", kHydroRestartMetadata})
+      TORCH_CHECK(data.count(key),
                   "restart: dynamics.perturbation is refused: the file has "
-                  "no reference column ('",
+                  "no '",
                   key,
-                  "' with hydro_ref and the anomaly metadata); it was not "
-                  "written by a perturbation run");
+                  "' (a perturbation run writes the reference column, "
+                  "hydro_ref, hydro_ref_species and the anomaly metadata); it "
+                  "was not written by a perturbation run");
     auto dev = vars.at("hydro_u").device();
     phydro->pref->set("column_cells",
                       data.at(kHydroReferenceColumn[0]).to(dev));

@@ -452,6 +452,10 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
 };
 
 TORCH_MODULE(MeshBlock);
+
+//! dynamics.perturbation's phase write-back: rows += inc where inc != 0
+//! (a -0.0 increment is zero, a NaN one is written)
+void apply_phase_increments_(torch::Tensor rows, torch::Tensor const& inc);
 }  // namespace snap
 
 #undef ADD_ARG

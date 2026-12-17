@@ -1041,7 +1041,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   // structure of the integrators (see flux_positivity.hpp).
   if ((options->eos()->limiter() || cov2 || cov3) && ny > 0) {
     PositivityInputs in;
-    in.u = u.narrow(0, ICY, ny);
+    in.u = species_total(u);  // totals under dynamics.perturbation
     in.rho_dry = dry_density(u).unsqueeze(0);
     for (int d = 1; d <= 3; ++d) {
       auto t = d == 1 ? _flux1 : d == 2 ? _flux2 : _flux3;

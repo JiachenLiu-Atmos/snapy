@@ -305,6 +305,12 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! FP64 totals from the stored representation (new tensor; `u` if no ref;
   //! in the stored FP32 under fp32_perturbation)
   torch::Tensor total_u(torch::Tensor const& u) const;
+  //! the species rows of `u` are departures from species_ref() (true under
+  //! dynamics.perturbation once the reference exists)
+  bool species_departures(torch::Tensor const& u) const;
+  //! the species totals of a stored state, read only, in u's dtype (formed
+  //! in FP64); the rows themselves when they are totals
+  torch::Tensor species_total(torch::Tensor const& u) const;
 
  protected:
   void _revise_x1inner_lr(torch::Tensor const& wl, torch::Tensor const& wr);

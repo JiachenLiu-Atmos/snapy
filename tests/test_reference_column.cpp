@@ -8,6 +8,7 @@
 
 #include <fstream>
 #include <kintera/thermo/thermo.hpp>
+#include <kintera/utils/serialize.hpp>
 #include <limits>
 #include <snap/coord/coordinate.hpp>
 #include <snap/hydro/reference_column.hpp>
@@ -380,6 +381,15 @@ TEST_P(Refused, naming_the_reason) {
       std::remove(run.c_str());
       Variables vb;
       make_block(path)->initialize(vb, r.file.c_str());
+    } else if (std::string(name) == "restart_without_species") {
+      // a perturbation run's file with only the species reference dropped
+      auto a = make_block(path);
+      Restart r(a, initialize(a, 0.));
+      auto data = load_restart(r.file, 0);
+      ASSERT_EQ(data.erase("hydro_ref_species"), 1u);
+      kintera::save_tensors(data, r.file);
+      Variables vb;
+      make_block(path)->initialize(vb, r.file.c_str());
     } else {
       initialize(make_block(path), 0.);
     }
@@ -395,7 +405,8 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Values(
         Refusal{"no_column", "{dynamics: {reference-column: '-'}}",
                 "needs a reference column"},
-        Refusal{"restart_without_column", "{}", "no reference column"},
+        Refusal{"restart_without_column", "{}", "no 'hydro_ref_column_cells'"},
+        Refusal{"restart_without_species", "{}", "no 'hydro_ref_species'"},
         Refusal{"anomaly_on", "{dynamics: {anomaly: true}}",
                 "replaces dynamics/anomaly"},
         Refusal{"perturbation_flux_on", "{dynamics: {perturbation-flux: true}}",

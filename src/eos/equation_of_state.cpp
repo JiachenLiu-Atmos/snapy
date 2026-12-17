@@ -321,8 +321,11 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
   // applied to the anomaly against (floor - ref); the totals are formed only
   // to be read. Never limit a total and write total - ref back: that
   // re-rounds the anomaly on every call.
+  // (the FP32 perturbation form keeps its reference in FP32: its floors are
+  // plain FP32 differences, lane 3)
   bool float_anomaly = !totals && phydro->has_reference() &&
-                       cons.scalar_type() == torch::kFloat32;
+                       cons.scalar_type() == torch::kFloat32 &&
+                       !phydro->fp32_perturbation();
   auto ref = (!totals && phydro->has_reference()) ? phydro->u_ref_like(cons)
                                                   : torch::Tensor();
   bool anom = ref.defined();
@@ -349,23 +352,44 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
   int ncloud = thermo ? static_cast<int>(thermo->cloud_ids().size()) : 0;
   int ny = thermo_species_rows(thermo);
 
+  // dynamics.perturbation: the species rows are departures too; KE, UT->I
+  // and the species repairs read totals formed in FP64 (lane 3, 3.4)
+  bool dep = !totals && ny > 0 && phydro->species_departures(cons);
+  // (in the stored dtype under the FP32 perturbation form, else FP64)
+  auto with_species = [&] {
+    auto t = phydro->fp32_perturbation()
+                 ? cons.clone()
+                 : cons.to(torch::kFloat64, /*non_blocking=*/false,
+                           /*copy=*/true);
+    t.narrow(0, ICY, ny).add_(phydro->species_ref_as(t));
+    return t;
+  };
+  torch::Tensor tot;  // the one totals clone under departures, per call
   if (nvar() > IPR) {
-    auto ke = cons_kinetic_energy_(cons, dry_total(cons), ny);
+    auto cons_r = dep ? (tot = with_species()) : cons;
+    auto ke = cons_kinetic_energy_(cons_r, dry_total(cons_r), ny);
     auto min_temp = options->temperature_floor() * torch::ones_like(ke);
     // UT->I reads the dry density: hand it the total
-    auto cons_t = cons;
+    auto cons_t = cons_r;
     if (anom) {
-      cons_t = float_anomaly ? cons.to(torch::kFloat64) : cons.clone();
+      cons_t = dep             ? cons_r
+               : float_anomaly ? cons.to(torch::kFloat64)
+                               : cons.clone();
       cons_t[IDN].add_(ref[0]);
     }
     auto min_ie = compute("UT->I", {cons_t, min_temp});
     floor_row_(cons[IPR], ke + min_ie, anom ? ref[1] : torch::Tensor(),
                float_anomaly);
+    // the repairs reuse the clone: its rows before ICY back to cons (exact)
+    if (dep) tot.narrow(0, 0, ICY).copy_(cons.narrow(0, 0, ICY));
   }
   if (mark) status.mark(0, dens_energy().ne(before).any());
 
   if (options->thermo() && ny > 0) {
-    auto species = [&] { return cons.index(interior).narrow(0, ICY, ny); };
+    // the repairs run on totals: the rows themselves, or an FP64 copy
+    auto cs = dep ? (tot.defined() ? tot : with_species()) : cons;
+    auto old = dep ? cs.narrow(0, ICY, ny).clone() : torch::Tensor();
+    auto species = [&] { return cs.index(interior).narrow(0, ICY, ny); };
     auto species_before = mark ? species().clone() : torch::Tensor();
 
     // A negative condensate value means the tracer flux over-drained the cell;
@@ -381,7 +405,7 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     bool parentless = false;
     for (int j = 0; j < ncloud; ++j) {
       int slot = ICY + nvapor + j;
-      auto c = cons[slot];
+      auto c = cs[slot];
       auto const& parents = cloud_parent_cache_[j];
       if (parents.empty()) {
         // Clouds not produced by nucleation have no parent-vapor metadata;
@@ -392,22 +416,19 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
 
       auto deficit = c.clamp_max(0.);
       for (auto const& [parent_slot, mass_fraction] : parents) {
-        cons[parent_slot] += deficit * mass_fraction;
+        cs[parent_slot] += deficit * mass_fraction;
       }
       c.clamp_min_(0.);  // condensate to exactly zero
     }
 
     // cell volumes, so a column repair conserves mass, not density (#241)
-    auto vol = pcoord->cell_volume()
-                   .to(cons.options())
-                   .unsqueeze(0)
-                   .contiguous()
-                   .index(interior);
+    auto vol =
+        pcoord->cell_volume_as(cs).unsqueeze(0).contiguous().index(interior);
 
     auto eb = pmb->eb_geometry();
     auto lower_face = eb ? eb->face_fraction[0]
-                               .narrow(-1, 0, cons.size(-1))
-                               .to(cons.options())
+                               .narrow(-1, 0, cs.size(-1))
+                               .to(cs.options())
                                .unsqueeze(0)
                                .contiguous()
                                .index(interior)
@@ -417,7 +438,7 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     auto repair_column = [&](torch::Tensor field, bool require_success) {
       int count = field.size(0);
       auto major =
-          dry_total(cons).to(field.options()).unsqueeze(0).index(interior);
+          dry_total(cs).to(field.options()).unsqueeze(0).index(interior);
       auto layout = pmb->get_layout();
       bool split =
           count > 0 && whole_column && layout && layout->options->nb(1) > 1;
@@ -444,9 +465,9 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
       auto iter = config.build();
       // deferred: the count waits for check_redo (on CUDA, on the device)
       bool defer = require_success && defer_vapor_check_;
-      auto sink = defer ? status.flag(EfStatus::kVaporFail, cons, torch::kInt)
+      auto sink = defer ? status.flag(EfStatus::kVaporFail, cs, torch::kInt)
                         : torch::Tensor();
-      int err = at::native::call_fix_vapor(cons.device().type(), iter,
+      int err = at::native::call_fix_vapor(cs.device().type(), iter,
                                            require_success, sink);
       if (defer && err > 0) sink += err;  // the CPU returns it
       TORCH_CHECK(!require_success || defer || err == 0,
@@ -460,20 +481,27 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     };
 
     if (parentless) {
-      repair_column(cons.index(interior).narrow(0, ICY + nvapor, ncloud),
-                    false);
-      cons.narrow(0, ICY + nvapor, ncloud).clamp_min_(0.);
+      repair_column(cs.index(interior).narrow(0, ICY + nvapor, ncloud), false);
+      cs.narrow(0, ICY + nvapor, ncloud).clamp_min_(0.);
     }
-    repair_column(cons.index(interior).narrow(0, ICY, nvapor), true);
+    repair_column(cs.index(interior).narrow(0, ICY, nvapor), true);
     // mark on the deficit the repair covered, not on how far it moved the
     // donors: a deficit below kSpeciesRepairMarkUlp of the cell's total gas
     // density is repaired without a redo; kinetics leaves ~1e-304 in a
     // cloud-free cell that no smaller dt removes (#256)
     if (mark) {
-      auto rho = dry_total(cons).unsqueeze(0).index(interior)[0] +
-                 species_before.sum(0);
+      auto rho =
+          dry_total(cs).unsqueeze(0).index(interior)[0] + species_before.sum(0);
       auto tol = species_repair_mark(cons.scalar_type()) * rho.abs();
       status.mark(0, (species_before < -tol).any());
+    }
+    if (dep) {  // write back only the cells a repair changed, cast once
+      auto rows = cons.narrow(0, ICY, ny), now = cs.narrow(0, ICY, ny);
+      auto moved =
+          rows.scalar_type() == now.scalar_type()
+              ? rows + (now - old)
+              : (rows.to(torch::kFloat64) + (now - old)).to(rows.scalar_type());
+      rows.copy_(torch::where(now.ne(old), moved, rows));
     }
   }
 }

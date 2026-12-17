@@ -51,7 +51,9 @@ void OutputType::loadDiagOutputData(MeshBlockImpl* pmb, Variables const& vars) {
   auto modules = pmb->named_modules(std::string(), /*include_self=*/false);
   if (ContainVariable("thermo") && pmb->phydro->options->eos()->thermo() &&
       modules.contains("hydro.eos.thermo")) {
-    auto const& w = vars.at("hydro_w");
+    // kintera's tables are FP64: an FP32 perturbation state is read in FP64
+    // here, an output outside the stages (an FP64 state is not copied)
+    auto w = vars.at("hydro_w").to(torch::kFloat64);
 
     auto m = modules["hydro.eos.thermo"];
     auto thermo_y = std::dynamic_pointer_cast<kintera::ThermoYImpl>(m);
@@ -197,7 +199,7 @@ void OutputType::loadDiagOutputData(MeshBlockImpl* pmb, Variables const& vars) {
   // vapor and cloud paths
   auto vol = pcoord->cell_volume();
   if (ContainVariable("path")) {
-    auto const& u = vars.at("hydro_u");
+    auto u = pmb->phydro->total_u(vars.at("hydro_u"));
     auto area = pcoord->face_area1();
     auto ny = peos->nvar() - ICY;
     int il = pcoord->il();

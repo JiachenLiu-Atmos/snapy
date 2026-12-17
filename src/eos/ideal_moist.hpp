@@ -1,6 +1,8 @@
 #pragma once
 
 // snap
+#include <snap/utils/tensor_cast_cache.hpp>
+
 #include "moist_base.hpp"
 
 namespace snap {
@@ -76,6 +78,14 @@ class IdealMoistImpl final : public torch::nn::Cloneable<IdealMoistImpl>,
   mutable torch::Tensor split_cv_, split_offset_, split_gas_;
   mutable std::vector<double> split_mu_, split_cref_, split_uref_;
   mutable int split_ngas_ = -1, split_ncloud_ = -1;
+  //! lane 3: under the FP32 perturbation form the coefficient buffers are
+  //! read in the stored dtype, cast once (no FP64 inside a stage)
+  mutable TensorCastCache u0_cast_, cv_cast_, mu_cast_;
+  bool fp32_rows_(torch::Tensor const& like) const;
+  //! `c` in `like`'s dtype and device: cast once under fp32_rows_, else
+  //! c.to(like.options()) as before
+  torch::Tensor as_(torch::Tensor const& c, TensorCastCache& cache,
+                    torch::Tensor const& like) const;
   //! \brief Convert conserved variables to primitive variables.
   /*
    * \param[in] cons  conserved variables
