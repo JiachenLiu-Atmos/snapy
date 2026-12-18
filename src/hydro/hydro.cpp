@@ -14,6 +14,7 @@
 #include <snap/mesh/meshblock.hpp>
 #include <snap/utils/log.hpp>
 
+#include "../eos/ideal_moist.hpp"
 #include "gravity_work_radial.hpp"
 #include "hydro.hpp"
 #include "hydro_dispatch.hpp"
@@ -136,10 +137,23 @@ void HydroImpl::reset() {
                 "it needs the lmars or hllc riemann solver");
     TORCH_CHECK(options->conversion_order() == 2, why,
                 "conversion-order 4 is not covered");
-    TORCH_CHECK(!pmb->pcoord || pmb->pcoord->options->type() == "cartesian",
-                why,
-                "lane 1 covers Cartesian grids only; radial columns "
-                "are lane 5");
+    auto const geom = pmb->pcoord ? pmb->pcoord->options->type() : "cartesian";
+    TORCH_CHECK(geom == "cartesian" || geom == "gnomonic-equiangle", why,
+                "it covers Cartesian grids and the gnomonic-equiangle cubed "
+                "sphere only, got '",
+                geom, "'");
+    if (geom == "gnomonic-equiangle") {  // lane 5 (#436, #419 L5.5)
+      TORCH_CHECK(pmb->options->layout()->is_cubed_sphere(), why,
+                  "gnomonic-equiangle needs the cubed-sphere layout, got '",
+                  pmb->options->layout()->type(), "'");
+      TORCH_CHECK(pmb->pcoord->options->nx1() > 1, why,
+                  "every block needs nx1 > 1 on the sphere (the radial "
+                  "face-pressure form), got nx1 = 1 in this block");
+      TORCH_CHECK(options->conserve_axial_momentum() == "off", why,
+                  "conserve-axial-momentum ",
+                  options->conserve_axial_momentum(),
+                  " is not covered on the sphere (#400, CANOE-84); set off");
+    }
     TORCH_CHECK(
         options->grav() && options->grav()->grav1() < 0. &&
             options->grav()->grav2() == 0. && options->grav()->grav3() == 0.,
@@ -270,6 +284,27 @@ void HydroImpl::reset() {
 
   _div = register_buffer("D",
                          torch::zeros({nvar, nc3, nc2, nc1}, torch::kFloat64));
+
+  // lane 2 (b), CANOE-136: the energy split on the dry FP32 split path
+  // (energy_split()); U1/U2/U3 are the kernels' u_eff rows, FP64
+  auto* moist = dynamic_cast<IdealMoistImpl*>(peos.get());
+  auto layout = pmb->options->layout();
+  _energy_split = fp32_perturbation() && moist && nvar == ICY &&
+                  priemann->kind == RiemannKind::hllc &&
+                  !(layout && layout->is_cubed_sphere());
+  _ueff1 = _ueff2 = _ueff3 = torch::Tensor();
+  _eref_factor = 0.;
+  if (_energy_split) {
+    double g = moist->gammad_(moist->pthermo->options->cref_R()[0]);
+    _eref_factor = g / (g - 1.);
+    auto face = [&](int n) {
+      return n > 1 ? torch::zeros({nc3, nc2, nc1}, torch::kFloat64)
+                   : torch::Tensor();
+    };
+    _ueff1 = register_buffer("U1", face(nc1));
+    _ueff2 = register_buffer("U2", face(nc2));
+    _ueff3 = register_buffer("U3", face(nc3));
+  }
 
   // the positivity meters live in the block's EfStatus; the buffers are the
   // same tensors, so they keep their names and move with Module::to

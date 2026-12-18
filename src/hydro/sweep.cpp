@@ -321,16 +321,21 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
                    torch::Tensor flux, torch::Tensor face_pressure,
                    torch::Tensor& background,
                    IdealMoistPerturbations const* perturb,
-                   torch::Tensor central) {
+                   torch::Tensor central, torch::Tensor u_eff,
+                   torch::Tensor face_departure) {
   // the solve's events (C5): hllc's clamped contact pressure, roe's LLF
   auto post_events = [&] {
     post_riemann_events(*hydro.priemann, hydro.flux_register().monitor());
   };
   if (auto g = hydro.pmb->eb_geometry(); g && g->panel >= 0) {
+    TORCH_CHECK(!u_eff.defined(),
+                "the energy split is not on the cubed-sphere panel path");
     sphere_riemann(hydro, lr, dim, flux, face_pressure, central);
     post_events();
     return;
   }
+  TORCH_CHECK(!u_eff.defined() || perturb,
+              "the energy split is a split-path solve");
   if (!perturb) {
     hydro.priemann->forward(lr[ILT], lr[IRT], dim, flux, face_pressure,
                             central);
@@ -357,9 +362,11 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
   }
   if (hydro.fp32()) lr = lr.to(torch::kFloat32);
   hydro.priemann->forward_perturbations(lr[ILT], lr[IRT], dim, flux, background,
-                                        face_pressure, central);
+                                        face_pressure, central, u_eff);
   post_events();
-  // Public face pressure and all implicit/energy consumers keep TOTALS.
+  // Public face pressure and all implicit/energy consumers keep TOTALS; the
+  // sphere's radial metric reads the departure itself (lane 5, L5.3)
+  if (face_departure.defined()) face_departure.copy_(face_pressure);
   if (face_pressure.defined() && face_pressure.numel())
     face_pressure += background;
 }
@@ -375,9 +382,10 @@ void solve_faces(HydroImpl& hydro, FaceDir const& dir,
   int d = 4 - dir.dim;
   auto& reg = hydro.flux_register();
   // riemann.central@d, kept for A until the next stage (R-2, C5)
-  riemann_solve(
-      hydro, wlr, dir.dim, reg.slot(d, "riemann"), torch::Tensor(), background,
-      perturb, central ? reg.part_slot(d, "riemann.central") : torch::Tensor());
+  riemann_solve(hydro, wlr, dir.dim, reg.slot(d, "riemann"), torch::Tensor(),
+                background, perturb,
+                central ? reg.part_slot(d, "riemann.central") : torch::Tensor(),
+                hydro.energy_split() ? hydro.u_eff(dir.dim) : torch::Tensor());
   reg.post_slot(d, "riemann");
 }
 

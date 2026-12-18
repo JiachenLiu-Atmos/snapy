@@ -20,8 +20,9 @@ struct CoordinateOptionsImpl;
 //! The static reference of `dynamics.perturbation` (CANOE-77): a bubble-free
 //! 1-D hydrostatic column, given by the deck's `dynamics/reference-column`
 //! or set by a problem setup on the same options (an environment column).
-//! Profiles are piecewise linear in height and held constant past the ends;
-//! no height means a constant profile.
+//! The T or theta profile is the natural cubic spline through the table
+//! (piecewise linear with two heights), mass fractions are piecewise linear;
+//! all are held constant past the ends, and no height means a constant.
 struct ReferenceColumnOptionsImpl {
   static std::shared_ptr<ReferenceColumnOptionsImpl> from_yaml(
       YAML::Node const& node);
@@ -42,7 +43,7 @@ using ReferenceColumnOptions = std::shared_ptr<ReferenceColumnOptionsImpl>;
 //! The column on n cells (n + 1 faces), all FP64
 struct ReferenceColumn {
   torch::Tensor rho_c;   //!< (n) total density at cells
-  torch::Tensor pres_c;  //!< (n) pressure at cells, mean of the two faces
+  torch::Tensor pres_c;  //!< (n) pressure at the cell centres
   torch::Tensor temp_c;  //!< (n) temperature at cells
   torch::Tensor yfrac;   //!< (ny, n) species mass fractions at cells
   torch::Tensor pres_f;  //!< (n + 1) pressure at faces
@@ -54,9 +55,9 @@ using ColumnThermo = std::function<double(std::vector<double> const&)>;
 
 //! Build the column on the faces x1f (FP64, ghosts included) with the
 //! pressure `opts->pressure` at face k0 (the global x1min face) and gravity
-//! grav1 (< 0, along x1). Each cell: rho_c from p_c = (p_lo + p_hi) / 2 and
-//! the profile; faces from p_hi - p_lo = grav1 rho_c dz (C1), solved by
-//! fixed-point iteration so that C1 holds to the rounding of one product.
+//! grav1 (< 0, along x1): the exact solution of dp/dz = grav1 rho of the
+//! profile, integrated to rounding, as point values at the faces and the
+//! cell centres; rho_c and T_c are the profile's at the centre's p_c.
 //! `species` lists the names of the species rows in order.
 ReferenceColumn build_reference_column(ReferenceColumnOptions const& opts,
                                        torch::Tensor const& x1f, int k0,

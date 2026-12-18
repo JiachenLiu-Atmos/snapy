@@ -496,6 +496,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   torch::Tensor rho_grav = torch::zeros_like(w[IDN]);
   torch::Tensor rho_grav_delta;
   torch::Tensor pressure_base1, pressure_base1_before_seam;
+  // lane 5 (L5.3): the sphere keeps the x1 face pressure departure p'* in
+  // its own array for the radial metric, never re-formed from totals
+  bool const sphere_pert = options->perturbation() && pmb->pcoord &&
+                           pmb->pcoord->options->type() == "gnomonic-equiangle";
+  torch::Tensor face_dp1;
   torch::Tensor pressure_base2, pressure_base3;
   torch::Tensor background_force1;
   auto face_gradient = [&](torch::Tensor const& p, int dim) {
@@ -584,10 +589,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     torch::Tensor wtmp;
     if (options->perturbation()) {
       // static column (CANOE-77/82): reconstruct rho', u and p' with no
-      // scan; x1 ghosts at a reflecting wall take rho' by even parity and
-      // p' by even parity of its non-hydrostatic part: p' about the static
-      // column also carries the weight of rho' (dp'/dz = g rho'), which an
-      // even mirror would drop at the wall
+      // scan; x1 ghosts at a reflecting wall continue rho' linearly and p'
+      // hydrostatically (dp'/dz = g rho'): the departures of a stratified
+      // state are not even about the wall
       auto wp = wx1.clone();
       wp[IDN] = perturb.density_delta, wp[IPR] = perturb.pressure_delta;
       int il = pmb->pcoord->il(), iu = pmb->pcoord->iu();
@@ -603,22 +607,21 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
           continue;
         int s = f ? 1 : -1;  // toward the ghosts
         auto at = [&](int row, int i) { return wp[row].select(-1, i); };
-        // q: the hydrostatic pressure of rho' from the mirror's far end
-        std::vector<torch::Tensor> q(2 * ng);
-        int i0 = f ? iu - ng + 1 : il + ng - 1;  // q = 0 there
-        for (int k = 1; k <= ng; ++k)
-          at(IDN, f ? iu + k : il - k)
-              .copy_(at(IDN, f ? iu + 1 - k : il + k - 1));
-        q[0] = torch::zeros_like(at(IDN, i0));
-        double gs = g1 * 0.5 * s;  // z[i] - z[h] = s dz[max(i, h)]
-        for (int j = 1; j < 2 * ng; ++j) {
-          int i = i0 + s * j, h = i - s;
-          q[j] = q[j - 1] + gs * (at(IDN, i) + at(IDN, h)) * dz[std::max(i, h)];
-        }
+        // rho' continues linearly from the last two cells (an even mirror
+        // would force its vertical gradient to zero at the wall)
+        int b0 = f ? iu : il, b1 = f ? iu - 1 : il + 1;
         for (int k = 1; k <= ng; ++k) {
-          int gi = ng - 1 + k, mi = ng - k;  // indices into q
-          at(IPR, f ? iu + k : il - k)
-              .copy_(at(IPR, f ? iu + 1 - k : il + k - 1) + q[gi] - q[mi]);
+          double kk = k;
+          at(IDN, f ? iu + k : il - k)
+              .copy_(at(IDN, b0) + kk * (at(IDN, b0) - at(IDN, b1)));
+        }
+        // p' follows hydrostatically from the wall cell through the ghosts,
+        // dp'/dz = grav1 rho' (trapezoid)
+        double gs = g1 * 0.5 * s;  // z[i] - z[h] = s dz[max(i, h)]
+        for (int k = 1; k <= ng; ++k) {
+          int gk = f ? iu + k : il - k, gp = f ? iu + k - 1 : il - k + 1;
+          at(IPR, gk).copy_(at(IPR, gp) + gs * (at(IDN, gk) + at(IDN, gp)) *
+                                              dz[std::max(gk, gp)]);
         }
       }
       wtmp = precon1->forward(wp, DIM1, /*floor=*/false);
@@ -717,8 +720,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
       auto face_pressure1 = options->eos()->type() == "shallow-water"
                                 ? torch::Tensor()
                                 : _face_pressure1;
+      if (sphere_pert && face_pressure1.defined() && face_pressure1.numel())
+        face_dp1 = torch::empty_like(face_pressure1);
       riemann_solve(*this, wlr1, DIM1, freg.slot(1, "riemann"), face_pressure1,
-                    pressure_base1, split);
+                    pressure_base1, split, torch::Tensor(),
+                    energy_split() ? _ueff1 : torch::Tensor(), face_dp1);
       freg.post_slot(1, "riemann");
       report_time("Flux-x1");
     }
@@ -767,6 +773,8 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
             rows.push_back(_face_pressure1.select(-1, face).unsqueeze(0));
           if (pressure_base1.defined())
             rows.push_back(pressure_base1.select(-1, face).unsqueeze(0));
+          if (face_dp1.defined())
+            rows.push_back(face_dp1.select(-1, face).unsqueeze(0));
           return torch::cat(rows, 0);
         };
         torch::Tensor up_mine, dn_mine;
@@ -790,6 +798,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
           if (pressure_base1.defined())
             pressure_base1.select(-1, face).copy_(0.5 *
                                                   (mine[row] + theirs[row]));
+          if (pressure_base1.defined()) ++row;
+          if (face_dp1.defined())  // the departures average on their own
+            face_dp1.select(-1, face).copy_(0.5 * (mine[row] + theirs[row]));
         };
         if (above >= 0) companions(iu + 1, up_mine, from_above);
         if (below >= 0) companions(il, dn_mine, from_below);
@@ -1136,10 +1147,16 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   auto sphere_split =
       split_flux ? dynamic_cast<GnomonicEquiangleImpl*>(pmb->pcoord.get())
                  : nullptr;
-  auto divergence = [&](torch::Tensor const& prim) {
+  // dp: the cell pressure departure the sphere's lateral metric reads
+  auto divergence = [&](torch::Tensor const& prim,
+                        torch::Tensor const& dp = torch::Tensor()) {
     if (!sphere_split)
       return pmb->pcoord->forward(prim, _flux1, _flux2, _flux3,
                                   _face_pressure1);
+    if (sphere_pert)
+      return sphere_split->forward_perturbation(
+          prim, _flux1, _flux2, _flux3, face_dp1,
+          dp.defined() ? dp : perturb.pressure_delta);
     // The radial gradient of the background is already booked as a force.
     auto p1 = pressure_base1.defined() ? _face_pressure1 - pressure_base1
                                        : _face_pressure1;
@@ -1152,14 +1169,26 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     _div.set_data(divergence(w));
   } else {
     int n1 = w.size(-1);
-    auto dsh = pmb->pcoord->face_centroid_shift_x1()
-                   .to(w.device(), w.scalar_type())
-                   .narrow(0, 1, n1 - 2);
     auto x1v = pmb->pcoord->x1v_as(w);
-    auto wsrc = w.clone();
-    wsrc[IPR].narrow(-1, 1, n1 - 2) -=
-        dsh * d1_pressure(w[IPR], x1v, pmb->pcoord->il(), pmb->pcoord->iu());
-    auto div = divergence(wsrc);
+    torch::Tensor wsrc, dpsrc;
+    if (sphere_pert) {
+      // lane 5: the lateral faces carry p', so the shift is of p' alone
+      auto dsh = dsh_cast_.get(pmb->pcoord->face_centroid_shift_x1(), w)
+                     .narrow(0, 1, n1 - 2);
+      wsrc = w;
+      dpsrc = perturb.pressure_delta.clone();
+      dpsrc.narrow(-1, 1, n1 - 2) -=
+          dsh * d1_pressure(perturb.pressure_delta, x1v, pmb->pcoord->il(),
+                            pmb->pcoord->iu());
+    } else {
+      auto dsh = pmb->pcoord->face_centroid_shift_x1()
+                     .to(w.device(), w.scalar_type())
+                     .narrow(0, 1, n1 - 2);
+      wsrc = w.clone();
+      wsrc[IPR].narrow(-1, 1, n1 - 2) -=
+          dsh * d1_pressure(w[IPR], x1v, pmb->pcoord->il(), pmb->pcoord->iu());
+    }
+    auto div = divergence(wsrc, dpsrc);
     // a resolved direction whose faces are NOT corrected keeps the plain p
     if ((any2 && !cov2) || (any3 && !cov3)) {
       auto plain = divergence(w);
@@ -1168,6 +1197,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     }
     _div.set_data(div);
   }
+  // lane 2 (b), CANOE-136: the reference share of the energy flux,
+  // (E_ref + p_ref) u_eff, its divergence in FP64, folded into the FP32
+  // energy row: the one cross-dtype op of an FP32 perturbation stage
+  // (test_perturbation_no_cast.py admits it by name)
+  if (energy_split()) _div[IPR].add_(energy_reference_divergence(off));
   // axial angular momentum in flux form (#314): the rotation component of the
   // momentum rows from the same face fluxes, so it telescopes across faces
   bool aam = axial_flux_form();
@@ -1391,7 +1425,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
         pmb->pcoord->x1_face_difference(vertical_mass_flux1, area1) /
         volume.slice(-1, is, ie);
     torch::Tensor face_gravity_work;
-    if (pmb->pcoord->options->type() == "cartesian") {
+    // lane 5 (L5.2 energy): under the key the sphere books the face-mass
+    // work with A1 F too; key-off non-Cartesian grids keep the potential flux
+    if (pmb->pcoord->options->type() == "cartesian" || sphere_pert) {
       auto face_mass = area1.narrow(-1, 0, vertical_mass_flux1.size(-1)) *
                        vertical_mass_flux1;
       face_gravity_work = dt * gravity_work_from_face_mass(
@@ -1551,6 +1587,33 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   }
 
   return du;
+}
+
+torch::Tensor HydroImpl::energy_reference_divergence(bool const off[3]) const {
+  TORCH_CHECK(_energy_split,
+              "[Hydro] energy_reference_divergence needs the "
+              "energy split");
+  // E_ref + p_ref = gamma/(gamma - 1) p0 at the face: the x1 faces take the
+  // face column, the x2/x3 faces the cell column (both sides of such a face
+  // sit at one level); the FP64 masters, so no cast and no FP32 product
+  int n1 = _div.size(-1);
+  auto faces = column_faces().narrow(0, 0, n1).view({1, 1, 1, -1});
+  auto cells = column_cells()[1].view({1, 1, 1, -1});
+  // a prescribed face (a reflecting wall: the register zeroes the booked
+  // row) carries no reference share either: u_eff takes the energy row's
+  // prescription first
+  for (int d = 1; d <= 3; ++d) {
+    auto const& u = d == 1 ? _ueff1 : d == 2 ? _ueff2 : _ueff3;
+    if (u.defined() && !off[d - 1]) freg.prescribe_face_row(d, u, IPR);
+  }
+  torch::Tensor f1, f2, f3;
+  if (_ueff1.defined() && !off[0])
+    f1 = _eref_factor * faces * _ueff1.unsqueeze(0);
+  if (_ueff2.defined() && !off[1])
+    f2 = _eref_factor * cells * _ueff2.unsqueeze(0);
+  if (_ueff3.defined() && !off[2])
+    f3 = _eref_factor * cells * _ueff3.unsqueeze(0);
+  return pmb->pcoord->wide_divergence(f1, f2, f3)[0];
 }
 
 }  // namespace snap

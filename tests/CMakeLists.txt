@@ -643,7 +643,12 @@ snapy_add_python_test(test_fp32_compute_1000 SCRIPT test_fp32_compute.py
 snapy_add_python_test(test_fp32_jupiter TIMEOUT 600 LABELS "python;hydro;fp32-acceptance")
 snapy_add_python_test(test_perturbation_flux_split TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 # lane 2: an FP32 perturbation step performs no dtype conversion (CUDA probe)
+# lane 5: the key-on JW06 C24 state starts as balanced as the key-off one (t = 0 radial tendency)
+snapy_add_python_test(test_pert_jw06_balance TIMEOUT 600 LABELS "python;hydro;perturbation;lane5")
 snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
+# the probe needs a CUDA build and a visible device; without one it ends with
+# tests/cuda_build.py's SKIP_RETURN_CODE, which ctest then reports as skipped
+set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
 # lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
@@ -655,6 +660,11 @@ snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
+# lane 5 (#436): the perturbation form on the cubed sphere, one case per promise
+foreach(case admission reference rest seam x1face cache gravity_work total_sources graph)
+  snapy_add_python_test(test_pert_sphere_${case} SCRIPT test_pert_sphere.py
+    ARGS --case ${case} TIMEOUT 900 LABELS "python;hydro;perturbation;lane5")
+endforeach()
 snapy_add_python_test(test_conversion_order TIMEOUT 600 LABELS "python;hydro")
 # conversion-order 4: fourth order in the two cells at a 1.5x x1 width jump
 snapy_add_python_test(test_conversion_width_jump TIMEOUT 300 LABELS "python;hydro")

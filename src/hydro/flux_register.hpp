@@ -247,6 +247,12 @@ class FluxRegister {
   void set_wall_batch(std::shared_ptr<WallBatch> batch) {
     _wall_batch = std::move(batch);
   }
+  //! the dtype this register books amounts in for a tensor like t: wide,
+  //! or t's own under the FP32 perturbation mode (a pusher into the wall
+  //! batch uses it, so the batch keeps one buffer dtype)
+  torch::Dtype booking_dtype(torch::Tensor const& t) const {
+    return book_dtype(t);
+  }
   //! allocate T_d for the active directions (dims 1, 2, 3 are x1, x2, x3),
   //! shape {nvar, nc3, nc2, nc1}, dtype kFlux, zero; mark the step fields of
   //! req.step_field
@@ -317,6 +323,12 @@ class FluxRegister {
     return _kept[dim - 1];
   }
   //! S: mask bool [nvar, faces...] and value [nvar, faces...], held as given
+  //! zero one face field (shaped like total(dim) without the row axis, any
+  //! dtype) on the faces where `row` is prescribed: the wall planes whose
+  //! free rows exclude it, or the mask's row. Lane 2 (b): the energy split's
+  //! u_eff takes the energy row's prescription, so the reference share of
+  //! the energy flux vanishes on a prescribed face as the booked row does
+  void prescribe_face_row(int dim, torch::Tensor const& face, int row) const;
   void set_prescribed(int dim, torch::Tensor const& mask,
                       torch::Tensor const& value);
   //! V3 E: S's prescription without a solid. The face planes `planes`

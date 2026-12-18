@@ -624,6 +624,49 @@ torch::Tensor GnomonicEquiangleImpl::forward_split(
   return div;
 }
 
+torch::Tensor GnomonicEquiangleImpl::forward_perturbation(
+    torch::Tensor prim, torch::Tensor flux1, torch::Tensor flux2,
+    torch::Tensor flux3, torch::Tensor const& dp_face1,
+    torch::Tensor const& dp_cell) {
+  auto div = CoordinateImpl::forward(prim, flux1, flux2, flux3);
+  auto const& like = div;
+  int si = il(), ei = iu() + 1;
+  // FP64 products, then one cast each (L5.4)
+  auto sine2 = sine2_cast_.get(
+      cached_geometry_(_sine2_cache, [&] { return sine_cell_kj.square(); }),
+      like);
+  auto a1hi = a1hi_cast_.get(
+      cached_geometry_(_a1hi_cache,
+                       [&] {
+                         return CoordinateImpl::face_area1(si + 1, ei + 1) /
+                                cell_volume().slice(-1, si, ei);
+                       }),
+      like);
+  auto a1lo = a1lo_cast_.get(
+      cached_geometry_(_a1lo_cache,
+                       [&] {
+                         return CoordinateImpl::face_area1(si, ei) /
+                                cell_volume().slice(-1, si, ei);
+                       }),
+      like);
+  auto cosine = cosine_cell_kj_as(like);
+  auto radius = x1v_as(like).unsqueeze(0).unsqueeze(1);
+  auto rho = prim[IDN], v2 = prim[IVY], v3 = prim[IVZ];
+  auto v_2 = v2 + v3 * cosine, v_3 = v3 + v2 * cosine;
+  // radial: centrifugal on totals; the face-form pressure metric on p'*
+  auto src1 = rho * (v2 * v_2 + v3 * v_3) / radius;
+  auto hi = dp_face1.slice(-1, si + 1, ei + 1), lo = dp_face1.slice(-1, si, ei);
+  src1.slice(-1, si, ei) +=
+      a1hi * hi - a1lo * lo - (hi - lo) / dx1f_as(like).slice(0, si, ei);
+  div[IVX] -= src1;
+  // lateral: p'_c and the kinetic metric on totals
+  div[IVY] -=
+      xov_cast_.get(x_ov_rD_kji, like) * (dp_cell + rho * v3 * v3 * sine2);
+  div[IVZ] -=
+      yov_cast_.get(y_ov_rC_kji, like) * (dp_cell + rho * v2 * v2 * sine2);
+  return div;
+}
+
 void GnomonicEquiangleImpl::x1_mass_source_(torch::Tensor du,
                                             torch::Tensor const& prim,
                                             torch::Tensor const& m1,
@@ -631,8 +674,9 @@ void GnomonicEquiangleImpl::x1_mass_source_(torch::Tensor du,
   // du[v_i] -= dt m1 v_i / r with the covariant v_2 = v2 + c v3, v_3 = v3 + c
   // v2. (-dt m1 / r) first, as addcmul_(mr, v, -dt) forms (-dt mr) v: the
   // same bits with a host dt, and a device dt (V3 B3) is read on the device
-  auto c = cosine_cell_kj;
-  auto mdt = (-dt) * (m1 / x1v.unsqueeze(0).unsqueeze(1));
+  // the grid in du's dtype (the masters themselves when du is FP64)
+  auto c = cosine_cell_kj_as(du);
+  auto mdt = (-dt) * (m1 / x1v_as(du).unsqueeze(0).unsqueeze(1));
   du[IVY].addcmul_(mdt, torch::addcmul(prim[IVY], prim[IVZ], c));
   du[IVZ].addcmul_(mdt, torch::addcmul(prim[IVZ], prim[IVY], c));
 }

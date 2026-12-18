@@ -450,7 +450,8 @@ void MeshBlockImpl::build_reference_column(torch::Tensor const &hydro_w) {
                 rel, " of the cell density, above kintera's bound ",
                 kintera::ThermoYImpl::kReferenceIncrementBound);
   }
-  // CANOE-82 A1: how far the stored p_c is from the mean of its faces
+  // CANOE-82 A1: how far the stored p_c is from the mean of its faces (the
+  // centre's point value: O(dz^2) of the column's curvature)
   auto mean = 0.5 * (col.pres_f.narrow(0, 0, n) + col.pres_f.narrow(0, 1, n));
   SINFO(MeshBlock)
       << "reference column: max |p_c - face mean| / p_c = "

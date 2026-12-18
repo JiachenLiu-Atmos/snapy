@@ -119,9 +119,11 @@ struct Restart {
 };
 }  // namespace
 
-// (1) C1 to 2 ulp of p, up and down from the bottom face, uniform (false)
-// and stretched (true); theta comes back from T and p_c; p_c is the mean of
-// its faces
+// (1) the column is the exact hydrostatic solution of its profile at the
+// faces and the cell centres, up and down from the bottom face, uniform
+// (false) and stretched (true): theta linear in z on [0, 6.4 km] and held
+// past the ends gives p^kappa = p0^kappa (1 + kappa g F(z) / Rd) with
+// F = int dz / theta in closed form; theta comes back from T and p_c
 class Hydrostatic : public testing::TestWithParam<bool> {};
 
 TEST_P(Hydrostatic, to_round_off) {
@@ -130,21 +132,33 @@ TEST_P(Hydrostatic, to_round_off) {
                         : torch::linspace(-400., 6800., 73, torch::kFloat64);
   auto c = dry(x1f, 4);
   int n = c.rho_c.size(0);
-  auto lo = c.pres_f.narrow(0, 0, n), hi = c.pres_f.narrow(0, 1, n);
-  auto dz = x1f.narrow(0, 1, n) - x1f.narrow(0, 0, n);
-  auto ulps = ((hi - lo) + 9.8 * c.rho_c * dz).abs() /
-              (torch::maximum(lo, hi) * std::numeric_limits<double>::epsilon());
-  std::printf("C1 residual: max %.2f ulp of p\n", ulps.max().item<double>());
-  EXPECT_LE(ulps.max().item<double>(), 2.);
-  EXPECT_EQ(c.pres_f[4].item<double>(), 1.e5);
-  std::printf(
-      "dry: max |p_c - face mean| / p_c = %.3e\n",
-      ((c.pres_c - 0.5 * (lo + hi)).abs() / c.pres_c).max().item<double>());
-  EXPECT_TRUE(torch::equal(c.pres_c, 0.5 * (lo + hi)));
+  auto exact = [](torch::Tensor z) {
+    double s = 12. / 6.4e3;
+    auto mid = torch::log((300. + s * z.clamp(0., 6.4e3)) / 300.) / s;
+    auto F =
+        mid + (z.clamp_max(0.) / 300.) + ((z - 6.4e3).clamp_min(0.) / 312.);
+    return 1.e5 * torch::pow(1. - kKappa * 9.8 * F / kRd, 1. / kKappa);
+  };
   auto zc = 0.5 * (x1f.narrow(0, 0, n) + x1f.narrow(0, 1, n));
+  double ef = ((c.pres_f - exact(x1f)).abs() / exact(x1f)).max().item<double>();
+  double ec = ((c.pres_c - exact(zc)).abs() / exact(zc)).max().item<double>();
+  std::printf("p vs the closed form: faces %.2e, centres %.2e (relative)\n", ef,
+              ec);
+  EXPECT_LE(ef, 1.e-14);
+  EXPECT_LE(ec, 1.e-14);
+  EXPECT_EQ(c.pres_f[4].item<double>(), 1.e5);
   auto want = 300. + 12. * (zc / 6.4e3).clamp(0., 1.);
   auto theta = c.temp_c * torch::pow(1.e5 / c.pres_c, kKappa);
   EXPECT_LE(((theta - want).abs() / want).max().item<double>(), 1.e-13);
+  // rho_c is the point value: the cell's face drop is the midpoint rule's,
+  // dz^2/24 of rho'' off (recorded, not a promise of the column)
+  auto lo = c.pres_f.narrow(0, 0, n), hi = c.pres_f.narrow(0, 1, n);
+  auto dz = x1f.narrow(0, 1, n) - x1f.narrow(0, 0, n);
+  std::printf(
+      "C1 residual |dp + g rho_c dz| / p: max %.2e\n",
+      (((hi - lo) + 9.8 * c.rho_c * dz).abs() / lo).max().item<double>());
+  EXPECT_TRUE(
+      torch::allclose(c.rho_c, c.pres_c / (kRd * c.temp_c), 1.e-15, 0.));
 }
 INSTANTIATE_TEST_SUITE_P(Grid, Hydrostatic, testing::Values(false, true));
 
@@ -414,7 +428,7 @@ INSTANTIATE_TEST_SUITE_P(
         Refusal{"non_cartesian",
                 "{geometry: {type: cylindrical, bounds: {x1min: 1.e3, x1max: "
                 "7.4e3, x2min: 0., x2max: 0.1, x3min: 0., x3max: 1.}}}",
-                "Cartesian grids only"},
+                "gnomonic-equiangle cubed sphere only, got 'cylindrical'"},
         Refusal{"gravity_not_along_x1",
                 "{forcing: {const-gravity: {grav1: -9.8, grav2: -1.}}}",
                 "gravity along -x1 only"},
