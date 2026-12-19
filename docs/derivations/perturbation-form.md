@@ -103,10 +103,20 @@ PR merges and start from Zoey’s §3.3b.
 **Moist Gate 1 write-back, option (b).** Keep the gate bitwise.
 Skip exact-zero species increments and write NaN increments.
 The SNAPy lane 3 test must show a stored −0.0 survives a full
-step in an unchanged cell. CANOE-89 sets Kintera v2.7.0 as
-SNAPy’s planned floor. Xinyue owns the dependency bump in lane 1.
+step in an unchanged cell. CANOE-89 set Kintera v2.7.0 as
+SNAPy’s planned floor; main now requires `kintera>=2.7.4`
+(Kintera §3.7). Xinyue owns the dependency bump in lane 1.
 [CANOE-89](https://fridica.atlassian.net/browse/CANOE-89) ·
 [Xi’s floor confirmation](https://app.slack.com/archives/C0C2D3PCW20/p1796784419989689)
+
+**CANOE-143.** Two Bryan gate-4 rows are scored differently from
+rule (b): θ_e max against the conserved bound, with P no worse
+than stock on the same deck, and the q_l field by self-convergence
+against each arm’s own 25 m run with an observed order of at least
+0.5. FP32 stays P32 vs P64 per resolution and the other rows keep
+the agreed rule. The rule (b) record stays as measured, with its
+two diagnostics (SNAPy §3.6).
+[Cheng’s ruling `nhz-20261216-1623-1` as recorded in #437](https://github.com/chengcli/snapy/pull/437)
 
 **Campaign counting rule.** Count net lines under `src/`, additions
 minus removals against each lane’s base, excluding blank lines,
@@ -331,13 +341,13 @@ predeclared scale for rows with zero inventory.
 | Proposed gate | Acceptance to take to Cheng |
 | --- | --- |
 | Dry Cartesian Gate 1 | On a discrete-compatible, representable rest deck with no active physical sources other than gravity, require exactly zero face mass and stored momentum/perturbation increments at each explicit stage for LMARS and HLLC. Exercise both uniform and stretched grids for 100 steps. On a deliberately imbalanced deck, require the first-stage force to retain its sign and match the independently assembled signed reference residual within the local kernel budget. |
-| Moist Gate 1 | Require a condensate-free reference or sedimentation off. With CANOE-79 option A and closure (ii), require exact-zero tendencies and phase increments and bitwise preservation of stored rows after a full step, including a stored −0.0 in an unchanged cell. The SNAPy CPU/CUDA check is pending. See SNAPy §3.6. |
+| Moist Gate 1 | Require a condensate-free reference or sedimentation off. With CANOE-79 option A and closure (ii), require exact-zero tendencies and phase increments and bitwise preservation of stored rows after a full step, including a stored −0.0 in an unchanged cell. The merged SNAPy check is `Gate1/MoistRest` in `tests/test_perturbation_moist.cpp` at `0a080867`: both variants, fresh and resumed, change every stored row by exactly 0 on CPU and CUDA, in FP64 decks. FP32 coverage is the moist no-cast/capture test and the limiter write-back test, not a P32 rest gate. See SNAPy §3.6 and L3 as merged. |
 | Kintera READY | Alongside the increment test, require the exact moist-reference rest test on CPU and CUDA in both FP32 and FP64 working dtypes. This tests closure (ii)’s returned species increments. SNAPy’s full-step check also covers transport, fallout and write-back. |
 | Local EOS and face kernels | Against FP64 on identical split inputs, require per-row absolute error at most $64u_{32}$ times the chosen kernel scale on well-conditioned cases, plus the propagated input/reference error. Sweep relative increments from $10^{-8}$ to $10^{-2}$ and include zero, both signs, and pressure increments below one total-state ulp. Use separate expected decisions for floor, near-phase-boundary and fallback cases. |
 | Dry moving flow and closed-domain budgets | Use a gravity-wave or acoustic deck with a fixed analysis window. Propose relative $L_2$ error $\le 2\times10^{-4}$ and normalized $L_\infty$ error $\le 10^{-3}$ for scored perturbations versus FP64. Propose normalized mass and gas-plus-potential energy residuals $\le 10^{-6}$ for one accepted step and $\le 10^{-5}$ over 100 steps. Include flux through any open boundary in the residual. |
 | Moist Bryan and constituent conservation | Exercise phase change, limiter activation and at least one sealed-bottom deck with nonzero internal settling. Require finite state, admissible total species and heat capacity in every accepted stage, no unreported fallback, and constituent family and energy budget residuals $\le 2\times10^{-4}$ over a proposed 1000-step window. Score temperature, vertical velocity, vapor, and condensate against paired FP64 with per-field normalized $L_2\le10^{-3}$ outside guard transitions. Report phase/limiter events and guarded-cell errors separately. Final deck, window and tolerances need lane-3 review. |
 | Panel seams and retained paths | Require a single accepted face transfer in a common basis and opposite signed mass and energy changes across a seam. Compare closed-sphere mass and energy to the same normalized 100-step budget and score rest and a moving case against paired FP64. Record a within-backend bitwise comparison of old/default results using their existing precision. Lane 5 to supply the geometry-aware pressure and momentum metrics and any curved-grid corrections. |
-| Dtype and performance | Require a dtype trace of state, EOS, reconstruction, face solve, flux, and RK storage, with counts and reasons for every wider fallback. Record synchronized, warmed CUDA timing and memory for both paths on the same deck and device. Lane 2 carries the reported Gate 3 target and pairing. The remaining campaign gates and results are pending. |
+| Dtype and performance | Require a dtype trace of state, EOS, reconstruction, face solve, flux, and RK storage, with counts and reasons for every wider fallback. Record synchronized, warmed CUDA timing and memory for both paths on the same deck and device. Lane 2 carries the reported Gate 3 target and pairing. Gate 3’s measured ratio is not in the merged record; the measured campaign results are in the as-merged blocks. |
 
 The pinned tests provide potential fixtures and independent precedents. The
 split-column test specifies FP32 thresholds of $2\times10^{-5}$ on relative
@@ -531,8 +541,14 @@ Use $\bar p_{h,i}$ with the deck profile and EOS to fix
 $\rho_{h,c,i}$. Stop the iteration on a repeat or a two-value cycle.
 Cheng accepts the reported one-ulp pressure difference from the
 per-cell iteration and retains the **two-ulp test bound**. The local
-72-cell stretched-grid observation is reported. The pushed
-implementation and test output are still due.
+72-cell stretched-grid observation is reported. The builder and its
+test landed in #435: `tests/test_reference_column.cpp` covers the
+uniform and stretched grids, with p_c the mean of its faces by
+construction on every exit of the cell iteration, and the #435 body
+records the reference column 18/18 with C1 0.41 ulp on both grids
+and p_c equal to the face mean exactly. #439 later replaced the
+face-mean step with the exact hydrostatic point values (L5.10), so
+the two-ulp bound no longer describes the merged builder.
 [Cheng’s A1 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969) ·
 [Baseline face-gradient balance](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/hydro/hydro_forward.cpp#L577-L587)
 
@@ -591,13 +607,15 @@ for each x1 quantity here when its reader is identified.
 | $p_{h,f}$ | x1 faces | C1 balance and Riemann reference pressure | FP64 master, cast once for dynamics |
 | $\rho_{h,f}$, $h_{h,f}$ | x1 faces when a reader needs them | Face totals or fallback flux | Form from the FP64 column, then cast once |
 
-**Stock energy rows first (A5).** Start with the stock Riemann
-energy rows. The enthalpy-departure split in L2.4 is a possible
-fallback and is unbooked. If Straka Gate 2 identifies an energy-flux
-error, bring Cheng the measurements and the split’s line cost.
-Count any approved split against the roughly 2,000-line campaign
-total. L1.10 and L1.11 report the standalone prototypes, while
-SNAPy Gate 2 remains pending.
+**Stock energy rows first (A5).** The stock Riemann energy rows
+landed in #435. The enthalpy-departure split in L2.4 is not part of
+that merge: `src/riemann/riemann_kernels.h` is unchanged between
+`20bf2c85` and `b95773bf`, and the reference-enthalpy face-energy
+flux (CANOE-136 option (b)) reaches main in #439’s squash
+`0a080867` through `a630d9cc` (L5.10). Count that split against the
+roughly 2,000-line campaign total through #439’s diff, not lane 1’s.
+L1.10 and L1.11 report the standalone prototypes; the merged Gate 2
+storage record is in L1/L2 as merged.
 [Cheng’s A5 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969)
 
 #### L1.8 Gates (lane 1 thresholds, stated before the run)
@@ -700,7 +718,7 @@ solvers and exact zero at rest for all tested flux forms. In the
 commands in L1.10 are for the earlier tests. The exact invocation,
 error norm details, and drift beyond 300 s remain unavailable or
 unverified. These results describe the standalone prototype.
-SNAPy Gate 2 is still pending.
+The merged SNAPy Gate 2 record is in L1/L2 as merged.
 [Sihe’s pinned report of Xinyue’s measurements](https://github.com/cshsgy/snapy/blob/11eb56d9537945f2eb29aa405ebcb95bc4fce9a3/docs/derivations/perturbation-form-lane2-section.md#L43-L45)
 
 ### Lane 2 — FP32 end to end and the Straka speed gate
@@ -726,17 +744,25 @@ FP32 path in that earlier comparison.
 [Earlier captured Straka comparison](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/docs/notes/fp32-straka-speed-plan.md#L190-L199)
 
 With `dynamics.perturbation: true` and `precision: float32`,
-Sihe proposes FP32 working storage and compute for the explicit state,
-RK backups, primitives and flux register. Keep FP64 reference masters
-and cache FP32 copies at setup. The lane 1 builder supplies the
+#435 merged FP32 working storage and compute for the explicit state,
+RK backups, primitives and flux register: every state row is FP32,
+the grid masters and the reference are cast once into FP32 buffers,
+the flux register books in the flux dtype, and an FP32 stage performs
+no dtype conversion. The FP64 reference masters stay, read through
+one-time cast caches. The lane 1 builder supplies the
 cell reference and face pressures. Under A2 it derives x1 face
 density or fallback face enthalpy only when a reader requires it.
 Form reference differences in FP64 before caching working copies. Reference
 replacement and restart must refresh or invalidate the cache. For
 CANOE-80 the same lane 2 cache holds spherical metrics precomputed
 once in FP64 and cast once to the working dtype. The key-off path
-keeps its current metric handling. The proposed round-1 mode refuses vertical implicit correction, EB, order-4
-conversion, and `moist-mixture`. CANOE-79 places the once-per-step FP64
+keeps its current metric handling. The merged admission block
+(`src/hydro/hydro.cpp` at `b95773bf`) refuses a missing reference
+column, `anomaly` and `perturbation-flux`, an EOS other than
+`ideal-gas` or `ideal-moist`, a Riemann solver other than `lmars` or
+`hllc`, conversion order 4, a non-Cartesian grid, and gravity not
+along $-x_1$; it does not refuse EB or the vertical implicit
+correction, which the proposal above did. CANOE-79 places the once-per-step FP64
 option A phase call after the last RK stage, outside the no-cast
 probe’s stage window. Gate 3 uses stock ideal-gas Straka with a
 passive tracer and no moist species, so it never reaches the phase call.
@@ -748,9 +774,13 @@ The selected pyharp schemes combine state weights that sum to one in
 exact arithmetic, so a stationary reference factors out. The
 `IntegratorImpl::forward` out path requires matching input and output
 dtype and device. SNAPy passes the stage state as the output. The
-existing fused CUDA path checks for FP64, so Sihe proposes a float
-instantiation for the admitted FP32 mode, with the existing key-off
-path checked for bitwise parity.
+fused CUDA stage is instantiated per scalar type in #435, and the FP32
+combine is the delta form `u0 + w1 (u1 − u0) + w2 du` whenever
+`w0 + w1 = 1` (CANOE-136), taken under the key only, with the same
+branch on the eager CPU path as `MeshBlockImpl::rk_stage_delta`
+(`src/mesh/meshblock_advance.cpp:400-404` at `0a080867`); FP64 keeps
+the weighted form, bitwise with pyharp, and an FP32 state without the
+key keeps the integrator’s path.
 [pyharp RK weights and out path](https://github.com/chengcli/pyharp/blob/fb4376e0a17d3982b78367360e444eaf2c54e93a/src/integrator/integrator.cpp#L35-L85) ·
 [SNAPy RK dispatch](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/src/mesh/meshblock_advance.cpp#L357-L378)
 
@@ -787,15 +817,17 @@ Sihe’s latest §§2.4 and 2.9 retain these two lane 2 tests:
   combine against pyharp’s `Integrator::forward`, bitwise in both
   FP32 and FP64 across all three RK3 stages.
 
-Sihe reports 2/2 passing on an L40S using
-`build-cu/tests/test_rk_stage_dtypes.release`, from a
-CUDA=ON sm_89 Release build with `libsnap_release` and
-`libsnap_cuda_release` preloaded. The reported local lane-2
-head is `bb1bb4f51307ada76d32e95afc41a6c8a879a885` on
-kickoff main. It remains unpublished and will stack on lane 1’s
-pushed head. The no-cast probe is **RED** with exit 1 during deck
-construction, pending ideal-gas admission and the matching Straka
-reference-column YAML.
+The reported local lane-2 head
+`bb1bb4f51307ada76d32e95afc41a6c8a879a885` on kickoff main is
+superseded: the published head is
+`b73967cb8d39b9d497aaba13946c35a691e89066`, merged as `b95773bf`,
+and the probe is green. The #435 body records at that head no
+cross-dtype op in an FP32 perturbation step, 3 captures / 0 cuts /
+9 replays bitwise against eager with the key on, FP64 unchanged with
+the key off, `test_rk_stage_dtypes` 2/2 and `ctest -L
+"fp32|perturbation|capture"` 50/50. CI run
+[49658761649](https://github.com/chengcli/snapy/actions/runs/49658761649)
+on `b73967cb` is green (ubuntu-latest, macOS-latest, pre-commit).
 [No-cast probe in Sihe’s §2.4](https://github.com/cshsgy/snapy/blob/11eb56d9537945f2eb29aa405ebcb95bc4fce9a3/docs/derivations/perturbation-form-lane2-section.md#L23-L27) ·
 [Retained tests in §2.9](https://github.com/cshsgy/snapy/blob/11eb56d9537945f2eb29aa405ebcb95bc4fce9a3/docs/derivations/perturbation-form-lane2-section.md#L75-L94) ·
 [Sihe’s reported SHA and invocation](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573)
@@ -924,7 +956,13 @@ minimum $\theta'$ and mass/energy drift at 300, 600 and 900 s. Cheng’s
 CANOE-125 ruling (`nhz-20261213-1305-1`, Slack `1797185228.283159`)
 records that the formulation half (CANOE-116) passed at `cc82723e`.
 CANOE-125 is Done. Under item 5 of Cheng’s ruling `nhz-20261213-1609-1`,
-Gate 2 storage for lane 2 is pending until the perturbation-form energy flux (CANOE-136, option (b) of CANOE-135) meets its criterion.
+Gate 2 storage for lane 2 was pending until the perturbation-form energy flux (CANOE-136, option (b) of CANOE-135) met its criterion.
+That is superseded. The CANOE-138 yardstick was ruled on 2026-12-14,
+and the #435 body records the storage half as passed under it at
+`ef39d406`: one-step E′/p′ 0.0005 × (ε₃₂·max|total|) on CPU and
+0.0003 on CUDA, worst item-4 ratio against the storage-only arm 2.59
+(< 3), and check (c) at 300 s max|dθ′| 8.58e-4 K and max|dp′|
+3.82e-3 Pa.
 [Formulation commit](https://github.com/cshsgy/snapy/commit/cc82723e722835041e43110b6cf845f4d09c512b) ·
 [Storage commit](https://github.com/cshsgy/snapy/commit/99a7317ec3b12755256a43ad3ce2bece0d0c213d)
 
@@ -962,20 +1000,21 @@ The far-field ratio was 0.6–1.2, and CPU and CUDA agreed. Scaling by the
 maximum departure overstates the error when the departure is small compared
 with the total.
 
-Sihe’s $\max\lvert\Delta E'\rvert$ and $\max\lvert\Delta p'\rvert$ after
-one full step and at 300 s on 64×256 at `99a7317e` are pending (due
-2026-12-14). Lane 2 stays in draft until Sihe identifies the FP32 operation
-on a totals-scale quantity and a follow-up Task is opened under CANOE-68
-with a fix or a reason to keep the operation. Which operation causes the error
-has yet to be tested. A fix that changes $E'$ or $p'$ by more than the new bound
-goes back to Cheng.
+The pending 64×256 rows at `99a7317e` are superseded by the CANOE-138
+record above, and lane 2 is merged. For p′ the merged code answers the
+totals-scale question: `src/eos/ideal_moist.cpp:171-186` at `0a080867`
+calls kintera’s per-species overload under the key, and its comment
+records that the difference `thermal0 * dgas - p0 * dcv` of two
+totals-scale products leaves ~5e-4 Pa of per-cell noise in p′ wherever
+drho ≠ 0 in the stored FP32 (CANOE-68). No merged record closes the
+CANOE-68 follow-up Task itself.
 
-**Open ideal-gas dependency.** Gate 3 requires the stock
-`ideal-gas` Straka deck. Lane 1 plans to admit
-`dynamics.perturbation` for that EOS on the pushed perturbation
-stage-path head. The pushed head and final matching
-reference-column YAML remain pending. Use lane 1’s verified configuration once supplied. CANOE-77
-already defines the reference input semantics.
+**Ideal-gas dependency, resolved.** Gate 3 requires the stock
+`ideal-gas` Straka deck. #435 admits `dynamics.perturbation` for
+`ideal-gas` as well as `ideal-moist` (`src/hydro/hydro.cpp` at
+`b95773bf`), and its key-off parity arm hashes the stock FP64 Straka
+deck on cpu and cuda against main `20bf2c85`. CANOE-77 defines the
+reference input semantics.
 [Sihe’s dependency note](https://app.slack.com/archives/C0C2D3PCW20/p1796751860936769)
 
 [Stock Straka physics](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/examples/straka.yaml#L12-L49) ·
@@ -1020,9 +1059,10 @@ Using the reported L40S median gives a provisional target of
 $146.37/1.5\approx97.6$ ms per step at 1024×4096 on that device.
 Tianhao’s repeat uses its own matched FP64 denominator.
 Throughput drops between the largest two grids. Sihe hypothesizes a bandwidth constraint.
-The paired FP32 arm and Tianhao’s independent repeat remain pending.
-Use the pushed lane-1 stage-path head and the matching
-`reference-column` YAML for the paired run.
+The paired FP32 arm’s measured result and Tianhao’s independent
+repeat are not in the merged record: neither #435’s body nor the
+repository carries the gate-3 ratio, and the repeat’s status is
+recorded only in the round-1 close-out.
 
 **Xi’s placement ruling from message `1796748130.990059`.** Put the
 timing table for both arms at every grid, exact command, pinned SHAs,
@@ -1037,7 +1077,8 @@ checks and the key-off PR-body measurement are listed in L2.3.
 
 #### L2.7 Estimated code budget and dependencies
 
-Sihe estimates 175 net `src/` lines of the 300-line budget.
+Sihe estimates 175 net `src/` lines of the 300-line budget; the
+measured count for the merged lanes is in L1/L2 as merged.
 Count additions minus removals against the lane base, excluding
 blank lines, comment-only lines, tests and docs. The PR body
 includes the count and command. The estimate
@@ -1046,10 +1087,75 @@ reference cache (35), dtype plumbing (40), restart (30) and debug
 assertions (15). Sihe’s §2.9 lists the two retained tests and the
 separate key-off state-hash measurement in L2.3. Lane 2 needs lane 1’s
 stored rows, explicit reference and ideal-gas admission for Gate 3.
-The corrected face-energy split is the unbooked Gate 2 fallback (A5). Lane 3 is
+The corrected face-energy split is not in #435:
+`src/riemann/riemann_kernels.h` is unchanged between `20bf2c85` and
+`b95773bf`, and the reference-enthalpy energy flux (CANOE-136 option
+(b)) reaches main in #439’s squash `0a080867` through `a630d9cc`
+(L5.10). Lane 3 is
 needed for the later moist FP32 path. Lane 4 proposes
 [tracer checks for the comparison](#l43-proposed-acceptance-tests).
 [Sihe’s §2.9 budget and verification plan](https://github.com/cshsgy/snapy/blob/11eb56d9537945f2eb29aa405ebcb95bc4fce9a3/docs/derivations/perturbation-form-lane2-section.md#L75-L88)
+
+#### L1/L2 as merged (#435)
+
+Lanes 1 and 2 landed together in
+[#435](https://github.com/chengcli/snapy/pull/435), merged into main on
+2026-12-15 as `b95773bf14e763a5434d229ed037aaa2f56ec981` (tag `v3.2.0`), a
+squash of PR head `b73967cb8d39b9d497aaba13946c35a691e89066` on base
+`20bf2c8536f6c43254495ed4b3fcf0d5e6763bcc`. L1.1–L2.7 above stay as written;
+this subsection records where the merged code differs from them.
+
+**What landed.** Under the key: the CANOE-77 static reference column, built
+once at setup from the deck, equilibrated through kintera’s
+`equilibrate_reference`, stored in FP64 and read through one-time cast caches;
+the #367 restart contract with the saved column; FP32 storage of every state
+row, with the flux register in the flux dtype and no dtype conversion inside an
+FP32 stage; the fused CUDA RK stage instantiated per scalar type with the delta
+combine `u0 + w1 (u1 − u0) + w2 du` whenever `w0 + w1 = 1`, under the key only,
+and the same branch on the eager CPU path (`MeshBlockImpl::rk_stage_delta`);
+initial departures formed from the FP64 primitives, within one ulp32 at t = 0;
+and `forward_perturbations` admitting `lmars` as well as `hllc`
+(`src/riemann/riemann.cpp`, +18 −4 in this merge). The key admits `ideal-gas`
+and `ideal-moist`, `lmars` or `hllc`, conversion order 2, Cartesian grids and
+gravity along $-x_1$ only, and refuses a missing reference column, `anomaly`
+and `perturbation-flux` (`src/hydro/hydro.cpp` at `b95773bf`). Setup refuses an
+unequilibrated reference and x1 walls without parity, and p′ is mirrored at a
+reflecting x1 wall without its hydrostatic part (later replaced by the
+wall-ghost fill of L5.10).
+
+**Key-off parity.** `tests/test_perturbation_no_cast.py --key-off` is the
+parity arm. The #435 body records the two-build comparison against main
+`20bf2c85` after 20 steps (sha256 of the state, cpu and cuda, for the stock
+FP64 Straka deck, the anomaly-32 deck and both perturbation-flux arms, all
+identical), and a CPU FP64 deck byte gate over 13 single-process example decks
+at 5 steps: 15 output files compared, 13 identical, the 2 differing files being
+json sidecars whose only differing field is the wall-clock `seconds`.
+
+**Gates.** The #435 body records, at the merged head, `test_rk_stage_dtypes`
+2/2, the no-cast probe with no cross-dtype op and 3 captures / 0 cuts /
+9 replays bitwise against eager with the key on and FP64 unchanged with the key
+off, `ctest -L "fp32|perturbation|capture"` 50/50, the reference-column gtests
+18/18 and the eb subset 18/18. CI run
+[49658761649](https://github.com/chengcli/snapy/actions/runs/49658761649) on
+`b73967cb` is green (ubuntu-latest, macOS-latest, pre-commit). CANOE-138 items
+3/4 at `ef39d406`: one-step E′/p′ 0.0005 × (ε₃₂·max|total|) on CPU and 0.0003 on
+CUDA, worst item-4 ratio against the storage-only arm 2.59 (< 3), and check (c)
+at 300 s max|dθ′| 8.58e-4 K and max|dp′| 3.82e-3 Pa.
+
+**Not in #435.** The enthalpy-departure face-energy flux of L2.4 (CANOE-136
+option (b)) is not part of this merge: `src/riemann/riemann_kernels.h` is
+unchanged between `20bf2c85` and `b95773bf`. It reaches main in #439’s squash
+`0a080867` through `a630d9cc` (L5.10). The gate-3 speed ratio at 1024×4096 is
+not in the merged record, and neither is the status of the dungeon3 repeat.
+
+**Net src lines.** Under the campaign rule, `git diff -U0 20bf2c85..b95773bf
+-- src` with blank and comment-only lines dropped gives 683 added and 170
+removed, **513 net**; `git diff --numstat 20bf2c85..b95773bf -- src` gives 891
+and 188, 703 net. That total carries Tianhao’s CANOE-126 `src/eb` fold, which
+the #435 body records at −13 src lines and which measures 67 added and 79
+removed, −12 net, under the same filter (`src/eb/*` and
+`src/mesh/meshblock_eb.cpp`). The repository does not split the remaining lines
+between lane 1 and lane 2.
 
 ### Lane 3 — moist increments and SNAPy ideal-moist (Sihe and Zoey)
 
@@ -1065,7 +1171,8 @@ Zoey’s source pointers use S for the SNAPy kickoff revision and K for
 the Kintera source pin. Zoey’s KS comparison refers to Sihe’s original
 handoff. Sihe’s revised section below reflects the latest verified fork
 head. Source citations describe existing behavior. Lane 3 thresholds,
-estimates and proposed interfaces await validation and ruling.
+estimates and proposed interfaces await validation and ruling; the
+SNAPy half’s merged record is in L3 as merged (#437).
 [SNAPy 2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f](https://github.com/chengcli/snapy/commit/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f) ·
 [Kintera e34f5753240764f131619a274ce82ebf84090825](https://github.com/chengcli/kintera/commit/e34f5753240764f131619a274ce82ebf84090825) ·
 [Original Kintera handoff](https://github.com/cshsgy/snapy/commit/b42c956239976421ea030cc6e0914f13b4033352) ·
@@ -1105,9 +1212,18 @@ Split each as reference plus increment, Θ = Θ_h + ΔΘ, G = G_h + ΔG, C = C_h
 
 which is p − p_h without ever forming p from totals. Every term is a product of one reference quantity and one increment (or two increments), so in FP32 the rounding is relative to the perturbation scale: δp' ≈ 3 ε₃₂ · max(|ΔΘ| G_h, Θ_h |ΔG|, p_h |ΔC|)/C_h. The reference arrays Θ_h, G_h, C_h, p_h are FP64 values cast once (3.6); the only reference-only product inside the helper, p_h = Θ_h G_h/C_h, is multiplied by ΔC/(C_h+ΔC) ≪ 1, so its FP32 rounding (≈ 0.01 Pa for p_h = 10⁵ Pa) enters scaled by that ratio. [Pinned pressure helper](https://github.com/chengcli/kintera/blob/e34f5753240764f131619a274ce82ebf84090825/src/thermo/eval_uhs.hpp#L37-L52)
 
-CANOE-73 retains the pressure helper’s signature. The perturbation
-mode calls it with increments from the stored rows, in the working
-dtype, with the reference triple precomputed. Kintera #164 adds the
+CANOE-73 retains that helper’s signature. Under
+`dynamics.perturbation` the merged code does not call it:
+`src/eos/ideal_moist.cpp:181-186` at `0a080867` calls kintera’s
+per-species overload `eval_const_cv_pressure_delta(thermal0, cv0,
+dthermal, drho, rho0, gas, cv)` (kintera #174, CANOE-137, floor 2.7.4).
+That overload forms the composition share as
+`thermal0 / cv0 * sum_s drho_s sum_t rho0_t (g_s c_t − g_t c_s)`, whose
+coefficient matrix is antisymmetric with a zero diagonal, instead of
+the difference `thermal0 * dgas − p0 * dcv` of two totals-scale
+products, which the merged comment records as leaving ~5e-4 Pa of
+per-cell noise in p′ wherever drho ≠ 0 in the stored FP32 (CANOE-68).
+The 6-argument call above is the key-off path. Kintera #164 adds the
 separate temperature helper (§3.3) and increment-returning adjustment
 (§3.4). [CANOE-73 and its implementation](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573)
 
@@ -1253,8 +1369,11 @@ zeros, and writes any NaN increment. An all-zero cell therefore
 has no writes. Moist Gate 1 compares the stored rows bitwise.
 Zoey’s SNAPy PR must test a stored −0.0 through one full step in an
 unchanged cell. Kintera closure (ii) and its exact-rest return test
-stay as ruled. This call-site rule takes effect once lane 1
-sets SNAPy’s floor to Kintera v2.7.0 (§3.7).
+stay as ruled. The merged call site is `apply_phase_increments_`
+(`src/mesh/meshblock_advance.cpp:502-507` at `0a080867`):
+`rows.copy_(torch::where(inc.eq(0), rows, rows + inc))`, so a stored
+−0.0 survives and a NaN increment is written. SNAPy’s floor is
+Kintera 2.7.4 (§3.7).
 [Merged increment and flush](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L349-L412) ·
 [Sihe’s rev 3 option (b)](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L60-L72)
 
@@ -1315,9 +1434,12 @@ GitHub resolves `v2.7.0` to
 `944b5b24f39af928174dab885622f42a25a2a89b`, whose parent is
 the #165 merge and whose grandparent is the #164 merge.
 Cheng’s agent verified the PyPI publication of 2.7.0 and recorded
-it in CANOE-89 comment 10313. CANOE-89 sets 2.7.0 as the dependency
-floor. Xinyue’s lane-1 PR owns the actual minimum-version bump.
-Rebuild SNAPy consumers against v2.7.0 or
+it in CANOE-89 comment 10313. CANOE-89 set 2.7.0 as the dependency
+floor. The floor at main is now 2.7.4: `CMakeLists.txt:127` at
+`0a080867` has `find_package(Kintera 2.7.4 REQUIRED)` and
+`pyproject.toml:7` has `kintera>=2.7.4`, both for the per-species
+`eval_const_cv_pressure_delta` of kintera #174 (CANOE-137).
+Rebuild SNAPy consumers against v2.7.4 or
 the corresponding pinned source because the private Kintera
 layout changed.
 [Verified v2.7.0 tag](https://github.com/chengcli/kintera/tree/v2.7.0) ·
@@ -1331,11 +1453,17 @@ layout changed.
 [Xinyue’s approval](https://github.com/chengcli/kintera/pull/164#pullrequestreview-6247077801) ·
 [Sihe’s READY evidence summary](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573)
 
-Kintera v2.7.0 does not contain #170. Keep
-`forward_increments` outside CUDA graph capture until #170
-merges and SNAPy can use a release carrying it. The v2.7.0
-implementation still compares cached reference values with
-`torch::equal`.
+#170 merged on 2026-12-13 as
+`1d735002b87d6e23de1ec06083961690bb171407`, which is tag `v2.7.3`, and
+is carried by `v2.7.4` (`4828d4fa7a1d9ed37c96119720302252abd14e00`,
+kintera #174); the v2.7.0 implementation compared cached reference
+values with `torch::equal`. The merged phase step runs inside CUDA
+graph capture: `src/mesh/meshblock_advance.cpp:441-457` at `0a080867`
+passes the interior of `reference_for`’s views, the ones the setup
+call filled kintera’s cache with, on `prepare_thermo`’s interior
+shape, “so a capture keeps kintera’s buffers”. #437 records four
+captured steps taking 3 captures, bitwise with eager
+(`tests/test_perturbation_moist_no_cast.py`).
 [Cache comparison at the #165 merge](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L360-L375) ·
 [Capture-safe cache follow-up](https://github.com/chengcli/kintera/pull/170)
 
@@ -1365,9 +1493,10 @@ difference in deep/auto, about 1.4% (3.488e-16 on CPU and
 [Zoey’s measurement table](https://github.com/chengcli/kintera/pull/164#discussion_r4845778086)
 
 CANOE-74 puts the FP32-vs-FP64 increment unit test with Kintera.
-Zoey’s SNAPy PR owns the Bryan integration test, the full-step
+Zoey’s SNAPy PR owned the Bryan integration test, the full-step
 moist Gate 1 check with CANOE-78 fallout conditions, and the
-accepted settling budget. The SNAPy results remain pending.
+accepted settling budget; #437 merged them, and the results are
+recorded in L3 as merged.
 [Sihe’s ruling summary](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6247543573) ·
 [Cheng’s CANOE-79 READY rule](https://app.slack.com/archives/C0C2D3PCW20/p1796752632487159)
 
@@ -1415,7 +1544,8 @@ its separate contract.
 #### Zoey Hu — SNAPy ideal-moist, revision 2
 
 *Author: Zoey Hu. Source read and design proposals. The Bryan thresholds,
-including the rest conditions, await validation.* Zoey’s
+including the rest conditions, await validation; #437 measured them and
+the results are in §3.6 and L3 as merged.* Zoey’s
 departure-form phase derivation specifies option B after round 1.
 The integrated text applies CANOE-77/78 to the reference and fallout,
 and CANOE-79 to the round 1 phase adjustment.
@@ -1458,7 +1588,7 @@ dgas     = sum_{j gas} rho_j' R_j,    dcv = sum_j rho_j' cv_j
 p' = [dthermal (gas0 + dgas) + thermal0 dgas - p0 dcv] / (cv0 + dcv),   p0 = thermal0 gas0 / cv0
 ```
 
-This is p − p0 in exact arithmetic, evaluated from the split inputs. Expanding (th0+dth)(g0+dg)/(c0+dc) − th0 g0/c0 over the common denominator gives the same numerator. The function already exists and is called at `S:src/eos/ideal_moist.cpp:157-159`.
+This is p − p0 in exact arithmetic, evaluated from the split inputs. Expanding (th0+dth)(g0+dg)/(c0+dc) − th0 g0/c0 over the common denominator gives the same numerator. The function already exists and is called at `S:src/eos/ideal_moist.cpp:157-159`. **As merged, that six-argument call is the key-off path only.** Under `dynamics.perturbation` the merged code calls kintera's per-species overload `eval_const_cv_pressure_delta(thermal0, cv0, dthermal, drho, rho0, gas, cv)` (kintera #174, CANOE-137, floor 2.7.4), which forms the composition share as `thermal0 / cv0 * sum_s drho_s sum_t rho0_t (g_s c_t − g_t c_s)` instead of the difference `thermal0 * dgas − p0 * dcv` of two totals-scale products. The merged comment records that the difference form leaves ~5e-4 Pa of per-cell noise in p′ wherever drho ≠ 0 in the stored FP32 (CANOE-68), and that the species contraction is elementwise with no matmul, so there is no TF32 path on CUDA (`src/eos/ideal_moist.cpp:171-186` at `0a080867`). Kintera §3.2 carries the same correction.
 
 **Matching T′** (new; one line; **dropped in #437**):
 
@@ -1470,9 +1600,9 @@ Check: T0 + T′ = (thermal0 + dthermal)/(cv0 + dcv). The two helpers agree iden
 
 **What changes in `perturbations()`** (`S:src/eos/ideal_moist.cpp:79-162`):
 
-1. `drho` for species is read straight from rows `ICY..`. The `u.narrow(0, ICY, ny) - s0` at `:100` goes.
-2. The static set (thermal0, gas0, cv0, p0, T0, plus ρ_j,h at cells and faces) is computed once in FP64 from the reference and cast once to `T_w`. It is cached with the existing `split_*` members (`:103-122`), which today hold only the per-species constants.
-3. The `stored.to(kFloat64)` at `:90` goes. dthermal, dgas, dcv and p′ are evaluated in `T_w`; T′ is not evaluated at all **[dropped in #437]**.
+1. `drho` for species is read straight from rows `ICY..`. The `u.narrow(0, ICY, ny) - s0` at `:100` goes. **As merged** (`src/eos/ideal_moist.cpp:104-111` at `0a080867`): `ds = phydro->species_departures(stored) ? u.narrow(0, ICY, ny) : u.narrow(0, ICY, ny) - s0`.
+2. The static set (thermal0, gas0, cv0, p0, T0, plus ρ_j,h at cells and faces) is computed once in FP64 from the reference and cast once to `T_w`. It is cached with the existing `split_*` members (`:103-122`), which today hold only the per-species constants. **As merged, only the reference rows are cast once and cached:** `u_ref_like(u)` and `species_ref_as(u)` read the FP64 masters through the `uref_cast_` and `species_cast_` cast caches (`src/hydro/hydro.cpp:665-679`, `src/hydro/hydro.hpp:266-269, 378-379` at `0a080867`), while `thermal0`, `gas0`, `cv0` and `p0` are re-formed per call in `T_w` from those views, and `split_*` still holds only the per-species constants (`src/eos/ideal_moist.cpp:116-132, 147-149, 170`). T0 is not formed at all, since T′ is dropped.
+3. The `stored.to(kFloat64)` at `:90` goes. dthermal, dgas, dcv and p′ are evaluated in `T_w`; T′ is not evaluated at all **[dropped in #437]**. **As merged**, `:90` is `phydro->fp32_perturbation() ? stored : stored.to(torch::kFloat64)`, so the promotion is skipped under the FP32 key and the call runs in `T_w`; the reference views are taken in that dtype (`:91, 98`) and `density_delta` and `pressure_delta` are cast back to the stored dtype on return (`:187-188`).
 4. The return struct `IdealMoistPerturbations` (`S:src/eos/ideal_moist.hpp:9-11`) gains `temperature_delta` **[dropped in #437: at `51e747b3` the struct holds `density0, pressure0, density_delta, pressure_delta` only]**.
 5. The c_v positivity guard (`:142-156`) stays as it is.
 
@@ -1579,7 +1709,10 @@ Use the same upwind specific momentum and energy as the stock
 donor flux. This matches stock fallout for the same physical
 upwind state and settling velocity. The face reference for
 hydrodynamic reconstruction remains a separate quantity.
-A stock comparison with fallout enabled is pending.
+A stock comparison with fallout enabled is not in the #437 record;
+what landed is the `Gate1/MoistRest.*/clear_with_fallout` variant,
+which runs fallout on a condensate-free reference and keeps rest
+exact.
 
 The accepted settling flux enters the constituent flux rows.
 Summing those rows with the dry-air flux produces the total
@@ -1690,17 +1823,19 @@ nonzero settling between cells.
 
 **At S.** With `totals=false` and a reference, the floors on IDN and IPR act in anomaly space. The encoder `floor_row_` clamps at floor − ref. For FP32 it uses `float_anomaly_floor`, which rounds upward and leaves inactive cells' bits untouched (`S:src/eos/equation_of_state.cpp:41-70, 320-364`). The species repairs (cloud deficit borrowed from the parent vapour, `:367-398`; `fix_vapor` column repair, `:400-467`; the repair mark, `:472-477`) read and write the species rows **as totals**. That is correct today only because those rows are totals.
 
-**Where totals must be formed in the new mode.** They are always promoted before the add, as in `total_u`, so FP64 for an FP32 state and a clone for an FP64 state:
+**Where totals must be formed in the new mode.** The proposal was to promote before the add, as in `total_u`, so FP64 for an FP32 state and a clone for an FP64 state. **As merged in #437 the totals stay in the stored dtype under the FP32 perturbation form**: `with_species()` is `cons.clone()` when `fp32_perturbation()` and `cons.to(torch::kFloat64)` otherwise (`src/eos/equation_of_state.cpp:359-365` at `0a080867`), so the clone's dtype is the state's dtype in both cases. `total_u` does the same (`src/hydro/hydro.cpp:717-726`: promote before the add, except a stored-FP32 clone under the key), and `species_total` forms the species totals in the state's dtype with the reference cast once (`:710-715`). The comments at `src/eos/equation_of_state.cpp:355-356` and `src/hydro/hydro.hpp:325-326` still say "formed in FP64" and are stale against this code. #437's body gives the reason as the no-cast probe: 62 / 62 / 81 cross-dtype ops per stage before `9258e217` and 0 / 0 / 3 after, on CPU and CUDA and with fallout on, the 3 being the phase step's FP64 solve inside kintera.
 
 | site | today | perturbation mode | written back as |
 |---|---|---|---|
 | IDN floor (`:344-345`) | anomaly vs ref[0] | unchanged | `floor_row_` (unchanged) |
 | KE for the IPR floor (`:353`, `cons_kinetic_energy_` reads species rows at `:256`) | dry total + species rows | dry total + **ρ_i,h + ρ_i′** | read only |
 | `UT->I` min energy (`:356-361`, reads species at `S:src/eos/ideal_moist.cpp:65-77, 329-339`) | `cons_t` = cons + ref[0] | also add ρ_i,h to the species rows of `cons_t` | read only; IPR via `floor_row_` vs ref[1] |
-| cloud deficit (`:382-398`) | on rows | deficit = min(ρ_c,h + ρ_c′, 0) in FP64 | condensate row: `floor_row_(row, 0., ρ_c,h, float)`; parent: ρ_p′ += deficit·fraction (cast once, masked to deficit < 0) |
-| `fix_vapor` column (`:417-467`) | on rows | run on an FP64 totals copy of the species rows | ρ_i′ += (new − old), cast once, **only where new ≠ old** |
-| repair mark (`:472-477`) | totals | totals (FP64 copy) | n/a |
+| cloud deficit (`:382-398`) | on rows | deficit = `clamp_max(0.)` of the totals clone, in the clone's dtype | condensate row clamped to 0 in the clone; parent rows `+= deficit·fraction` in the clone's dtype; one masked write-back of the difference |
+| `fix_vapor` column (`:417-467`) | on rows | runs on the totals clone `cs` | ρ_i′ += (new − old), cast once, **only where new ≠ old** |
+| repair mark (`:472-477`) | totals | the same totals clone | n/a |
 | primitive limiter (`:481+`) | on prim totals | unchanged | n/a |
+
+**The merged write-back.** One totals clone per limiter call: `tot` is formed once for KE and `UT->I` and reused by the repairs, with rows `0..ICY-1` copied back from `cons` after the energy floor, an exact copy (#437 review finding (1), `226543ca`). The write-back is a single masked difference — `rows + (now − old)` when the clone dtype matches the stored dtype and `(rows.to(kFloat64) + (now − old)).to(rows dtype)` otherwise, copied only where `now ≠ old` (`src/eos/equation_of_state.cpp:498-505` at `0a080867`). `PerturbationMoist.limiter_write_back_of_a_repair` covers it for FP64 and FP32 storage on CPU and CUDA (#437 finding (3), `b630f957`).
 
 **Proposed key-off parity gate.** Every new branch is guarded by the perturbation key. Without it, the species reference is never subtracted. `apply_conserved_limiter_` keeps its anomaly and totals branches exactly as at S, including the `limit_totals_` override `totals=true` (`S:src/eos/ideal_moist.hpp:91-93`), and the saturation write-back stays at `:443`. With the key on, cells where no floor or repair is active also keep their bits, because write-backs are masked. Exact rest additionally requires a consistent hydrostatic reference, phase closure and an inactive fallout tendency. FP64 runs keep `ftol` at 1e-8 (§3.2), and the fp32 ctest labels run the anomaly path, not the new key. The proposed CPU key-off gate would check this source-based expectation.
 
@@ -1712,12 +1847,12 @@ Lane 4's tracer positivity limiter needs the same "total in FP64 where active, w
 |---|---|---|---|
 | ρ_d′, ρ_i′ (state rows) | T_w | T_w | ρ_i′ new for species |
 | E′ | T_w | T_w | lane 1 row |
-| ρ_j,h (cells, faces), E_h | FP64 master | T_w, cast once, cached | today `species0` is FP64 per call |
-| thermal0, gas0, cv0, p0, T0 | derived FP64 | T_w, cast once, cached | today recomputed per call (`S:src/eos/ideal_moist.cpp:130-157`) |
+| ρ_j,h (cells, faces), E_h | FP64 master | T_w, cast once through `uref_cast_` / `species_cast_` | merged (`src/hydro/hydro.cpp:665-679`, `src/hydro/hydro.hpp:266-269`) |
+| thermal0, gas0, cv0, p0 | derived in `T_w` | `T_w`, re-formed per call from the cached views | merged (`src/eos/ideal_moist.cpp:147-149, 170`); T0 is not formed, T′ is dropped |
 | dthermal, dgas, dcv, p′ | n/a | T_w | today FP64 (`:90`); T′ is **dropped in #437**, no SNAPy row |
 | S_h, ln ρ_sat,h | FP64 (kintera `prepare`) | T_w, cast once | option B |
 | saturation increments, round 1 | FP64 master and FP64 reference-increment cache | FP64 totals, solve and subtraction; cast once to T_w | closure (ii); skip exact-zero increments and write NaNs |
-| limiter and repair totals | n/a | FP64 (FP32 state) / T_w (FP64 state) | read only, masked write-back |
+| limiter and repair totals | n/a | `T_w`, the stored dtype in both cases (FP32 under the FP32 perturbation form) | read only, masked write-back (§3.4) |
 | settling flux | n/a | face dtype (`S:src/hydro/hydro_forward.cpp:663`) | `kFlux` row, `S:src/mesh/precision_policy.hpp:42` |
 | face gravity work | geometry FP64 | T_w after the difference | `S:src/hydro/gravity_work.hpp:22-25` |
 | conservation diagnostics | n/a | FP64: Σρ_j′V and Σρ_j,hV summed separately | gate 4 |
@@ -1725,7 +1860,7 @@ Lane 4's tracer positivity limiter needs the same "total in FP64 where active, w
 **FP32 error budget.** Every row is a **[hypothesis]**, estimated per cell per stage at Bryan's lower levels. It sits next to Cheng's dry estimate of ≈ 2e-3 Pa for E′, which lane 1 checks.
 
 - **dthermal.** |E′| and |Σρ′u0| are each up to ≈ 3e3–6e3 J/m³ in cloud, where latent heat and the u0_l offset cancel. That gives ε·6e3 ≈ 7e-4 J/m³, which is ≈ 3e-4 Pa in p′ (× R/c_v ≈ 0.4). The ≈ 9e-7 K figure in T′ is **[dropped in #437: no T′ is computed in SNAPy at `51e747b3`]**.
-- **p0·dcv term.** p0 cast once has ε·1e5 ≈ 1e-2 Pa, times dcv/cv0 ≲ 1e-2, giving ≲ 1e-4 Pa.
+- **p0·dcv term.** p0 cast once has ε·1e5 ≈ 1e-2 Pa, times dcv/cv0 ≲ 1e-2, giving ≲ 1e-4 Pa. **[Key-off path only.]** Under the key the merged call forms the composition share per species (§3.1, Kintera §3.2) and this product does not appear; the merged comment puts the noise the difference form leaves in p′ at ~5e-4 Pa wherever drho ≠ 0 in the stored FP32 (CANOE-68).
 - **Background latent enthalpy flux.** Bryan's saturated environment has ρ_l,h|u0_l| ≈ 2e4 J/m³ near the surface **[unchecked: depends on lane 1's environment column]**. On the same eps·M scaling as Cheng's term, that adds ≈ 1.2e-7 × 0.03 × 2e4 ≈ 7e-5 J/m³, about 30× below the dry term.
 - **Saturation increment, option B follow-up estimate.** In departure form ≈ 5e-10 kg/m³ per adjustment, against a signal of ≈ 5e-6 kg/m³ per step (§3.2).
 - **Water mass.** Rounding of ρ_i′ += Δ at |ρ′| ≲ 1e-3 is ≲ 6e-11 kg/m³ per update. Over about 8e4 cells × 3.2e4 updates to 1000 s, the relative drift in total water is ≈ 2e-9 as a random walk and ≲ 1e-4 in the fully biased worst case. The real value should sit far below the worst case, since most cells have ρ′ ≈ 0.
@@ -1734,7 +1869,11 @@ Lane 4's tracer positivity limiter needs the same "total in FP64 where active, w
 
 **Setup.** Reference run: the stock FP64 deck `S:examples/bryan.yaml` (200 × 400 at 50 m, LMARS, WENO5, RK3, tlim 1000 s, reflecting walls). Comparison runs: the perturbation form in FP64 ("P64") and FP32 ("P32") on the same grid and device. θ_e is the example's own diagnostic (`S:examples/bryan.cpp:95-123`).
 
-These are first proposals for the note. They have not been calibrated against any run. If a measured stock-deck number shows a threshold is unreachable for a reason the note did not foresee, the change goes back to the note, not into the run.
+These bands were proposed before any run. #437 measured them; the
+rows that already carry a result are marked below, and the measured
+table follows the proposed one. If a measured stock-deck number
+shows a threshold is unreachable for a reason the note did not
+foresee, the change goes back to the note, not into the run.
 
 | quantity at 1000 s | P64 vs stock | P32 vs stock |
 |---|---|---|
@@ -1749,19 +1888,75 @@ These are first proposals for the note. They have not been calibrated against an
 | limiter or repair activations | reported (expected 0) | reported (expected 0) |
 | saturation failures (row 0 for retry, `thermo.temp_solve` from row 1) | 0 | 0 |
 
+**Measured at #437.** The gate-4 bands above were proposed before the
+run. #437 measured them on an RTX 5090 with kintera 2.7.4, strict CUDA
+graph capture, CFL 0.9, limiter on, `ftol: 1e-8` and 1000 s, with S the
+stock `bryan.yaml` (key off) and P64/P32 the perturbation form.
+
+| gate / row | measured | result |
+| --- | --- | --- |
+| (b) θ_e min, P64−S (LMARS) at 100/50/25 m | 0.0557 / 0.0311 / 0.0166 K, orders +0.84 / +0.91 | pass |
+| (b) max q_l, P64−S | 7.7e-7 / 2.7e-7 / 1.1e-7 relative, orders +1.53 / +1.31 | pass |
+| (b) FP32, P32 vs P64 (hllc) per resolution, bands 0.05 K / 2 % / 5 % | θ_e max 5.7e-5 / 3.4e-4 / 3.6e-3 K; q_l field 8.5e-5 / 4.5e-4 / 9.4e-3 | pass |
+| (b) θ_e max, rescored under CANOE-143 (conserved bound, P no worse than stock): rise of the final max above the initial max at 100/50/25 m | P64 +0.30 / +0.77 / +0.73 K vs stock +0.72 / +1.01 / +1.63 K | pass |
+| (b) q_l field, rescored under CANOE-143 (self-convergence against the arm's own 25 m run, order ≥ 0.5) | error 100 m → 50 m: stock 28.6 % → 13.3 %, order 1.10; P64 30.1 % → 13.3 %, order 1.18 | pass |
+| (a) θ_e overshoot over the initial range, P vs S | 50 m: 0.77 vs 1.02 K; 25 m: 0.74 vs 1.64 K | pass |
+| (a) total energy drift (with ρ g z_c PE), P vs S | 50 m: −2.95e-10 vs −3.07e-10; 25 m: 7.7e-11 (P64), 6.7e-11 (P32) vs 7.9e-11 | pass |
+| (c) max w, relative and location (≤ 1 % / 2 %, 1 cell) | 50 m: 0.14 % (P64), 0.11 % (P32), within 1 cell; 25 m: ≤ 1.6e-4 | pass |
+| (c) Σρ_l V (≤ 1 % / 2 %) | 1.9e-6 (50 m), 6e-7 (25 m) | pass |
+| (c) total water drift (≤ 1e-12 / 1e-7) | P64 2.3e-13, P32 1.1e-9 (50 m); P64 5.5e-13, P32 3.2e-9 (25 m) | pass |
+| (c) dry-air drift (≤ 1e-13 / 1e-8) | P64 0, P32 7.8e-12 (50 m); P64 0, P32 1.9e-12 (25 m) | pass |
+| (c) limiter / repair activations, saturation failures | none in any arm at any resolution; no redo; 0 kintera negative-concentration warnings | pass |
+
+**Rule (b) record for θ_e max and the q_l field, as measured.** Cheng's
+ruling `nhz-20261216-1623-1` (CANOE-143) scores these two rows
+differently, as the measured table above records; the rule (b) record
+stays as measured.
+
+| row | 100 m | 50 m | 25 m | order 100→50 | order 50→25 | rule (b) |
+| --- | --- | --- | --- | --- | --- | --- |
+| θ_e max gap, P64−S (LMARS) | 0.419 K | 0.237 K | 0.902 K | +0.82 | −1.93 | fails |
+| q_l field, ‖Δq_l‖₂ / ‖q_l,S − q_l,env‖₂ | 8.0 % | 4.3 % | 3.8 % | +0.90 | +0.19 | fails |
+
+The two diagnostics behind the ruling, from the saved 1000 s runs:
+
+1. Self-convergence against each arm’s own 25 m run (100 m and 50 m
+   fields block-averaged from 25 m; order = log2(err100/err50)). θ_e max
+   error: stock (LMARS) 0.913 → 0.625 K, order +0.55; P64 (LMARS)
+   0.430 → 0.040 K, order +3.44. q_l field error
+   ‖q_l,r − R(q_l,25)‖₂ / ‖R(q_l,25) − q_l,env‖₂: stock 28.6 % → 13.3 %,
+   order +1.10; P64 30.1 % → 13.3 %, order +1.18. The HLLC arms agree
+   to within 0.05 in order.
+2. θ_e max at 1000 s above the run’s initial max: stock
+   +0.72 / +1.01 / +1.63 K at 100/50/25 m, still rising with
+   refinement; P64 +0.30 / +0.77 / +0.73 K; P32 +0.31 / +0.77 / +0.73 K.
+   Stock’s maximum keeps growing (325.34 → 325.63 → 326.26 K) while P’s
+   levels off (324.93 / 325.40 / 325.36 K), which is what makes the
+   P64−S gap grow at 25 m.
+
+Stock itself misses the note’s original overshoot (1.02 K at 50 m) and
+energy (−3.07e-10) bands, which is why the bands were reset to (a)–(c).
+
 **Moist Gate 1 (CANOE-78).** Initialize from the shared hydrostatic
 reference at zero velocity and zero departure. Require exact-zero
 tendencies and phase increments with either a condensate-free
-reference or sedimentation off. Zoey plans two SNAPy variants:
-a condensate-free reference with fallout enabled, and a
-condensate-bearing reference with sedimentation disabled. Each
-checks that the stored rows are bitwise unchanged after one full
-RK3 step on CPU and CUDA in FP32 and FP64 with CANOE-79 option A,
-closure (ii) and the option (b) write-back. Include an unchanged
-cell with a stored −0.0 and compare its bits after the step. The
-pinned Bryan deck has fallout disabled, so it meets the fallout
-condition.
-The SNAPy Gate 1 tests remain pending.
+reference or sedimentation off. The merged check is `Gate1/MoistRest`
+(`tests/test_perturbation_moist.cpp:338-341` at `0a080867`), with the
+two variants `cloudy_no_fallout` and `clear_with_fallout`, each run
+fresh and resumed from restart, on CPU and CUDA, with CANOE-79 option
+A, closure (ii) and the option (b) write-back; every stored row (IDN,
+momentum, IPR, species) changes by exactly 0. The decks are FP64:
+`make_block` casts the block to `torch::kFloat64` (`:54-59`). The P32
+coverage that landed is the moist no-cast/capture test
+(`tests/test_perturbation_moist_no_cast.py`, 0 / 0 / 3 cross-dtype ops
+per stage, four captured steps in 3 captures bitwise with eager) and
+the limiter write-back test
+(`PerturbationMoist.limiter_write_back_of_a_repair`, FP64 and FP32
+storage, CPU and CUDA), not a P32 rest gate. The −0.0 and NaN
+write-back cases are
+`PerturbationMoist.minus_zero_departure_survives_the_adjustment` and
+`PerturbationMoist.nan_increment_is_written`. The pinned Bryan deck
+has fallout disabled, so it meets the fallout condition.
 [Cheng’s moist Gate 1 ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796748820389579) ·
 [Zoey’s planned verification](https://app.slack.com/archives/C0C2D3PCW20/p1796748842144469) ·
 [Pinned Bryan configuration](https://github.com/chengcli/snapy/blob/2a731e3f2474bd7ea44e30cc656ce0b8b257ac0f/examples/bryan.yaml#L33-L78)
@@ -1810,7 +2005,12 @@ Not counted (tests, examples, docs): a Bryan perturbation deck and test script, 
   FP32-vs-FP64 unit tests under CANOE-74. SNAPy’s use of the
   new API and option (b) use the planned v2.7.0 floor. Captured
   `forward_increments` still depends on the merge and release
-  of #170 (§3.7).
+  of #170 (§3.7). **As merged**, main requires `kintera>=2.7.4`
+  (`CMakeLists.txt:127`, `pyproject.toml:7` at `0a080867`), which carries
+  #170 as `v2.7.3` and the per-species overload as kintera #174; #437 ran
+  its Bryan rows on kintera 2.7.4 and records four captured steps taking
+  3 captures, bitwise with eager, so the capture is no longer gated on a
+  release.
 - **Lane 4.** Zoey proposes discussing a shared masked-write
   encoder for positivity (§3.4). The author handoff is pending.
 
@@ -1983,7 +2183,9 @@ perturbations that require a real transfer.
 The source and algebra checks establish the conditions for the
 closures. The pinned Kintera READY checks cover the reference
 increments under A + (ii) on CPU and CUDA in FP32 and FP64.
-SNAPy moist Gate 1 remains pending. Require a condensate-free
+SNAPy moist Gate 1 passed in #437: every stored row changes by
+exactly 0, fresh and resumed, on CPU and CUDA, in both variants
+(§3.6, L3 as merged). Require a condensate-free
 reference for every settling species or disable fallout,
 as described in Zoey's §3.3a. Bryan's pinned deck satisfies the
 fallout-off condition. The moist rest gate also depends on hydrostatic
@@ -1993,12 +2195,12 @@ balance, the saturation closure, and inactive limiter repairs.
 
 | Detail | Remaining decision or evidence |
 | --- | --- |
-| Reference setup | Verify the SNAPy integration and restart behavior with Kintera v2.7.0. The local setup and restart measurements support using the FP64 master, as distinct from the FP32 round-trip result (§3.4a). |
-| SNAPy acceptance | Run the sealed-deck settling budget, Bryan comparison, and full-step moist rest with the option (b) −0.0 case. #165 supplies the Kintera inactive-cell return. SNAPy write-back verification remains due. |
-| F3 and F4 | Verify the `de = E' - KE` convention in a moving-column test. Admission wording F4(i)–(v) remains open. The deferred sink rest clause belongs to §3.3b. |
-| Deferred surface sink | File the follow-up after the lane 3 SNAPy PR merges. Verify wall scope, step-4.C admission, both VIC schemes, and accepted-step restart bookkeeping there. |
-| F6 and Kintera gaps | Finalize the SNAPy test specifications. Check finite energy before phase adjustment while #166’s NaN-energy behavior remains open. Check tiny supersaturations under the chosen UV solver against #167. |
-| Error estimates | Zoey’s §3.5 and Sihe’s §3.6 remain term-specific hypotheses. Verify the complete stage budget on the admitted decks. |
+| Reference setup | Merged in #437 against kintera 2.7.4, not 2.7.0. The resume now checks `hydro_ref_column_cells`, `hydro_ref_column_faces`, `hydro_ref`, `hydro_ref_species` and `hydro_restart_metadata` one by one and names the missing key; `test_reference_column` adds `restart_without_species` and is 19/19 on the CPU and CUDA builds (#437 finding (5), `9428e111`). The §3.4a distinction between the FP64 master and the FP32 round trip stands as written. |
+| SNAPy acceptance | Merged: the Bryan comparison, the full-step moist rest and the option (b) −0.0 case are in the #437 record (§3.6, L3 as merged). The sealed-deck settling budget is not in that record and remains due. |
+| F3 and F4 | Merged `de` is the stored `E′` less the kinetic energy computed on `total_u(hydro_u)`, in the stored dtype (`src/mesh/meshblock_advance.cpp:437, 449-451` at `0a080867`). No moving-column test is in the merged record. Admission wording F4(i)–(v) remains open. The deferred sink rest clause belongs to §3.3b. |
+| Deferred surface sink | #437 merged, so the follow-up can be filed. Verify wall scope, step-4.C admission, both VIC schemes, and accepted-step restart bookkeeping there. |
+| F6 and Kintera gaps | kintera #166 (NaN energy leaves a cell unchanged) and #167 (the kkt dead zone) are both still open in Backlog. Finalize the SNAPy test specifications against them. |
+| Error estimates | Zoey’s §3.5 and Sihe’s §3.6 remain term-specific hypotheses. The §3.6 rows that #437 measured carry their results; the complete stage budget on the admitted decks is still unmeasured. |
 
 Sihe’s handoff and Zoey’s revision 2 define proposals. The common
 notation uses $B,C,A$ for offset-free thermal energy, volumetric heat
@@ -2008,6 +2210,99 @@ $e'=E'-\mathrm{KE}$. The phase step keeps $E'$ and total mass and
 momentum fixed. Its species transfer changes $p'$ through the same EOS
 recovery; the $T'$ it also changes is **[dropped in #437: the SNAPy
 perturbation recovery forms p′ only at `51e747b3`]**.
+
+#### L3 as merged (#437)
+
+Lane 3's SNAPy half landed in
+[#437](https://github.com/chengcli/snapy/pull/437), merged into main on
+2026-12-17 as `223b2f85c55488a98b6ca56c1ae5a2bb75b693d8`, a squash of PR
+head `51e747b310acf6b9c0dc0391caa79816a4b0601e` on base
+`629ec1bbd38372463c3ef4835a722007c5bb9ec1` (21 files, 979 insertions, 57
+deletions). SNAPy 3.1–3.6 above stay as written; this subsection records
+where the merged code differs from them.
+
+**What landed.** Under the key: the `ideal-moist` species rows of `hydro_u`
+hold `ρ_i − ρ_i,h(z)`, and `add_/sub_reference_`, `total_u` and
+`IdealMoist::perturbations()` read them as departures
+(`src/hydro/hydro.cpp:699-726`, `src/eos/ideal_moist.cpp:104-111` at
+`0a080867`); the phase step is CANOE-79 option A with closure (ii), one
+FP64 kintera `forward_increments` solve per step after the last RK stage
+about the stored FP64 reference, with the write-back
+`rows.copy_(torch::where(inc.eq(0), rows, rows + inc))`
+(`src/mesh/meshblock_advance.cpp:440-459, 502-507`); the conserved limiter
+on one totals clone per call in the stored dtype with a masked write-back
+(§3.4); the settling flux reading the upwind cell's primitive totals
+(CANOE-78) and entering the face-mass work once, with the bottom sealed
+exactly as on main and the surface sink (§3.3b) deferred; the per-species
+pressure overload of Kintera §3.2; the FP32 reductions behind `hydro.lim_flux`,
+`hydro.lim_cut` and the withheld-mass comparison
+(`src/hydro/flux_positivity.cpp`), recorded as monitors and not as
+cross-device or cross-precision gates; the restart refusal that names the
+missing key; and the Bryan deck. `examples/bryan.cpp` passes the
+bubble-free environment as the reference column under the key, and
+`examples/bryan_perturbation.yaml` is `bryan.yaml` with `perturbation: true`,
+`precision: float32`, a `reference-column` entry and `hllc`. Out of scope,
+as in the charter: the vertical implicit correction, embedded boundaries,
+conversion order 4, `moist-mixture` and temperature-dependent heat
+capacities. The GIL release around `Mesh.initialize` (`python/csrc/pymesh.cpp`,
+`373cb1e5`, Jiheng's fix) rides along, with
+`tests/test_mesh_initialize_gil.py`.
+
+**Key-off parity.** The #437 body records sha256 of `hydro_u`, `scalar_s`
+and `hydro_w` after 10 steps of the `test_reference_column.yaml` probe deck,
+key off, hllc, one tracer, dt 0.2, FP64 and `precision: float32`, against
+main `629ec1bb`: all six pairs identical on cpu (CPU build, GPU hidden) and
+on cuda:0 (CUDA build). The thermo-diagnostic upcast in
+`src/output/load_diag_output_data.cpp` was measured to change no written
+file with the key off (7/7 files byte-identical, with and without
+`dynamics.anomaly`).
+
+**Gates.** Moist Gate 1 passes: every stored row changes by exactly 0,
+fresh and resumed, on CPU and CUDA, in `cloudy_no_fallout` and
+`clear_with_fallout` (§3.6). The gate-4 rows are in §3.6, measured on an
+RTX 5090 with kintera 2.7.4, strict CUDA graph capture, CFL 0.9, limiter on,
+`ftol` 1e-8 and 1000 s, with the gate driver outside the repository. The
+body's speed record, which is not a campaign gate: graph instantiations per
+65-step run went from 131 to 3 after `e8e096f3` with the results bitwise
+unchanged, and on an idle RTX 5090 (graph mode, dt 0.13 s, 300 steps, three
+alternating rounds) the median ms/step at `a0562423` was P32-hllc 4.55
+against stock S-hllc 5.72, where before the fix it was 33.81 against 5.51;
+Bryan to 1000 s took 45.6 s (was 293 s).
+
+**Tests.** The body maps each promise to a test: `Gate1/MoistRest.rows_bitwise_after_rk3_and_restart`
+and `phase_adjustment_bitwise_fresh_and_resumed` for the departure rows and
+key-on rest; `PhaseWriteBack.skips_exact_zero_writes_nan`,
+`PerturbationMoist.minus_zero_departure_survives_the_adjustment` and
+`PerturbationMoist.nan_increment_is_written` for option (b), RED/GREEN at
+`95135712` on CPU and CUDA; `test_perturbation_moist_no_cast.py` for the
+0 / 0 / 3 cross-dtype ops per stage and four captured steps taking 3
+captures bitwise with eager; `Gate1/MoistRest.*/clear_with_fallout` for
+§3.3a; and `PerturbationMoist.limiter_write_back_of_a_repair` for the limiter
+write-back, in FP64 and FP32 storage on CPU and CUDA. At the merged head
+`ctest -L "fp32|perturbation|capture|moist"` is 53/53 on the CUDA build and
+50 run with 48 passed and 2 skipped, plus 1 disabled, on the CPU build; `-R restart`
+is 9/9 and `-R test_mesh_initialize_gil` 1/1 on both. The full all-label run
+at `95135712` is 325 tests with 320 passed, 3 skipped and 2 failed on CUDA
+(`test_exchange_ucx_cuda`, which needs a second GPU and fails on main too,
+and `test_straka`, whose `pd-combine` step loaded an older snapy from the
+shared environment), and 290 with 259 passed, 26 skipped, 4 disabled and 1
+failed on CPU; no lane-3 test fails in either.
+
+**Not in #437.** The sealed-deck settling budget, the moving-column test of
+the `de = E′ − KE` convention, a stock comparison with fallout enabled, T′
+(dropped by `a20bc6aa`, since nothing read it), and the surface sink of
+§3.3b. The body's own open items are the kkt dead zone and the NaN-energy
+behaviour, which are kintera #167 and #166, both still open in Backlog.
+
+**Net src lines.** 199 added and 53 removed, net 146, by
+`git diff --numstat 629ec1bb 223b2f85 -- src`; 153 and 52, net 101, under
+the ruled filter (`git diff -U0 629ec1bb 223b2f85 -- src`, counting `+`/`-`
+lines whose stripped text is not empty and does not start with `//`, `/*` or
+`*`). The body's counts are against PR head `a20bc6aa`; recomputed against
+the squash they are the same. Counting `python/csrc` as well gives 204 − 54 =
+150 by numstat and 157 − 53 = 104 under the filter. Tests, examples and docs
+are not counted. 101 against this lane's 300-line budget, where the
+source-read estimate was ≈175.
 
 ### Lane 4 — passive tracers (CANOE-71)
 
@@ -2742,17 +3037,19 @@ roll-up with the 2,000-line campaign total.
 
 | Lane | Net src evidence | Budget or status |
 | --- | --- | --- |
-| 1. Cartesian dry core | 433 reported by Xinyue against kickoff main with the stage path included | 700. Pending the lane PR’s count under the ruled filter. Earlier source-read estimate ≈575. |
-| 2. FP32 and speed | ≈175, source-read estimate | 300. Measured count pending. |
+| 1. Cartesian dry core | Lanes 1 and 2 landed together in #435 (`b95773bf`): 513 net `src/` under the ruled filter, 703 by numstat, for both lanes together. The repository does not split them, and Xinyue’s reported 433 is not reproducible from the merged sources. | 700. Measured, with lane 2, in L1/L2 as merged. Earlier source-read estimate ≈575. |
+| 2. FP32 and speed | The same merged total as lane 1: 513 net ruled, 703 by numstat, both lanes together | 300. Measured, with lane 1. The gate-3 speed ratio is not in the merged record. |
 | 3. Kintera | +92 verified merged net `src/` (+78 for #164, +14 for #165) | 150. Separate cache follow-up excluded from the merged count. |
-| 3. SNAPy moisture | ≈175, source-read estimate | 300. Measured count pending. Deferred sink excluded. |
+| 3. SNAPy moisture | 101 net under the ruled filter (153 − 52), 146 by numstat (199 − 53), for #437’s squash `223b2f85` against `629ec1bb` | 300. Measured, in L3 as merged. Deferred sink excluded. |
 | 4. Tracers | Design only | Count and command due with a future code PR. |
 | 5. Cubed sphere | ≈195, source-read estimate | 300. Measured count pending. |
 
-The provisional subtotal from lane 1’s reported 433 and lane 3
-Kintera’s verified 92 is 525 lines against 2,000. Source-read
-estimates and the unmeasured lane 4 are excluded from that subtotal.
-Update the subtotal as lane PRs supply their ruled counts.
+The measured subtotal from lanes 1 and 2 together (#435, 513 net) and
+lane 3 Kintera’s verified 92 is 605 lines against 2,000; adding lane 3’s
+SNAPy half (#437, 101 net) gives 706. Lane 4 is unmeasured and lane 5’s
+count is still an estimate. Xinyue’s reported 433 is not reproducible
+from the merged sources and is not used here. Update the subtotal as the
+remaining lane PRs supply their ruled counts.
 [Sihe’s rev 3 roll-up basis](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L106-L122)
 
 ## Open decisions and follow-ups
@@ -2771,7 +3068,12 @@ Update the subtotal as lane PRs supply their ruled counts.
   lane-1 PR raises the dependency floor to Kintera v2.7.0 under
   CANOE-89. Run the two CANOE-78 moist Gate 1 variants with the
   option (b) −0.0 case. Keep captured `forward_increments`
-  gated on #170’s merge and release.
+  gated on #170’s merge and release. **Merged:** the floor at main is
+  `kintera>=2.7.4` (`CMakeLists.txt:127`, `pyproject.toml:7` at `0a080867`),
+  which carries #170 as `v2.7.3`; #437 ran both CANOE-78 Gate 1 variants and
+  the −0.0 case on CPU and CUDA, and four captured steps take 3 captures
+  bitwise with eager, so the capture is no longer gated. What remains is the
+  sealed-deck settling budget and the surface sink of §3.3b.
 - Run Straka Gate 2 with the stock energy rows. If it shows an
   energy-flux error, bring Cheng the measurements and line cost.
   Count any approved enthalpy split against the roughly 2,000-line
@@ -2779,7 +3081,16 @@ Update the subtotal as lane PRs supply their ruled counts.
   Obtain Xinyue’s exact prototype commands and validate paired
   SNAPy accuracy and timings. Lane 1 plans ideal-gas admission
   on the pushed stage-path head. Gate 3 still needs that full
-  head and the matching reference-column YAML.
+  head and the matching reference-column YAML. **Merged:** the stock
+  Riemann energy rows and the `ideal-gas` admission are in #435
+  (`b95773bf`), whose key-off parity arm hashes the stock FP64 Straka deck
+  against main `20bf2c85` on cpu and cuda, and whose body records the
+  Gate 2 storage half as passed under CANOE-138 at `ef39d406`. The
+  enthalpy-departure split reached main in #439’s squash `0a080867`
+  through `a630d9cc` (L5.10) and is counted there. Not in the merged
+  record: the Gate 2 accuracy run’s θ′ fields, front position and drift at
+  300, 600 and 900 s, Xinyue’s exact prototype commands, and the gate-3
+  speed ratio.
 - Reconcile the candidate thresholds with the missing original kickoff and
   campaign gate specifications. Confirm fixtures, norms, backend coverage
   and fallback limits. Gate 3's quotation is preserved in lane 2.
@@ -2791,6 +3102,12 @@ Update the subtotal as lane PRs supply their ruled counts.
   report the moist EOS pressure diagnostic on lane 1’s pushed
   implementation. Agree and document the x1 interpolation when a
   face reader needs it. Lane 5 owns the radial recurrence.
+  **Merged:** the builder and `tests/test_reference_column.cpp` landed in
+  #435, with p_c the mean of its faces on every exit of the cell
+  iteration; #439 replaced the face-mean step with the exact hydrostatic
+  point values (L5.10), so the two-ulp bound no longer describes the
+  merged builder. The x1 interpolation for a face reader and the moist EOS
+  pressure diagnostic are not in the merged record.
   [Builder ruling](https://app.slack.com/archives/C0C2D3PCW20/p1796760898443969)
 
 Lane reviewers can review their own sections in the draft PR. The
