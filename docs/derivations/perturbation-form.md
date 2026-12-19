@@ -2666,6 +2666,73 @@ inside the max, and the ratio to their maximum. Add the item-3 and
 check (c) results. Include the base sha, the device, the exact command
 and the deck YAML.
 
+#### L5.10 Lane 5 as merged: the builder fix, the wall-ghost fix and its remainder
+
+Lane 5 landed as [#439](https://github.com/chengcli/snapy/pull/439), merged into
+main as `0a0808679acebc75d0510f38490cd109d27e308b` (tag `v3.2.3`), tree
+`c163c7abfab388ea6b8ba284cb6d42498f38eeee`; option (b) (CANOE-136, `a630d9cc`)
+reaches main with it. L5.1–L5.9 above stay as written; this subsection records
+where the merged code differs from them.
+
+**Builder fix (`029c4b51` RED, `9238d191`, `bd4123b4`).** The builder no longer
+takes $p_c$ as the mean of its two faces and solves the faces from
+$p_{hi}-p_{lo}=\mathrm{grav1}\,\rho_c\,\Delta z$. That face-mean step left $p_c$
+$O(\Delta z^2)$ off the point value of the column, and the key-on x1 operator,
+which is the key-off one minus that operator applied to the column, carried the
+offset as a $t=0$ imbalance. The column is now the exact hydrostatic solution of
+$dp/dz=\mathrm{grav1}\,\rho$ with $\rho=p\,a/T$ of the deck profile, as point
+values at the faces and at the cell centres: with $s=\ln p$ for a $T$ profile and
+$s=p^\kappa$ for a $\theta$ profile, $ds/dz$ depends on $z$ alone, so $s$ is
+integrated from the bottom face, split at the table heights, with 8-point
+Gauss–Legendre on each smooth piece (`src/hydro/reference_column.cpp`). That file
+is compiled with `-ffp-contract=off` under GCC and Clang (`src/CMakeLists.txt`),
+so a host that would fuse `a*b+c` cannot change the column's bits. The contract
+moves with it: `test_pert_sphere --case reference` asks for $p$ at faces and
+centres within `1e-14` of the column's exact solution, in place of a C1 residual
+bound.
+
+The trade, measured on a CPU build whose tree is main's: with $p_c$ the centre
+point value, the old round-off metrics are no longer round-off.
+`test_reference_column` prints the C1 residual $\max|dp+g\rho_c\,dz|/p$ at
+`4.32e-08` (uniform) and `1.21e-06` (stretched), against closed-form errors of
+`3.66e-15` / `3.72e-15` (faces / centres, uniform) and `6.04e-15` / `5.92e-15`
+(stretched). On the JW06 C24 column at 26 levels, $\max|p_c-\text{face mean}|/p_c$
+is `4.63e-3`.
+
+**Wall-ghost fix, option (b) (`07f97f7a` RED, `861d50e3`).** At a reflecting x1
+wall the departure ghosts took $\rho'$ by even parity and $p'$ by even parity of
+its non-hydrostatic part, which forces the vertical gradient of $\rho'$ to zero
+at the wall. The merged code (`src/hydro/hydro_forward.cpp`, inside
+`options->perturbation()`) continues $\rho'$ linearly from the last two cells and
+marches $p'$ from the wall cell through the ghosts with the trapezoid rule
+$dp'/dz=\mathrm{grav1}\,\rho'$. A state equal to the column has zero departures
+and the fill maps zero to zero, so rest stays exact; the key-off path is
+untouched. The fill is unguarded: the reconstruction runs with `floor=false`, and
+Sihe's probe measured the minimum ghost total $\rho/\rho_{\rm ref}$ at `0.923` at
+the bottom wall and `0.849` at the top through 24 h at 26 levels (#439).
+
+The gate is `test_pert_jw06_balance` (JW06 C24, 26 levels, CPU, FP64, one RK3
+stage 0): levels 3 to 22 key-on at most key-off, and the bottom wall cell at most
+`WALL_BOUND = 5` times key-off. Measured on the same build: levels 3 to 22
+`5.5372e-05` against `6.3662e-05` (`0.870×`), and the bottom wall cell
+`2.9236e-03` against `1.3540e-03` (`2.159×`); with the even-parity ghosts the
+bottom cell was `4.17e-02` against `1.35e-03` (`30.8×`), as the test records.
+
+**Remainder (open, tracked in [#439](https://github.com/chengcli/snapy/pull/439)).**
+The bottom wall cell is `2.16×` key-off at 26 levels and `17.6×` at 52 levels (my
+own 52-level probe gives `1.6470e-03` against `9.3690e-05`, `17.58×`), so it grows
+with refinement. The other wall levels are printed, not gated: at 26 levels
+`2.914×`, `0.694×`, `3.015×`, `5.811×` and `14.022×` (top cell). The cause is a
+local wall-cell flux/source error: the face-pressure difference across the wall
+cell does not converge with $\Delta z$ (`3.5e-3` to `3.3e-3` N m⁻³ from 26 to 52
+levels) while the next cell converges, and key-off cancels the term with its
+well-balanced source. No wall-face variant removes it: $L=R$, a hydrostatic wall
+face and second-order near-wall faces were tried. The $\rho'$ fill is linear in
+cell index, so it is exact on JW06's uniform x1 grid and first order on a
+stretched one.
+
+**Round 2.** Under Xi Zhang's answer of 12-18, gate 6 (JW06) and lane 4 (tracers, CANOE-71) are round-2 items: lane 4 starts with the near-zero tracer cause check (the positivity hit counter on the FP32 arm), then an author is named and the three #419 gates run on main; gate 6 is scored once, after the surface-pressure definition and the T850 floor are settled.
+
 ## Campaign line-budget roll-up
 
 Count net `src/` additions minus removals against each lane
