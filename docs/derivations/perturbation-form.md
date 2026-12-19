@@ -761,8 +761,21 @@ keeps its current metric handling. The merged admission block
 column, `anomaly` and `perturbation-flux`, an EOS other than
 `ideal-gas` or `ideal-moist`, a Riemann solver other than `lmars` or
 `hllc`, conversion order 4, a non-Cartesian grid, and gravity not
-along $-x_1$; it does not refuse EB or the vertical implicit
-correction, which the proposal above did. CANOE-79 places the once-per-step FP64
+along $-x_1$; it does not refuse the vertical implicit correction,
+which the proposal above did. EB is refused separately:
+`src/mesh/meshblock_eb.cpp:518` (the same line at `b95773bf` and
+`0a080867`) is
+`TORCH_CHECK(!phydro->options->perturbation_flux() && !phydro->anomaly(), "embedded boundaries require total-state dynamics")`,
+and `Hydro::anomaly()` is `options->anomaly() || options->perturbation()`
+(`src/hydro/hydro.hpp:238` at `b95773bf`, `:252` at `0a080867`), so any
+embedded boundary refuses the key through that accessor rather than
+through the `hydro.cpp` admission block. At `0a080867`
+`src/hydro/hydro.cpp:507-510` restricts the FP32 vertical solve to
+Cartesian ideal-moist, which limits the solve and does not refuse the
+key with `icorr`. At `0a080867` the same block also admits
+`gnomonic-equiangle` with the `cubed-sphere` layout
+(`src/hydro/hydro.cpp:141-155`), so "a non-Cartesian grid" describes
+`b95773bf` and not main. CANOE-79 places the once-per-step FP64
 option A phase call after the last RK stage, outside the no-cast
 probe’s stage window. Gate 3 uses stock ideal-gas Straka with a
 passive tracer and no moist species, so it never reaches the phase call.
@@ -1118,7 +1131,9 @@ and `forward_perturbations` admitting `lmars` as well as `hllc`
 (`src/riemann/riemann.cpp`, +18 −4 in this merge). The key admits `ideal-gas`
 and `ideal-moist`, `lmars` or `hllc`, conversion order 2, Cartesian grids and
 gravity along $-x_1$ only, and refuses a missing reference column, `anomaly`
-and `perturbation-flux` (`src/hydro/hydro.cpp` at `b95773bf`). Setup refuses an
+and `perturbation-flux` (`src/hydro/hydro.cpp` at `b95773bf`). An embedded
+boundary refuses the key separately, at `src/mesh/meshblock_eb.cpp:518`
+through `Hydro::anomaly()` (L2.1). Setup refuses an
 unequilibrated reference and x1 walls without parity, and p′ is mirrored at a
 reflecting x1 wall without its hydrostatic part (later replaced by the
 wall-ghost fill of L5.10).
@@ -1837,7 +1852,7 @@ nonzero settling between cells.
 
 **The merged write-back.** One totals clone per limiter call: `tot` is formed once for KE and `UT->I` and reused by the repairs, with rows `0..ICY-1` copied back from `cons` after the energy floor, an exact copy (#437 review finding (1), `226543ca`). The write-back is a single masked difference — `rows + (now − old)` when the clone dtype matches the stored dtype and `(rows.to(kFloat64) + (now − old)).to(rows dtype)` otherwise, copied only where `now ≠ old` (`src/eos/equation_of_state.cpp:498-505` at `0a080867`). `PerturbationMoist.limiter_write_back_of_a_repair` covers it for FP64 and FP32 storage on CPU and CUDA (#437 finding (3), `b630f957`).
 
-**Proposed key-off parity gate.** Every new branch is guarded by the perturbation key. Without it, the species reference is never subtracted. `apply_conserved_limiter_` keeps its anomaly and totals branches exactly as at S, including the `limit_totals_` override `totals=true` (`S:src/eos/ideal_moist.hpp:91-93`), and the saturation write-back stays at `:443`. With the key on, cells where no floor or repair is active also keep their bits, because write-backs are masked. Exact rest additionally requires a consistent hydrostatic reference, phase closure and an inactive fallout tendency. FP64 runs keep `ftol` at 1e-8 (§3.2), and the fp32 ctest labels run the anomaly path, not the new key. The proposed CPU key-off gate would check this source-based expectation.
+**Proposed key-off parity gate.** Every new branch is guarded by the perturbation key. Without it, the species reference is never subtracted. `apply_conserved_limiter_` keeps its anomaly and totals branches exactly as at S, including the `limit_totals_` override `totals=true` (`S:src/eos/ideal_moist.hpp:91-93`), and the saturation write-back stays at `:443`. With the key on, cells where no floor or repair is active also keep their bits, because write-backs are masked. Exact rest additionally requires a consistent hydrostatic reference, phase closure and an inactive fallout tendency. FP64 runs keep `ftol` at 1e-8 (§3.2), and the fp32 ctest labels select key-on tests as well, for example `test_fp32_init_departures_python` (labels `python;hydro;perturbation;fp32-dynamics`, `tests/CMakeLists.txt:659` at `0a080867`). The proposed CPU key-off gate would check this source-based expectation.
 
 Lane 4's tracer positivity limiter needs the same "total in FP64 where active, write the masked difference" encoder. I'd share one helper with Linfeng rather than write two.
 
@@ -2278,8 +2293,9 @@ key-on rest; `PhaseWriteBack.skips_exact_zero_writes_nan`,
 0 / 0 / 3 cross-dtype ops per stage and four captured steps taking 3
 captures bitwise with eager; `Gate1/MoistRest.*/clear_with_fallout` for
 §3.3a; and `PerturbationMoist.limiter_write_back_of_a_repair` for the limiter
-write-back, in FP64 and FP32 storage on CPU and CUDA. At the merged head
-`ctest -L "fp32|perturbation|capture|moist"` is 53/53 on the CUDA build and
+write-back, in FP64 and FP32 storage on CPU and CUDA. At `a20bc6aa`, whose
+only difference from the merged head is clang-format whitespace in two test
+files, `ctest -L "fp32|perturbation|capture|moist"` is 53/53 on the CUDA build and
 50 run with 48 passed and 2 skipped, plus 1 disabled, on the CPU build; `-R restart`
 is 9/9 and `-R test_mesh_initialize_gil` 1/1 on both. The full all-label run
 at `95135712` is 325 tests with 320 passed, 3 skipped and 2 failed on CUDA
@@ -2799,7 +2815,8 @@ the count and command.
 - **T7. Mean wind (item 5, CANOE-138).** Run the item-4 table on
   Cartesian Straka with a uniform 50 m/s x2 wind, on CPU and CUDA,
   under `nhz-20261215-2157-1`. L5.9 gives the deck, the gate and the
-  escalation. The lane-5 code PR records a cubed-sphere companion.
+  escalation. The lane-5 code PR records no cubed-sphere companion for
+  this deck (L5.10).
 - **T6. Metric cache.** With the new key on, compare every cached
   value to the single cast of its FP64 source and check the
   pressure operators at zero departures. With the new key off,
@@ -2852,7 +2869,7 @@ come from the revision-1 standalone model.
 
 #### L5.9 Item 5 gate: the item-4 table at a mean wind of 50 m/s (CANOE-138, CANOE-139)
 
-*Thresholds stated before any run. No run exists for this gate yet. No
+*Thresholds stated before the run; the result is in L5.10. No
 number below is a measurement unless it is labelled as one.*
 
 **Rulings.** Item 5 of Cheng’s ruling `nhz-20261214-1152-1` on
@@ -2894,10 +2911,10 @@ The gate measures whether the yardstick holds there.
 | x1 boundaries | Reflecting, as in the stock deck. |
 | Arms | pert64, fp32pert and the storage-only arm. All three run on this deck, base and device. The storage-only arm is re-measured on this deck, not reused from item 4. The scoring paragraph under the gate defines each arm’s table-cell value. |
 
-**Cubed-sphere companion (answer 1a).** The lane-5 code PR records a
-cubed-sphere run with a 50 m/s mean wind: the same three arms, rows and
-times, on CPU and CUDA. It does not gate. A clear miss there also goes
-back to Cheng.
+**Cubed-sphere companion (answer 1a).** The lane-5 code PR (#439) records no
+cubed-sphere run with a 50 m/s mean wind. Its only companion arm is the
+52-level stock JW06 24 h arm of L5.10, so this companion did not run in
+round 1. It does not gate. A clear miss there would also go back to Cheng.
 
 Checks on the deck, from arithmetic only:
 - The bubble advects $U t = 5$ km by 100 s and 15 km by 300 s, inside one
@@ -2994,7 +3011,8 @@ point value, the old round-off metrics are no longer round-off.
 (stretched). On the JW06 C24 column at 26 levels, $\max|p_c-\text{face mean}|/p_c$
 is `4.63e-3`.
 
-**Wall-ghost fix, option (b) (`07f97f7a` RED, `861d50e3`).** At a reflecting x1
+**Wall-ghost fill (`07f97f7a` RED, `861d50e3`; the arm #439's tables label
+(b), which is not CANOE-136 option (b)).** At a reflecting x1
 wall the departure ghosts took $\rho'$ by even parity and $p'$ by even parity of
 its non-hydrostatic part, which forces the vertical gradient of $\rho'$ to zero
 at the wall. The merged code (`src/hydro/hydro_forward.cpp`, inside
@@ -3013,7 +3031,32 @@ stage 0): levels 3 to 22 key-on at most key-off, and the bottom wall cell at mos
 `2.9236e-03` against `1.3540e-03` (`2.159×`); with the even-parity ghosts the
 bottom cell was `4.17e-02` against `1.35e-03` (`30.8×`), as the test records.
 
-**Remainder (open, tracked in [#439](https://github.com/chengcli/snapy/pull/439)).**
+**Day-1 criterion (#439's criterion change).** #439 replaced the agreed
+$t=0$ bounded-ratio criterion with a day-1 one, because no variant bounds the
+ratio. On JW06 C24 at 52 levels, P64, $\Delta t = 0.8178684$ s, scored on the
+column-weight ps drift: band 1 is (b)/stock $\le 2.19\times$ rms and
+$\le 1.92\times$ max at 24 h, and both pass. The gating pairing at 24 h is
+(b) 5.76 / 30.60 Pa against stock (Sihe, L40S) 6.099 / 28.86 Pa, that is
+`0.94×` / `1.06×`. The non-gating 1080 Ti stock companion at 24 h (step 105641)
+is 6.0989 / 28.8581 Pa; paired with (b) 5.7609 / 30.6049 Pa it gives `0.945×`
+rms and `1.061×` max. The 52-level ghost positivity is $\ge$ `0.931` at the
+bottom wall and $\ge$ `0.842` at the top, against `0.923` / `0.849` at 26 levels.
+
+**Item-5 mean-wind gate (`861d50e3`, carried bitwise to `3eb480cd`).** The
+rerun of L5.9's deck is in #439's body, under ruling `nhz-20261216-1403-1`.
+At `861d50e3` CPU passes 16/16 gating cells with worst cell `2.658`
+($\theta'$, 100 s) and CUDA passes 16/16 with worst `2.546` ($\theta'$, 100 s),
+and the item-3 one-step bound passes on every row. Check (c) at 300 s is
+`5.44e-4` K / `1.87e-2` Pa on CPU and `5.07e-4` K / `4.84e-2` Pa on CUDA.
+Sihe's independent L40S run passes with worst `0.886` (CPU) and `0.849` (CUDA)
+on the ruling scale. The per-grid-cell reading, recorded and not gating, is 13
+failing grid points on CPU and 21 on CUDA, all at 100 s. The 36/36 state-hash
+proof in #439's body carries these results from `861d50e3` to `3eb480cd`.
+
+**Remainder (open).** #439 was merged on 2026-12-18 and is closed, so it no
+longer tracks this; the lane-5 review of this note records the remainder as
+handed to round 2 as R2-2 (CANOE-72) with gate 6.
+[Lane-5 review](https://github.com/chengcli/snapy/pull/419#pullrequestreview-6424995794)
 The bottom wall cell is `2.16×` key-off at 26 levels and `17.6×` at 52 levels (my
 own 52-level probe gives `1.6470e-03` against `9.3690e-05`, `17.58×`), so it grows
 with refinement. The other wall levels are printed, not gated: at 26 levels
@@ -3026,7 +3069,19 @@ face and second-order near-wall faces were tried. The $\rho'$ fill is linear in
 cell index, so it is exact on JW06's uniform x1 grid and first order on a
 stretched one.
 
-**Round 2.** Under Xi Zhang's answer of 12-18, gate 6 (JW06) and lane 4 (tracers, CANOE-71) are round-2 items: lane 4 starts with the near-zero tracer cause check (the positivity hit counter on the FP32 arm), then an author is named and the three #419 gates run on main; gate 6 is scored once, after the surface-pressure definition and the T850 floor are settled.
+**L5.5's S6.** Embedded boundaries are refused under the key, but by a
+different route than L5.5 states: the check is
+`src/mesh/meshblock_eb.cpp:518` with `Hydro::anomaly()`
+(`src/hydro/hydro.hpp:252` at `0a080867`), not the `hydro.cpp` admission
+block, and it covers the sphere as well.
+
+**Net src lines.** Under the campaign rule (`git diff -U0 <base> <head> --
+src`, blank and comment-only lines dropped): lane 5 against `a630d9cc` is
++248 −113 = **135**; option (b) `a630d9cc` against `223b2f85` is +228 −44 =
+**184**; the whole PR against `223b2f85` is +424 −105 = **319**. These are
+#439's body counts.
+
+**Round 2.** Under Xi Zhang's answer of 12-18, gate 6 (JW06) and lane 4 (tracers, CANOE-71) are round-2 items: lane 4 starts with the near-zero tracer cause check (the positivity hit counter on the FP32 arm), then an author is named and the three #419 gates run on main; gate 6 is scored once, after the surface-pressure definition and the T850 floor are settled. The wall-cell remainder above went to round 2 with gate 6, as R2-2 (CANOE-72).
 
 ## Campaign line-budget roll-up
 
@@ -3042,12 +3097,13 @@ roll-up with the 2,000-line campaign total.
 | 3. Kintera | +92 verified merged net `src/` (+78 for #164, +14 for #165) | 150. Separate cache follow-up excluded from the merged count. |
 | 3. SNAPy moisture | 101 net under the ruled filter (153 − 52), 146 by numstat (199 − 53), for #437’s squash `223b2f85` against `629ec1bb` | 300. Measured, in L3 as merged. Deferred sink excluded. |
 | 4. Tracers | Design only | Count and command due with a future code PR. |
-| 5. Cubed sphere | ≈195, source-read estimate | 300. Measured count pending. |
+| 5. Cubed sphere | 135 net under the ruled filter (+248 −113) for lane 5 against `a630d9cc`; #439's whole PR against `223b2f85` is 319, of which option (b) (`a630d9cc` against `223b2f85`) is 184 | 300. Measured, in L5.10. L5.6's ≈195 stays as the source-read estimate it was. |
 
 The measured subtotal from lanes 1 and 2 together (#435, 513 net) and
 lane 3 Kintera’s verified 92 is 605 lines against 2,000; adding lane 3’s
-SNAPy half (#437, 101 net) gives 706. Lane 4 is unmeasured and lane 5’s
-count is still an estimate. Xinyue’s reported 433 is not reproducible
+SNAPy half (#437, 101 net) gives 706, and adding #439’s 319 (lane 5’s 135
+plus option (b)’s 184) gives **1025** of 2,000. Lane 4 is unmeasured.
+Xinyue’s reported 433 is not reproducible
 from the merged sources and is not used here. Update the subtotal as the
 remaining lane PRs supply their ruled counts.
 [Sihe’s rev 3 roll-up basis](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L106-L122)
