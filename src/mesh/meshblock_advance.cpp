@@ -4,6 +4,7 @@
 // C/C++
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -211,8 +212,11 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
 
   // (3.B) scalar forward
   if (pscalar->nvar() > 0) {
-    keep_stage_tendency("stage.ds", _stage_ds,
-                        pscalar->forward(dt, scalar_s, vars));
+    auto ds = pscalar->forward(dt, scalar_s, vars);
+    // R2-1 remedy timing (opt-in): candidate 1, the tracer tendency follows
+    // the tracer state
+    if (std::getenv("SNAPY_SCALAR_FP64")) ds = ds.to(scalar_s.scalar_type());
+    keep_stage_tendency("stage.ds", _stage_ds, ds);
     auto mass_corr = phydro->implicit_mass_correction();
     if (mass_corr.defined() && mass_corr.numel() > 0 &&
         vars.count("scalar_r")) {
@@ -348,6 +352,17 @@ void MeshBlockImpl::rk_stage_delta(torch::Tensor const& initial,
   state.copy_(initial.add(d, w1).add(tendency, w2));
 }
 
+void MeshBlockImpl::rk_stage_delta_wide(torch::Tensor const& initial,
+                                        torch::Tensor& state,
+                                        torch::Tensor const& tendency,
+                                        double w1, double w2) {
+  auto const wide = torch::kFloat64;
+  auto i = initial.to(wide);
+  auto d = state.to(wide) - i;
+  auto next = i.add(d, w1).add(tendency.to(wide), w2);
+  state.copy_(next.to(state.scalar_type()));
+}
+
 void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
   auto& freg = phydro->flux_register();
@@ -415,7 +430,17 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
     phydro->peos->apply_conserved_limiter_(hydro_u, /*whole_column=*/true);
 
   if (pscalar->nvar() > 0) {
-    combine(_state.s0(), scalar_s, fut_scalar_ds);
+    static bool const scalar_combine_wide =
+        std::getenv("SNAPY_SCALAR_COMBINE_FP64") != nullptr;
+    if (scalar_combine_wide && scalar_s.scalar_type() == torch::kFloat32) {
+      // R2-1 remedy timing (opt-in): candidate 2, the tracers stay stored in
+      // FP32 and only the combine is evaluated in FP64 before rounding back
+      auto const& weight = pintg->stages.at(stage);
+      rk_stage_delta_wide(_state.s0(), scalar_s, fut_scalar_ds, weight.wght1(),
+                          weight.wght2());
+    } else {
+      combine(_state.s0(), scalar_s, fut_scalar_ds);
+    }
     if (_eb) scalar_s.copy_(torch::where(covered, _state.s0(), scalar_s));
     set_scalar_primitive(vars, scalar_s, hydro_u, *phydro);
   }

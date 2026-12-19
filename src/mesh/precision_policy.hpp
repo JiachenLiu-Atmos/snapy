@@ -2,6 +2,7 @@
 
 // C/C++
 #include <array>
+#include <cstdlib>
 #include <string>
 
 // torch
@@ -53,6 +54,10 @@ class PrecisionPolicy {
       for (auto q : {Quantity::kHydroState, Quantity::kBackup,
                      Quantity::kScalarState, Quantity::kPrimitive})
         _rows[static_cast<int>(q)] = {narrow, narrow};
+    // R2-1 remedy timing (opt-in, no effect unless the variable is set):
+    // candidate 1, the tracer state alone stays wide
+    if (std::getenv("SNAPY_SCALAR_FP64"))
+      _rows[static_cast<int>(Quantity::kScalarState)] = {w, w};
   }
 
   //! the widest dtype a device holds: FP64, except FP32 on MPS (no FP64)

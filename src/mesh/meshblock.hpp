@@ -284,6 +284,12 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   static void rk_stage_delta(torch::Tensor const& initial, torch::Tensor& state,
                              torch::Tensor const& tendency, double w1,
                              double w2);
+  //! R2-1 remedy timing (opt-in): the same delta form evaluated in FP64 and
+  //! rounded back to the state's dtype; the state stays stored in FP32
+  static void rk_stage_delta_wide(torch::Tensor const& initial,
+                                  torch::Tensor& state,
+                                  torch::Tensor const& tendency, double w1,
+                                  double w2);
   void stage_saturation(Variables& vars, StepDt dt, int stage);
   void stage_chemistry(Variables& vars, StepDt dt, int stage);
   void stage_boundaries(Variables& vars, StepDt dt, int stage);

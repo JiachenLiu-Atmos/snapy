@@ -1,6 +1,7 @@
 #pragma once
 
 // C/C++
+#include <cstdlib>
 #include <map>
 #include <string>
 
@@ -28,7 +29,11 @@ class StateStore {
              int64_t nvar_scalar, int64_t nc3, int64_t nc2, int64_t nc1) {
     auto dtype = policy.storage(Quantity::kBackup);
     _u0 = torch::zeros({nvar_hydro, nc3, nc2, nc1}, dtype);
-    _s0 = torch::zeros({nvar_scalar, nc3, nc2, nc1}, dtype);
+    // R2-1 remedy timing (opt-in): candidate 1, the tracer backup follows
+    // kScalarState while the hydro backup stays narrow
+    _s0 = torch::zeros({nvar_scalar, nc3, nc2, nc1},
+                       std::getenv("SNAPY_SCALAR_FP64")
+                           ? policy.storage(Quantity::kScalarState) : dtype);
     reallocate();
   }
 
