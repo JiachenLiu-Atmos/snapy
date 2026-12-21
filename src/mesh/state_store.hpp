@@ -28,7 +28,9 @@ class StateStore {
              int64_t nvar_scalar, int64_t nc3, int64_t nc2, int64_t nc1) {
     auto dtype = policy.storage(Quantity::kBackup);
     _u0 = torch::zeros({nvar_hydro, nc3, nc2, nc1}, dtype);
-    _s0 = torch::zeros({nvar_scalar, nc3, nc2, nc1}, dtype);
+    // the tracer backup follows the tracer state (R2-1), not the hydro backup
+    _s0 = torch::zeros({nvar_scalar, nc3, nc2, nc1},
+                       policy.storage(Quantity::kScalarState));
     reallocate();
   }
 

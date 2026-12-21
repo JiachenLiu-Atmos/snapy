@@ -175,6 +175,17 @@ class HydroOptions:
     def precision(self, value: str) -> "HydroOptions": ...
 
     @overload
+    def tracer_precision(self) -> str:
+        """Tracer precision under dynamics.perturbation with precision:
+        float32. auto keeps the tracer state and its stage tendency in FP64
+        while hydro stays FP32; float32 opts back into plain FP32 tracers.
+        Deck key `dynamics/tracer-precision`."""
+        ...
+
+    @overload
+    def tracer_precision(self, value: str) -> "HydroOptions": ...
+
+    @overload
     def conserve_axial_momentum(self) -> str:
         """dynamics/conserve-axial-momentum: off (default), transport or exact.
         Axial angular momentum (AAM) in flux form on the gnomonic-equiangle

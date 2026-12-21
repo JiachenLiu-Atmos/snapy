@@ -46,7 +46,8 @@ void MeshBlockImpl::_reset_policy(torch::Device device) {
       pcoord->options->type() == "gnomonic-equiangle")
     implicit = "float64";
   policy = PrecisionPolicy(phydro->options->precision(), device, implicit,
-                           phydro->options->perturbation());
+                           phydro->options->perturbation(),
+                           phydro->options->tracer_precision());
 }
 
 void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,

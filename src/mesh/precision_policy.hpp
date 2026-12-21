@@ -12,8 +12,8 @@ namespace snap {
 //! the quantities with a fixed dtype contract (V3 lane X, section 6)
 enum class Quantity {
   kHydroState,   // hydro_u, anomaly form
-  kBackup,       // u0, s0: always the storage dtype
-  kScalarState,  // scalar_s
+  kBackup,       // u0, the hydro backup: always the storage dtype
+  kScalarState,  // scalar_s and its backup s0
   kFlux,         // reconstructed faces and their fluxes
   kReference,    // reference and geometry masters
   kPrimitive,    // hydro_w totals
@@ -33,7 +33,8 @@ class PrecisionPolicy {
   explicit PrecisionPolicy(std::string const& precision = "float64",
                            torch::Device device = torch::kCPU,
                            std::string const& implicit = "auto",
-                           bool perturbation = false)
+                           bool perturbation = false,
+                           std::string const& tracer = "auto")
       : _fp32(precision == "float32"), _perturbation(perturbation) {
     auto const w = wide(device);
     auto narrow = _fp32 ? torch::kFloat32 : w;
@@ -48,11 +49,17 @@ class PrecisionPolicy {
           implicit == "float32" ? torch::kFloat32 : w;
     // dynamics.perturbation with float32 (lane 2): the stored state is the
     // perturbation in FP32, as are its backups, primitives and fluxes; the
-    // reference stays FP64 and is cast once at its readers (TensorCastCache)
-    if (_fp32 && perturbation)
+    // reference stays FP64 and is cast once at its readers (TensorCastCache).
+    // The tracer state is the exception (R2-1): it rides the total dry
+    // density with no reference to cancel, so it and its stage tendency stay
+    // wide; dynamics.tracer-precision: float32 opts back into FP32 tracers.
+    if (_fp32 && perturbation) {
       for (auto q : {Quantity::kHydroState, Quantity::kBackup,
-                     Quantity::kScalarState, Quantity::kPrimitive})
+                     Quantity::kPrimitive})
         _rows[static_cast<int>(q)] = {narrow, narrow};
+      if (tracer == "float32")
+        _rows[static_cast<int>(Quantity::kScalarState)] = {narrow, narrow};
+    }
   }
 
   //! the widest dtype a device holds: FP64, except FP32 on MPS (no FP64)

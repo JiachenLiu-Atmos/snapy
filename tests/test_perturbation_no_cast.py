@@ -82,7 +82,10 @@ def make_case(device, key_on, execution="eager", strict=False):
         cfg["dynamics"]["reference-column"] = {"pressure": 1.0e5, "potential-temperature": [300.0]}
         # Keep HLLC as the reference case for the dry energy split.
         cfg["dynamics"]["riemann-solver"] = {"type": "hllc"}
-        cfg["dynamics"].update({"perturbation": True, "precision": "float32"})
+        cfg["dynamics"].update({"perturbation": True, "precision": "float32",
+                                # R2-1: key-on tracers are FP64 by default;
+                                # this probe keeps the FP32 lane's promise
+                                "tracer-precision": "float32"})
     cfg["integration"].update({"ncycle_out": 0, "execution": execution,
                                "execution-strict": strict})
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:

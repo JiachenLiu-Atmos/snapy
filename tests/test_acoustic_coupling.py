@@ -38,6 +38,9 @@ def make_case(
             "precision": hydro_precision,
             "riemann-solver": {"type": "hllc"},
             "acoustic-filter": active,
+            # R2-1: key-on tracers are FP64 by default; this deck keeps the
+            # FP32 tracer rows it asserts on
+            "tracer-precision": "float32",
         }
     )
     cfg["integration"].update(
