@@ -188,10 +188,10 @@ jobs:
                 -DFULL_TESTS=OFF \
                 -DSNAPY_TEST_PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 
-      - name: Build the library and the example drivers the adios2 tests run
+      - name: Build the library, the example drivers the adios2 tests run and the SST test
         run: |
           cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 4 \
-                --target straka.release shallow_splash.release
+                --target straka.release shallow_splash.release test_adios2_sst.release
 
       - name: Run the adios2 tests
         run: |

@@ -132,7 +132,12 @@ included, as float64; the default is float32; ``time`` is always float64.
 Device-resident fields. The sink takes the fields where the model holds them:
 on a CUDA run with an ADIOS2 built with CUDA every field is Put from device
 memory (no host copy); with an ADIOS2 built without CUDA the sink copies the
-field to the host first. Nothing in the deck selects this.
+field to the host first. Nothing in the deck selects this. ADIOS2 copies a
+device buffer on the CUDA default stream, which does not wait for torch's
+streams, so the sink synchronizes the device before each device Put; a
+``StatsLevel: "0"`` case in ``tests/test_adios2_sst.cpp`` guards that
+ordering (with the default statistics ADIOS2's own min/max pass happens to
+synchronize the device as well, which would hide a missing wait).
 
 Restart. A BP5 stream appends on a restart. The writer numbers every record
 it emits (``file_number``) and the restart file restores that counter, so the
@@ -147,7 +152,23 @@ SST. The stream is opened with ``RendezvousReaderCount 0``, ``QueueLimit 3``,
 (``engine_params`` overrides any of them): the model never waits for a reader,
 a reader may attach late, and a slow reader cannot stall the model (it loses
 steps instead). The queue holds at most three steps of the output payload per
-process stream.
+process stream. A reader that attaches while the stream is open is admitted
+by the writer inside its next output step (SST services late registrations in
+``EndStep``), so it joins at the next output, at the earliest with the newest
+kept step; a reader that must see the first step asks for it with
+``engine_params: {RendezvousReaderCount: "1"}``, which holds the first output
+until a reader is attached. With a reader attached, the step that would
+overfill the queue is the one dropped (ADIOS2 discards the newest step then,
+the oldest when no reader is attached); closing the stream delivers the
+queued steps to an attached reader first. A reader that dies without closing
+(killed) leaves the writer to finish on its own. ``tests/test_adios2_sst.cpp``
+holds one test per promise, with a C++ reader in a child process linked to
+the same ADIOS2 as the writer (SST serves one control manager per process, so
+the reader cannot share the writer's process): no reader; a rendezvous reader
+from ``engine_params`` receiving every step bitwise; a late reader joining at
+the next step; a slow reader losing steps while the writer never waits; the
+reader killed mid-stream; and, on a CUDA build, a field produced on a
+non-default torch stream read back bitwise from BP5.
 
 Reading. ``examples/adios2_reader.py`` assembles a BP5 output from its process
 streams and ``examples/adios2_sst_reader.py`` follows a running SST output;
