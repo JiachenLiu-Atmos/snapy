@@ -422,6 +422,56 @@ set_tests_properties(test_radiating_boundary_python PROPERTIES
 )
 set_property(GLOBAL APPEND PROPERTY SNAPY_PYTHON_TESTS test_radiating_boundary_python)
 
+# lane 5 (adios2 output): the six-panel BP5 layout and the per-rank index files,
+# driven through the shallow_splash example and read back with the adios2
+# Python bindings (skips without ADIOS2, the example binary or the bindings)
+if(ADIOS2 AND BUILD_EXAMPLES)
+  add_test(
+    NAME test_adios2_faces_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_faces_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_faces_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;cubed-sphere"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+  # one stream per process holding several blocks (straka, two processes, two
+  # blocks each): both streams commit every step and the assembled field equals
+  # the combined netcdf file (skips without NETCDF, torchrun or the adios2 /
+  # netCDF4 bindings)
+  add_test(
+    NAME test_adios2_uneven_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_uneven_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_uneven_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+  # a slice that spans blocks (straka, four blocks in x2, two processes, an
+  # x2_slice with planes in three of them): every plane is written once at
+  # its place in the requested list, the missed block writes nothing, and the
+  # assembled field and x2 equal the combined netcdf (same skips)
+  add_test(
+    NAME test_adios2_slice_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_slice_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_slice_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+endif()
+
 # Every python ctest that imports snapy goes through this, so it is enrolled for
 # SNAPY_TEST_PYTHONPATH below; the raw add_test ones drive a built binary and import none.
 function(snapy_add_python_test name)

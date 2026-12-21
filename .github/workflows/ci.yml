@@ -137,3 +137,66 @@ jobs:
             ctest --output-on-failure \
                   -R '^(test_(eos|plm|gloo_one_tensor)\.release|test_python_import_path_python)$'
           fi
+
+  # lane 5 (output formats): one leg with the ADIOS2 option on, so the sink is
+  # compiled on every run and the PR's own adios2 ctests run (the six-panel BP5
+  # layout, one stream per process, a slice spanning blocks; each stream is
+  # read back with the adios2 Python bindings and compared with NetCDF).
+  # Ubuntu only: a macOS leg with ADIOS2 would add a second long build.
+  build-and-test-adios2:
+    needs: pre-commit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Python dependencies
+        run: |
+          pip install wheel numpy pyyaml pytest netcdf4
+          pip install 'torch==2.10.0'
+          pip install setuptools-scm 'pyharp>=2.7.17' 'kintera==2.7.4'
+          # the adios2 Python bindings read the BP5 streams the tests write
+          pip install adios2
+
+      - name: Install NetCDF and ADIOS2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnetcdf-dev libucx-dev libadios2-serial-c++11-dev
+          # the ADIOS2 version this leg builds against (the PR description quotes it);
+          # the c++11-dev name is transitional on newer images, so list the real packages
+          dpkg-query -W -f='ADIOS2 ${Package} ${Version}\n' 'libadios2-serial-*-dev'
+          python -c "import adios2; print('adios2 python bindings', adios2.__version__)"
+
+      - name: Configure CMake
+        run: |
+          cmake -B ${{ github.workspace }}/build \
+                -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+                -DCUDA=OFF \
+                -DNETCDF=ON \
+                -DADIOS2=ON \
+                -DUCX=OFF \
+                -DPNETCDF=OFF \
+                -DBUILD_TESTS=ON \
+                -DBUILD_EXAMPLES=ON \
+                -DFULL_TESTS=OFF \
+                -DSNAPY_TEST_PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+
+      - name: Build the library and the example drivers the adios2 tests run
+        run: |
+          cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 4 \
+                --target straka.release shallow_splash.release
+
+      - name: Run the adios2 tests
+        run: |
+          cd ${{ github.workspace }}/build/tests
+          ctest -L adios2 --no-tests=error --output-on-failure 2>&1 | tee adios2_ctest.log
+          test "${PIPESTATUS[0]}" -eq 0
+          # a skip (exit 125: a missing binding or binary) would pass ctest silently
+          if grep -q 'Skipped' adios2_ctest.log; then echo "an adios2 test skipped"; exit 1; fi

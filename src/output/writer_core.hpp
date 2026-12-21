@@ -39,6 +39,9 @@ struct Frame {
 
   //! one copy per field to the host, cast to float64 once (#350)
   void to_host();
+  //! the values where the model holds them (a sink that accepts the device
+  //! space): the same [nx4, nx3, nx2, nx1] view, contiguous, no copy, no cast
+  void to_frame();
   //! slices, then sums; false when a slice misses this block
   bool transform(MeshBlockImpl const* pmb, OutputOptionsImpl const& op);
   //! how f is written: 'c' cells, '1'-'3' faces along x1-x3, 'z' a column
@@ -224,6 +227,9 @@ void combine_netcdf_blocks_on_root(MeshBlockImpl* pmb,
                                    OutputOptionsImpl const& op,
                                    int file_number);
 std::shared_ptr<Sink> make_pnetcdf_sink(OutputOptionsImpl const& op);
+
+//! the adios2 sink (BP5 or SST), or a throw when the build has ADIOS2=OFF
+std::shared_ptr<Sink> make_adios2_sink(OutputOptionsImpl const& op);
 
 //! a netcdf-legal name: [A-Za-z_][A-Za-z0-9_]*
 std::string sanitize_netcdf_name(std::string name);

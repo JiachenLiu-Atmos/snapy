@@ -77,6 +77,15 @@ void Frame::to_host() {
   }
 }
 
+void Frame::to_frame() {
+  for (auto& f : fields) {
+    auto t = f.data.contiguous();
+    std::vector<int64_t> d4(4, 1);  // [nx4, nx3, nx2, nx1], left-padded
+    for (int i = 0; i < t.dim(); ++i) d4[4 - t.dim() + i] = t.size(i);
+    f.data = t.view(d4);
+  }
+}
+
 bool Frame::transform(MeshBlockImpl const* pmb, OutputOptionsImpl const& op) {
   auto pc = pmb->pcoord;
   auto co = pc->options;
@@ -123,7 +132,7 @@ bool Frame::transform(MeshBlockImpl const* pmb, OutputOptionsImpl const& op) {
           f.data.size(ax) > 1
               ? torch::tensor(std::vector<int64_t>(sel.begin(), sel.end()))
               : torch::zeros({count}, torch::kInt64);
-      f.data = f.data.index_select(ax, idx);
+      f.data = f.data.index_select(ax, idx.to(f.data.device()));
     }
     *lo[dim - 1] = 0;
     *hi[dim - 1] = count - 1;
@@ -237,6 +246,20 @@ std::vector<OutputTypeSpec> const& output_type_table() {
                    return std::static_pointer_cast<OutputType>(
                        std::make_shared<GriddedWriter>(op));
                  }});
+    // the adios2 sink takes the frame as loaded: it accepts both floating
+    // dtypes and narrows to the stream precision itself, and Puts from the
+    // device when its ADIOS2 has GPU support; time is always float64 in the
+    // stream
+    t.push_back({"adios2",
+                 true,
+                 {torch::kFloat64, torch::kFloat32},
+                 {MemorySpace::Device, MemorySpace::Host},
+                 true,
+                 {"engine", "engine_params"},
+                 [](OutputOptions const& op) {
+                   return std::static_pointer_cast<OutputType>(
+                       std::make_shared<GriddedWriter>(op));
+                 }});
     t.push_back(
         {"restart", false, {}, {}, false, {}, [](OutputOptions const& op) {
            return std::static_pointer_cast<OutputType>(
@@ -341,8 +364,16 @@ void prepare_frame(Frame& fr, OutputTypeSpec const& spec) {
   auto dtype = spec.dtypes.front();
   bool host = std::find(spec.spaces.begin(), spec.spaces.end(),
                         MemorySpace::Host) != spec.spaces.end();
+  bool device_ok = std::find(spec.spaces.begin(), spec.spaces.end(),
+                             MemorySpace::Device) != spec.spaces.end();
   for (auto& f : fr.fields) {
     if (!f.data.defined()) continue;
+    // a field the sink accepts as it is (dtype and memory space both listed)
+    // is handed over unchanged
+    bool dtype_ok = std::find(spec.dtypes.begin(), spec.dtypes.end(),
+                              f.data.scalar_type()) != spec.dtypes.end();
+    bool space_ok = f.data.is_cuda() ? device_ok : host;
+    if (dtype_ok && space_ok) continue;
     auto device = host ? torch::Device(torch::kCPU) : f.data.device();
     f.data = f.data.to(device, dtype, false, false).contiguous();
   }
@@ -486,8 +517,9 @@ GriddedWriter::GriddedWriter(OutputOptions const& options_,
     : OutputType(options_), sink_(std::move(sink)) {
   if (!options->file_type().empty()) check_output_keys(*options);
   if (!sink_)
-    sink_ = options->file_type() == "pnetcdf" ? make_pnetcdf_sink(*options)
-                                              : make_netcdf_sink();
+    sink_ = options->file_type() == "pnetcdf"  ? make_pnetcdf_sink(*options)
+            : options->file_type() == "adios2" ? make_adios2_sink(*options)
+                                               : make_netcdf_sink();
 }
 
 void GriddedWriter::write_output_file(MeshBlockImpl* pmb, Variables const& vars,
@@ -496,7 +528,15 @@ void GriddedWriter::write_output_file(MeshBlockImpl* pmb, Variables const& vars,
   auto fr = LoadOutputData(pmb, vars);
   std::tie(fr->is, fr->ie, fr->js, fr->je, fr->ks, fr->ke) =
       output_range(pmb, options->include_ghost_zones());
-  fr->to_host();
+  // a sink that accepts device-resident fields (its row lists the Device
+  // space first) gets the frame where it lives; every other sink gets the
+  // host float64 copy, as before
+  auto const* spec = find_output_type(options->file_type());
+  if (spec && !spec->spaces.empty() &&
+      spec->spaces.front() == MemorySpace::Device)
+    fr->to_frame();
+  else
+    fr->to_host();
   bool contributes = fr->transform(pmb, *options);
   if (!stream_) stream_ = open_output_stream(pmb, options, sink_);
   stream_->arrive(pmb, fr, contributes, time, file_number);
