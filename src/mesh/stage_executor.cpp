@@ -662,6 +662,9 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   // layout): its in-stage panel-seam exchanges are cuts
   bool cubed_sphere = op->coord()->type() == "gnomonic-equiangle" &&
                       pmb->_playout->options->is_cubed_sphere();
+  if (hydro->acoustic_filter() &&
+      (!cubed_sphere || pmb->_playout->has_process_group()))
+    why.push_back("acoustic-filter capture requires a local cubed sphere");
   if (op->coord()->type() != "cartesian" && !cubed_sphere)
     why.push_back("geometry is " + op->coord()->type() +
                   ", not cartesian or a cubed sphere");

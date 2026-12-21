@@ -37,7 +37,7 @@ struct RiemannParams {
   bool central = false;
   //! roe: the iterator carries the LLF flag (an output after central)
   bool llf = false;
-  //! hllc: the iterator carries u_eff (a double output after central) and
+  //! hllc/lmars: the iterator carries u_eff (a double output after central) and
   //! the energy row is the residual flux (the energy split, lane 2 (b))
   bool ueff = false;
 };
@@ -128,7 +128,7 @@ class RiemannSolverImpl : public torch::nn::Cloneable<RiemannSolverImpl> {
   torch::Tensor orthonormal(torch::Tensor wl, torch::Tensor wr, int dim,
                             torch::Tensor out, torch::Tensor pressure = {},
                             torch::Tensor central = {});
-  //! hllc only: pressure rows are perturbations about one face background
+  //! hllc/lmars: pressure rows are perturbations about one face background
   //! (lane-c-notes.md); central as in forward. u_eff (FP64, shaped like one
   //! face row): the energy split -- the dry FP32 face thermo gives the
   //! residual face energy, the kernel books the residual energy flux and

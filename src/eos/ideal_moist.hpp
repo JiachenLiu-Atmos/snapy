@@ -40,6 +40,10 @@ class IdealMoistImpl final : public torch::nn::Cloneable<IdealMoistImpl>,
   //! MeshBlock::check_redo; direct calls retain immediate exceptions.
   IdealMoistPerturbations perturbations(torch::Tensor const& stored,
                                         bool defer_check = false) const;
+  //! Heat capacities, gas constants and energy offsets for the pressure
+  //! Jacobian, cached in the stage dtype for total and perturbation states.
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> pressure_coefficients(
+      torch::Tensor const& like) const;
   //! the latch, slot kHeatCapacity of the block's EfStatus
   torch::Tensor const& heat_capacity_failure() const {
     return ef_status().slot(EfStatus::kHeatCapacity);

@@ -71,7 +71,8 @@ DISPATCH_MACRO void sedimentation_donor_impl(SedArrays<T> const& a,
   // eta and lambda: on the Stokes branch only, once per cell; with drive_sign
   // a Stokes vsed has the sign of its drive term (or is NaN)
   T eta = T(0), lambda = T(0), upper = T(p.upper_limit);
-  bool have_eta = false, drive_sign = pres > T(0) && tem > T(0) && !(upper < 0);
+  bool have_eta = false, drive_sign = !p.cell_speeds_only && pres > T(0) &&
+                                      tem > T(0) && !(upper < 0);
   for (int q = 0; q < a.np; ++q) {
     int id = static_cast<int>(a.ids[q]);
     // a non-zero const_vsed is the whole (signed) velocity, used instead of
@@ -98,6 +99,10 @@ DISPATCH_MACRO void sedimentation_donor_impl(SedArrays<T> const& a,
     }
     if (vsed < -upper) vsed = -upper;
     if (vsed > upper) vsed = upper;
+    if (p.cell_speeds_only) {
+      a.vsed[q * n + cell] = vsed;
+      continue;
+    }
     if (rising ? !(vsed > T(0)) : !(vsed < T(0))) continue;
     a.vsed[q * n + face] += vsed;
     T rhos_vsed = rho * a.w[id * n + cell] * vsed;
@@ -119,6 +124,10 @@ DISPATCH_MACRO void sedimentation_flux_impl(SedArrays<T> const& a,
                                             SedParams const& p, int flat) {
   int i = flat % a.nc1;
   for (int q = 0; q < a.np; ++q) a.vsed[q * a.nc1 * a.nc2 * a.nc3 + flat] = 0;
+  if (p.cell_speeds_only) {
+    sedimentation_donor_impl(a, p, flat, flat, false);
+    return;
+  }
   if (i <= p.il || i > p.iu) return;
   if (a.open1 && !(a.open1[flat] > T(0))) return;
   for (int up = 0; up < (i > 0 ? 2 : 1); ++up)

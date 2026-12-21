@@ -4,6 +4,29 @@
 
 enable_testing()
 
+add_executable(test_acoustic_filter test_acoustic_filter.cpp)
+target_include_directories(test_acoustic_filter PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})
+foreach(case jacobian conservation cloud_edge tracer_pair cosine panel_regions)
+  add_test(NAME test_acoustic_filter_${case} COMMAND test_acoustic_filter --case ${case})
+endforeach()
+# The mesh executable defaults to the partition comparison.
+setup_test(test_acoustic_mesh)
+set(acoustic_mesh_tests test_acoustic_mesh.${buildl})
+foreach(case conservation seam bypass_3d horizontal_vic)
+  add_test(NAME test_acoustic_mesh_${case}.${buildl}
+    COMMAND test_acoustic_mesh.${buildl} --case ${case})
+  list(APPEND acoustic_mesh_tests test_acoustic_mesh_${case}.${buildl})
+endforeach()
+foreach(case partition seam)
+  add_test(NAME test_acoustic_mesh_mp_${case}.${buildl}
+    COMMAND torchrun --standalone --no-python --nproc-per-node=2
+      $<TARGET_FILE:test_acoustic_mesh.${buildl}> --case ${case})
+  list(APPEND acoustic_mesh_tests test_acoustic_mesh_mp_${case}.${buildl})
+endforeach()
+set_tests_properties(${acoustic_mesh_tests}
+  PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
+  ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
+
 setup_test(test_eos)
 # shallow water: the primitive limiter has no pressure or species row
 setup_test(test_shallow_water_limiter)
@@ -660,6 +683,16 @@ snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
+foreach(case rest pulse coupled vic_precision)
+  snapy_add_python_test(test_acoustic_sphere_${case} SCRIPT test_acoustic_sphere.py
+    ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation")
+endforeach()
+snapy_add_python_test(test_acoustic_sphere_graph SCRIPT test_acoustic_sphere.py
+  ARGS --case graph TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
+set_tests_properties(test_acoustic_sphere_graph_python PROPERTIES SKIP_RETURN_CODE 125)
+snapy_add_python_test(test_pert_tracer_walls SCRIPT test_acoustic_coupling.py
+  ARGS --case tracer_walls TIMEOUT 120 LABELS "python;scalar;perturbation")
+snapy_add_python_test(test_acoustic_coupling TIMEOUT 300 LABELS "python;hydro;perturbation")
 # lane 5 (#436): the perturbation form on the cubed sphere, one case per promise
 foreach(case admission reference rest seam x1face cache gravity_work total_sources graph)
   snapy_add_python_test(test_pert_sphere_${case} SCRIPT test_pert_sphere.py

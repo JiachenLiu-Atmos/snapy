@@ -23,9 +23,9 @@ A minimal configuration file looks like this:
       cfl: 0.8        # CFL number for time step control
       tlim: 1.0       # Simulation end time
 
-    hydro:
-      gamma: 1.4      # Adiabatic index
-      riemann: hllc   # Riemann solver type
+    dynamics:
+      equation-of-state: {type: ideal-gas, gammad: 1.4, weight: 0.029}
+      riemann-solver: {type: hllc}
 
     output:
       dt: 0.1         # Output interval
@@ -86,25 +86,31 @@ Configure time stepping and integration schemes:
 Hydrodynamics
 -------------
 
-Hydrodynamic solver configuration:
+FP32 perturbations use the ``ideal-moist`` equation of state with ``hllc``
+or ``lmars``. The following fragment selects LMARS for a Cartesian atmosphere
+with a constant dry potential temperature of 300 K. Specify the species and
+thermodynamic constants separately, as in ``examples/bryan_perturbation.yaml``.
 
 .. code-block:: yaml
 
-    hydro:
-      # Equation of state
-      gamma: 1.4            # Adiabatic index
-      eos: ideal            # EOS type (ideal, real)
+    dynamics:
+      perturbation: true
+      precision: float32
+      reference-column: {pressure: 100000.0, potential-temperature: [300.0]}
+      equation-of-state: {type: ideal-moist}
+      riemann-solver: {type: lmars}
+      reconstruct:
+        vertical: {type: weno5, scale: false, shock: false}
+        horizontal: {type: weno5, scale: false, shock: false}
+    forcing:
+      const-gravity: {grav1: -9.81}
 
-      # Riemann solver
-      riemann: hllc         # Solver type (hllc, roe, hll)
-
-      # Reconstruction
-      reconstruction: plm    # Scheme (plm, ppm, weno)
-
-      # Flux calculation
-      disable_flux_x1: false
-      disable_flux_x2: false
-      disable_flux_x3: false
+Either direction can also use ``wenoz``. Leave ``anomaly`` and
+``perturbation-flux`` unset when using ``perturbation: true``.
+The separate ``anomaly: true`` and ``perturbation-flux: true`` combination
+requires HLLC.
+See :ref:`acoustic-filter` for the optional RK3 correction and its use
+with vertical implicit integration, diffusion, sedimentation and tracers.
 
 Physical Forcing
 ----------------

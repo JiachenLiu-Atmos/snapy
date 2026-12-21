@@ -35,9 +35,10 @@ void sedimentation_flux(torch::Tensor w, torch::Tensor temp,
                    flags.numel() == w[0].numel()),
               "[SedHydro] the cell flags need the kernel's device, uint8, "
               "contiguous storage and one entry per cell");
-  TORCH_CHECK(w.dim() == 4 && flux.sizes() == w.sizes() &&
-                  temp.numel() == w[0].numel() &&
-                  energy.numel() >= (w.size(0) - ICY) * w[0].numel() &&
+  TORCH_CHECK(w.dim() == 4 && temp.numel() == w[0].numel() &&
+                  (p.cell_speeds_only ||
+                   (flux.sizes() == w.sizes() &&
+                    energy.numel() >= (w.size(0) - ICY) * w[0].numel())) &&
                   vsed.size(0) == radius.size(0) &&
                   vsed[0].numel() == w[0].numel() &&
                   cosine_cell_kj.numel() == w.size(1) * w.size(2) &&

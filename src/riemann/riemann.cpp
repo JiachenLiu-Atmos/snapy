@@ -198,12 +198,15 @@ torch::Tensor RiemannSolverImpl::forward_perturbations(
   TORCH_CHECK(kind == RiemannKind::hllc || kind == RiemannKind::lmars,
               "Riemann solver perturbations need hllc or lmars, not ",
               options->type());
-  TORCH_CHECK(!u_eff.defined() || kind == RiemannKind::hllc,
-              "the energy split (u_eff) is an hllc solve");
+  TORCH_CHECK(!u_eff.defined() || kind == RiemannKind::hllc ||
+                  wl.scalar_type() == torch::kFloat32,
+              "the LMARS energy split requires FP32 faces");
   TORCH_CHECK(
       reference_pressure.defined(),
       "Riemann perturbations require a shared face pressure background");
-  if (kind == RiemannKind::lmars) {
+  if (kind == RiemannKind::lmars && wl.scalar_type() == torch::kFloat64) {
+    // Keep the FP64 path unchanged. The FP32 kernel instead evaluates the
+    // acoustic jump and the face pressure directly on the departures.
     // p* and u* are translation invariant in p at fixed rho c: solve on
     // totals, then take the background's share out of the momentum flux
     auto ref = reference_pressure.to(wl.options()).expand_as(wl[IPR]);
@@ -266,7 +269,10 @@ torch::Tensor RiemannSolverImpl::solve(torch::Tensor wl, torch::Tensor wr,
   // FaceThermo: one EOS face pass, (2, ...) e, gamma and c, in each kind's
   // order of the EOS calls
   torch::Tensor e, gamma, c;
-  if (kind == RiemannKind::hllc) {
+  // The FP32 LMARS perturbation solve shares HLLC's on-device face thermo
+  // and operand layout. The unshifted LMARS solve takes specific energy.
+  bool split_thermo = kind == RiemannKind::hllc || reference_pressure.defined();
+  if (split_thermo) {
     for (auto* buffer : {&elr, &clr, &glr}) {
       if (buffer->scalar_type() != wl.scalar_type() ||
           buffer->device() != wl.device())
@@ -281,11 +287,11 @@ torch::Tensor RiemannSolverImpl::solve(torch::Tensor wl, torch::Tensor wr,
       reference_pressure =
           reference_pressure.to(wl.options()).expand_as(wl[IPR]);
     TORCH_CHECK(!energy_split || dry_split,
-                "the energy split needs the dry FP32 face thermo (hllc, "
+                "the energy split needs the dry FP32 face thermo (hllc/lmars, "
                 "ideal-moist without species, FP32 faces)");
     if (dry_split) {
       // The dry EOS needs only density and total pressure at a face. Keep
-      // both input states in their residual representation for HLLC.
+      // both input states in their residual representation for the solver.
       // The energy split takes the face energy of the residual pressure
       // alone (no E - E_ref cancellation); c and gamma stay on the totals.
       double gm1 = moist->gammad_(moist->pthermo->options->cref_R()[0]) - 1.;
@@ -371,15 +377,15 @@ torch::Tensor RiemannSolverImpl::solve(torch::Tensor wl, torch::Tensor wr,
 
   at::TensorIteratorConfig config;
   config.resize_outputs(false)
-      .check_all_same_dtype(kind != RiemannKind::hllc)
+      .check_all_same_dtype(!split_thermo)
       .declare_static_shape(flx.sizes(), /*squash_dims=*/0)
       .add_output(flx);
   torch::Tensor face_pressure_out;
   if (kind != RiemannKind::shallow_roe) {
-    // hllc: a face pressure of another dtype is written through a copy
-    bool direct = face_pressure.defined() &&
-                  (kind != RiemannKind::hllc ||
-                   face_pressure.scalar_type() == wl.scalar_type());
+    // A face pressure of another dtype is written through a copy.
+    bool direct =
+        face_pressure.defined() &&
+        (!split_thermo || face_pressure.scalar_type() == wl.scalar_type());
     face_pressure_out = direct ? face_pressure : torch::empty_like(wl[IDN]);
     config.add_owned_output(face_pressure_out.unsqueeze(0));
   }

@@ -401,7 +401,7 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! one communication round; `exchange` splits a subdivided cubed-sphere
   //! sync into two of these
   void _exchange_once(Variables& vars, SyncOptions const& opts) const;
-  //! exchange vars[hydro] as `type`, then vars[scalar] as kScalar
+  //! Exchange hydro and passive scalars together, rotating only hydro.
   void exchange_state(Variables& vars, char const* hydro, int type,
                       char const* scalar);
 

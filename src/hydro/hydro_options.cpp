@@ -106,6 +106,7 @@ HydroOptions HydroOptionsImpl::clone() const {
   op->x1_mass_covariance() = x1_mass_covariance();
   op->face_event_counts() = face_event_counts();
   op->perturbation() = perturbation();
+  op->acoustic_filter() = acoustic_filter();
   if (refcol())
     op->refcol() = std::make_shared<ReferenceColumnOptionsImpl>(*refcol());
   op->perturbation_flux() = perturbation_flux();

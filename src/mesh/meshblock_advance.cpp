@@ -263,6 +263,9 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
     // Native dry sources follow transport and the implicit tracer transfer.
     carry_dry_source(vars, stage, phydro->forcing_dry_increment(),
                      fut_scalar_ds);
+    if (phydro->options->acoustic_filter())
+      phydro->filter_acoustic_increment(vars.at("hydro_w"), fut_hydro_du, vars,
+                                        fut_scalar_ds);
   }
 }
 

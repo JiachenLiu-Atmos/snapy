@@ -272,11 +272,8 @@ def case_reference():
 
 def case_rest():
     devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-    # dynamics/precision float32 is admitted with HLLC only (hydro.cpp), so
-    # LMARS runs in FP64; both orders of the panel-edge interpolation
-    combos = [("float64", "hllc", 2), ("float32", "hllc", 2),
-              ("float64", "lmars", 2), ("float64", "lmars", 4),
-              ("float64", "hllc", 4), ("float32", "hllc", 4)]
+    combos = [(prec, rs, order) for prec in ("float64", "float32")
+              for rs in ("hllc", "lmars") for order in (2, 4)]
     for device in devices:
         for prec, rs, order in combos:
             cfg = deck(**{"dynamics/precision": prec,

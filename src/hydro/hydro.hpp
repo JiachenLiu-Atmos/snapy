@@ -179,10 +179,10 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   }
   torch::Tensor face_pressure1() const { return _face_pressure1; }
   //! lane 2 (b), CANOE-136: the energy flux in perturbation form on the dry
-  //! FP32 split path (ideal-moist without species, hllc, not the cubed
-  //! sphere): the register's energy row holds the residual flux of e' + p' +
-  //! K, the reference share (E_ref + p_ref) u_eff is formed in FP64 from the
-  //! column masters and its divergence folded into the energy row
+  //! FP32 split path (ideal-moist without species, HLLC or LMARS, outside the
+  //! cubed sphere): the register's energy row holds the residual flux of e' +
+  //! p' + K, the reference share (E_ref + p_ref) u_eff is formed in FP64 from
+  //! the column masters and its divergence folded into the energy row
   //! (hydro_forward.cpp step 5)
   bool energy_split() const { return _energy_split; }
   //! the energy split's u_eff of the x<dim> faces (FP64 buffers U1/U2/U3)
@@ -228,6 +228,10 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! Cartesian, a spherical-polar or a gnomonic-equiangle grid, grav1 != 0.
   //! E+P is then the conserved invariant: E+PE_d checks measure the wrong one
   bool radial_exact_work() const;
+  //! Conservative pressure correction after the hydro and tracer transfers.
+  void filter_acoustic_increment(torch::Tensor const& w, torch::Tensor& du,
+                                 Variables const& vars = {},
+                                 torch::Tensor ds = {});
   //! the x1 neighbour blocks {below, above} across a split, non-periodic x1
   //! column, -1 where there is none (as the W reference relay pairs them)
   std::pair<int, int> x1_neighbors() const;

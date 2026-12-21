@@ -56,6 +56,11 @@ options:
       Subtract the x1 rho-w covariance dz^2/12 rho_1 w_1 / rho from the
       reconstructed cell velocity; needs at least 3 x1 cells per block. Same
       every-block rule as flux_covariance.
+  - name: acoustic_filter
+    key: acoustic-filter
+    type: bool
+    default: false
+    doc: "Apply a conservative acoustic correction to ideal-moist RK3 increments in the state precision (FP32 or FP64). With vertical implicit correction the filter acts horizontally."
   - name: perturbation
     key: perturbation
     type: bool

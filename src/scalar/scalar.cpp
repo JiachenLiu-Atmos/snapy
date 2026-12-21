@@ -129,16 +129,20 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
     return hreg.kept(d, "mass.dry.limited")[IDN];
   };
   torch::Tensor rlr[3], mass[3] = {row(1), row(2), row(3)};
-  if (_flux1.defined()) {
+  auto vertical_flux = [&]() {
+    if (!_flux1.defined()) return;
     rlr[0] = face_r(DIM1);
     _flux1.copy_(priemann->forward(rlr[0][ILT], rlr[0][IRT], DIM1, mass[0]));
-  }
+  };
 
   // cubed sphere: DIRECTION-SUFFIXED keys, as the hydro's, resolve the L/R
   // roles across a panel edge (an un-suffixed key swapped them at flip_flag)
-  bool cubed = pmb->get_layout()->options->is_cubed_sphere();
+  auto layout = pmb->get_layout();
+  bool const cubed = layout->options->is_cubed_sphere();
+  bool const overlap = cubed && layout->has_process_group();
+  if (!overlap) vertical_flux();
   Variables send[3];
-  std::vector<CommWorkPtr> works[3];
+  std::vector<CommWorkPtr> works;
   SyncOptions so;
   so.cross_panel_only(true).interpolate(false).type(kScalar);
   for (int d : {1, 2}) {
@@ -149,12 +153,17 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
     send[d]["scalar_wr:-"] = rlr[d][IRT];
     pmb->begin_exchange(send[d], so.dim(3 - d));
   }
+  // Each axis has its own face shape. Post the packed sides together and
+  // wait once at the first finalize. The independent x1 solve only reads
+  // cell averages and the already limited dry mass flux.
+  if (cubed && (_flux2.defined() || _flux3.defined())) {
+    int dim = !_flux2.defined() ? DIM3 : !_flux3.defined() ? DIM2 : 0;
+    pmb->launch_exchange(so.dim(dim), works);
+  }
+  if (overlap) vertical_flux();
   for (int d : {1, 2})
     if (cubed && flux[d]->defined())
-      pmb->launch_exchange(so.dim(3 - d), works[d]);
-  for (int d : {1, 2})
-    if (cubed && flux[d]->defined())
-      pmb->finalize_exchange(send[d], so.dim(3 - d), works[d]);
+      pmb->finalize_exchange(send[d], so.dim(3 - d), works);
 
   // flux-covariance (#289): a scalar rides on the mass flux without its dry
   // row (R4) and adds its own tracer row (HydroImpl::scalar_flux_covariance)

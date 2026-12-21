@@ -72,6 +72,44 @@ torch::Tensor SedHydroImpl::forward(torch::Tensor wr,
   return flux;
 }
 
+torch::Tensor settling_speed_bound(SedHydroImpl& sed, torch::Tensor w) {
+  auto const& so = sed.options->sedvel();
+  TORCH_CHECK(so->upper_limit() >= 0.,
+              "[SedHydro] upper-limit must be nonnegative");
+  // Constant velocities need neither a temperature field nor a kernel.
+  double speed = 0.;
+  bool stokes = false;
+  for (double v : so->const_vsed()) {
+    TORCH_CHECK(std::isfinite(v), "[SedHydro] invalid const-vsed");
+    if (v == 0.) stokes = true;
+    speed = std::max(speed, std::abs(v));
+  }
+  if (!stokes)
+    return torch::scalar_tensor(std::min(speed, so->upper_limit()),
+                                w.options());
+
+  // Reuse the very same slip correction and cap as the stage. Face values
+  // can cancel when neighboring donors move in opposite directions.
+  w = w.contiguous();
+  auto temp =
+      sed.phydro->peos->compute("W->T", {w}).to(w.options()).contiguous();
+  auto& a = sed.kernel_args(w);
+  auto v = torch::empty(
+      {sed.hydro_ids.size(0), w.size(1), w.size(2), w.size(3)}, w.options());
+  auto unused = torch::empty({0}, w.options());
+  SedParams p{-1,
+              int(w.size(3)),
+              sed.phydro->options->grav()->grav1(),
+              so->a_diameter(),
+              so->a_epsilon_LJ(),
+              so->a_mass(),
+              so->upper_limit()};
+  p.cell_speeds_only = true;
+  sedimentation_flux(w, temp, unused, unused, v, a.cosine_cell_kj, a.radius,
+                     a.density, a.const_vsed, a.hydro_ids, a.open1, a.flags, p);
+  return v.abs().amax(0);
+}
+
 SedKernelArgs& SedHydroImpl::kernel_args(torch::Tensor const& like) {
   auto& a = args_;
   // a cached tensor can be the module buffer itself (.to on its own dtype and

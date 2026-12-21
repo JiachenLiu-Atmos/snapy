@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
-"""Lane 2 (perturbation form, FP32 end to end), promise: an FP32 perturbation
-step performs no dtype conversion. The Straka deck (ideal-gas, lmars, rk3,
-tracer on) with `dynamics.perturbation: true` and `precision: float32` runs one
-step on CUDA under a TorchDispatchMode probe that records every aten op whose
-output dtype differs from its tensor inputs' (aten.to / _to_copy / copy_ across
-dtypes, and any op returning FP64 from FP32 operands). The probe must stay
-empty, apart from the host dt scalar (one element, the integrator's), and
-hydro_u, hydro_w, u0 and scalar_s must be FP32 after the step. A second
-captured step (cuda-graph, strict) replays bitwise against the eager block, so
-the probe's eager pass and the replayed graph are the same arithmetic.
+"""Check dtype conversions for an FP32 perturbation step on CUDA.
 
-Key off (the stock deck): the state stays FP64 and the probe is not a promise;
-the test then only checks the FP64 dtype and skips the rest.
+Adapt the Straka deck to dry ideal-moist, HLLC, RK3 and a tracer. Run one
+step with `dynamics.perturbation: true` and `precision: float32` under a
+TorchDispatchMode probe. It allows the host dt scalar and at most one FP64
+reference energy contribution to the FP32 tendency per stage. The stored
+hydro_u, hydro_w, scalar_s and scalar_r must be FP32 after the step. Strict CUDA
+graph replays must agree bitwise with eager execution.
 
-RED before lane 1: `dynamics.perturbation` is not admitted and the case
-cannot be built; the test exits 1 and says so.
+With --key-off the stock ideal-gas, LMARS deck runs the FP64 dtype check only.
 
   python test_perturbation_no_cast.py [--key-off]
 """
@@ -86,7 +80,7 @@ def make_case(device, key_on, execution="eager", strict=False):
             "type": "ideal-moist", "limiter": eos.get("limiter", False),
             "density-floor": eos["density-floor"], "pressure-floor": eos["pressure-floor"]}
         cfg["dynamics"]["reference-column"] = {"pressure": 1.0e5, "potential-temperature": [300.0]}
-        # precision float32 is admitted with hllc only (hydro.cpp: anomaly + hllc)
+        # Keep HLLC as the reference case for the dry energy split.
         cfg["dynamics"]["riemann-solver"] = {"type": "hllc"}
         cfg["dynamics"].update({"perturbation": True, "precision": "float32"})
     cfg["integration"].update({"ncycle_out": 0, "execution": execution,

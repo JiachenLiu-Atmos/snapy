@@ -80,6 +80,11 @@ void riemann_cpu(at::TensorIterator& iter, int kind, int dim,
                        iter, dim, params, inv_mu_ratio_m1, cv_ratio_m1, u0);
       SNAP_RIEMANN_CPU(RiemannKind::hllc);
     case RiemannKind::lmars:
+      if (params.ueff)
+        return c ? riemann_cpu_loop<RiemannKind::lmars, true, false, true>(
+                       iter, dim, params, inv_mu_ratio_m1, cv_ratio_m1, u0)
+                 : riemann_cpu_loop<RiemannKind::lmars, false, false, true>(
+                       iter, dim, params, inv_mu_ratio_m1, cv_ratio_m1, u0);
       SNAP_RIEMANN_CPU(RiemannKind::lmars);
     case RiemannKind::roe:
       if (params.llf)

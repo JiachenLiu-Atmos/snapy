@@ -11,26 +11,31 @@ LayoutOptions
 
 .. class:: LayoutOptions
 
-   Domain layout configuration options.
-
-   .. staticmethod:: from_yaml(filename: str, verbose: bool = False) -> LayoutOptions
-
-      Load LayoutOptions from a YAML file.
-
-      :param filename: Path to YAML file
-      :type filename: str
-      :param verbose: Enable verbose output
-      :type verbose: bool, optional
-      :return: LayoutOptions loaded from file
-      :rtype: LayoutOptions
+   The ``distribute`` section of a mesh deck specifies the layout, block counts
+   and number of blocks per process. The solver schedules communication
+   automatically for FP32 and FP64, with or without acoustic filtering.
+   Load a deck with ``MeshOptions.from_yaml(filename)`` and access its layout
+   through ``options.block().layout()``.
 
    .. method:: type() -> str
                type(value: str) -> LayoutOptions
 
-      Get or set the layout type.
+      Get or set the layout type. Supported values are ``slab``, ``cubed``
+      and ``cubed-sphere``.
 
-      :return: Layout type (e.g., "slab", "cubed", "cubed_sphere")
-      :rtype: str
+   .. method:: blocks_per_process() -> int
+               blocks_per_process(value: int) -> LayoutOptions
+
+      Get or set the number of local mesh blocks. The default is one.
+      The product of this count and the number of processes must equal
+      the total number of blocks in the layout.
+
+      With one block per cubed-sphere face and two processes, set this
+      count to three. Process 0 owns faces 0, 1, 3 and process 1 owns
+      faces 2, 4, 5. Each group meets at a cube vertex, leaving six
+      edges between processes. The global block and face IDs stay fixed.
+      Other decompositions assign consecutive global blocks to each
+      process.
 
 SlabLayout
 ~~~~~~~~~~
@@ -135,42 +140,24 @@ CubedSphereLayout
 
 .. class:: CubedSphereLayout
 
-   Cubed sphere layout for domain decomposition.
+   Six-panel cubed-sphere layout. The horizontal block counts must be
+   equal and the radial block count must be one.
 
-   .. method:: __init__(nb_per_face: int)
+   .. method:: __init__(options: LayoutOptions)
 
-      Initialize a CubedSphereLayout.
-
-      :param nb_per_face: Number of blocks per face dimension
-      :type nb_per_face: int
+      Initialize the layout from its block counts and process settings.
 
    .. method:: loc_of(rank: int) -> tuple
 
-      Get the location of a rank.
+      Return the block's logical position ``(x2, x3, face)``. The argument
+      is the global block rank. Use
+      ``layout.loc_of(layout.options.rank())[2]`` to find a block's face.
 
-      :param rank: Rank number
-      :type rank: int
-      :return: Location tuple (face, x3, x2)
-      :rtype: tuple[int, int, int]
+   .. method:: neighbor_rank(location: tuple, offset: tuple) -> int
 
-   .. method:: neighbor_rank(face: int, x3: int, x2: int, dx3: int, dx2: int, dx1: int = 0) -> int
-
-      Get the neighbor rank.
-
-      :param face: Current face
-      :type face: int
-      :param x3: Current x3 position
-      :type x3: int
-      :param x2: Current x2 position
-      :type x2: int
-      :param dx3: Offset in x3 direction
-      :type dx3: int
-      :param dx2: Offset in x2 direction
-      :type dx2: int
-      :param dx1: Offset in x1 direction
-      :type dx1: int, optional
-      :return: Neighbor rank or -1 if no neighbor
-      :rtype: int
+      Return the neighboring global block rank. Pass the location returned
+      by ``loc_of`` and a directional offset ``(dx3, dx2, 0)``. The layout
+      accounts for changes of orientation at panel seams.
 
 DistributeInfo
 ~~~~~~~~~~~~~~

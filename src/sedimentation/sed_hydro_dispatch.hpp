@@ -15,7 +15,13 @@ struct SedParams {
   double grav = 0.;     //!< the signed x1 acceleration
   double gas_diameter = 0., gas_epsilon_lj = 0., gas_mass = 0.;
   double upper_limit = 0., pi = M_PI, kboltz = kintera::constants::KBoltz;
+  bool cell_speeds_only = false;
 };
+
+class SedHydroImpl;
+//! Maximum absolute terminal velocity over species in each cell, before
+//! upwinding. Leaves the stage's face fluxes and velocities untouched.
+torch::Tensor settling_speed_bound(SedHydroImpl& sed, torch::Tensor w);
 
 //! Adds the settling flux of particles hydro_ids onto the x1 faces of flux and
 //! their face velocities into vsed (nparticle, nc3, nc2, nc1). temp and energy

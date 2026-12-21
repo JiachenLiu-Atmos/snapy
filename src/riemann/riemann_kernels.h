@@ -216,25 +216,32 @@ void DISPATCH_MACRO hllc_impl(T* flx, T* wl, T* wr, T el, T er, T gammal,
 template <typename T>
 void DISPATCH_MACRO lmars_impl(T* flx, T* wl, T* wr, T hl, T hr, T gammal,
                                T gammar, int dim, int ny, int stride_w,
-                               int stride_f, T* face_pressure = nullptr) {
+                               int stride_f, T* face_pressure = nullptr,
+                               T reference_pressure = T(0),
+                               double* u_eff = nullptr) {
   auto [ivx, ivy, ivz] = face_axes(dim);
 
   T wli[5] = {WL(IDN), WL(ivx), WL(ivy), WL(ivz), WL(IPR)};
   T wri[5] = {WR(IDN), WR(ivx), WR(ivy), WR(ivz), WR(IPR)};
 
+  // Only the sound speed and unsplit enthalpy need total pressure.
+  // The jump in ubar and the momentum contribution pbar must keep the
+  // original departures, including when the totals round to the same float.
+  T pl = reference_pressure + wli[IPR], pr = reference_pressure + wri[IPR];
+
   // Enthalpies. Typed constants (V3 C9) keep a float instantiation on FP32
   // arithmetic throughout; FP64 is unchanged.
   hl +=
       T(0.5) * (SNAP_SQR(wli[IVX]) + SNAP_SQR(wli[IVY]) + SNAP_SQR(wli[IVZ])) +
-      wli[IPR] / wli[IDN];
+      (u_eff ? wli[IPR] : pl) / wli[IDN];
   hr +=
       T(0.5) * (SNAP_SQR(wri[IVX]) + SNAP_SQR(wri[IVY]) + SNAP_SQR(wri[IVZ])) +
-      wri[IPR] / wri[IDN];
+      (u_eff ? wri[IPR] : pr) / wri[IDN];
 
   // Average density, average sound speed, pressure, velocity
   T rhobar = T(0.5) * (wli[IDN] + wri[IDN]);
   T gamma_bar = T(0.5) * (gammal + gammar);
-  T cbar = std::sqrt(T(0.5) * gamma_bar * (wli[IPR] + wri[IPR]) / rhobar);
+  T cbar = std::sqrt(T(0.5) * gamma_bar * (pl + pr) / rhobar);
 
   T pbar = T(0.5) * (wli[IPR] + wri[IPR]) +
            T(0.5) * (rhobar * cbar) * (wli[IVX] - wri[IVX]);
@@ -242,6 +249,9 @@ void DISPATCH_MACRO lmars_impl(T* flx, T* wl, T* wr, T hl, T hr, T gammal,
 
   T ubar = T(0.5) * (wli[IVX] + wri[IVX]) +
            T(0.5) / (rhobar * cbar) * (wli[IPR] - wri[IPR]);
+  // In the dry Cartesian split the reference enthalpy density is the same
+  // on both sides of the face. Its transport speed is exactly ubar.
+  if (u_eff) *u_eff = double(ubar);
 
   // Compute fluxes depending on the sign of ubar
   T rd;
@@ -522,7 +532,7 @@ namespace snap {
 template <typename T>
 struct RiemannArgs {
   int dim, ny, stride;
-  bool background;  // hllc: the operand after c is the face background p0
+  bool background;  // hllc/lmars: the operand after c is the face background
   bool ideal_moist;
   int nvapor;
   T gammad;
@@ -555,7 +565,7 @@ DISPATCH_MACRO void riemann_central(T* cen, T const* wl, T const* wr,
 }
 
 //! one face of kind K; p holds the operands of call_riemann
-//! (lane-c-notes.md); U when the iterator carries hllc's u_eff (a double
+//! (lane-c-notes.md); U when the iterator carries u_eff (a double
 //! output after central), the energy split
 template <RiemannKind K, bool C, bool E, bool U, typename T>
 DISPATCH_MACRO void riemann_face(T* const* p, RiemannArgs<T> const& a) {
@@ -569,8 +579,15 @@ DISPATCH_MACRO void riemann_face(T* const* p, RiemannArgs<T> const& a) {
               *(p[i + 3] + s), *p[i + 4], *(p[i + 4] + s), a.dim, a.ny, s, s,
               p[1], p0, U ? reinterpret_cast<double*>(p[u]) : nullptr);
   } else if constexpr (K == RiemannKind::lmars) {
-    lmars_impl(p[0], p[i], p[i + 1], *p[i + 2], *(p[i + 2] + s), *p[i + 3],
-               *(p[i + 3] + s), a.dim, a.ny, s, s, p[1]);
+    T hl = *p[i + 2], hr = *(p[i + 2] + s);
+    if (a.background) {
+      // Shared face thermo returns internal energy per unit volume.
+      hl /= *p[i];
+      hr /= *p[i + 1];
+    }
+    lmars_impl(p[0], p[i], p[i + 1], hl, hr, *p[i + 3], *(p[i + 3] + s), a.dim,
+               a.ny, s, s, p[1], a.background ? *p[i + 5] : T(0),
+               U ? reinterpret_cast<double*>(p[u]) : nullptr);
   } else if constexpr (K == RiemannKind::roe) {
     roe_impl(p[0], p[i], p[i + 1], *p[i + 2], *(p[i + 2] + s), *p[i + 3],
              *(p[i + 3] + s), *p[i + 4], *(p[i + 4] + s), a.dim, a.ny,

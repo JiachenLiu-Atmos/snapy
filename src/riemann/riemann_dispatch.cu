@@ -124,6 +124,16 @@ void riemann_cuda(at::TensorIterator &iter, int kind, int dim,
       TORCH_CHECK(false, "[call_riemann] hllc operand count");
     }
     case RiemannKind::lmars:
+      // Perturbation faces carry shared HLLC thermo and the background,
+      // with optional FP64 reference velocity after the central output.
+      if (params.ueff)
+        return c ? riemann_cuda_loop<RiemannKind::lmars, 10, true, false, true>(
+                       iter, dim, params, inv_mu_ratio_m1, cv_ratio_m1, u0)
+                 : riemann_cuda_loop<RiemannKind::lmars, 9, false, false, true>(
+                       iter, dim, params, inv_mu_ratio_m1, cv_ratio_m1, u0);
+      if (iter.ninputs() == 6) {
+        SNAP_RIEMANN_CUDA(RiemannKind::lmars, 8);
+      }
       SNAP_RIEMANN_CUDA(RiemannKind::lmars, 6);
     case RiemannKind::roe:
       if (params.llf)

@@ -31,6 +31,7 @@
 #include <snap/utils/log.hpp>
 
 #include "cubed_sphere_layout.hpp"
+#include "exchange.hpp"
 #include "layout.hpp"
 
 namespace snap {
@@ -889,6 +890,41 @@ torch::Tensor LayoutImpl::gather_x1(torch::Tensor const& piece) {
     }
   }
   return column;
+}
+
+// A seam can be one-way (a flux owner sends and its peer only receives).
+// Submit every remote side of the block in one group, retaining the distinct
+// block and side tags. Do not hold the process lock during work or waits.
+void Exchange::post_remote(std::vector<SeamSide*>& remote, int tag,
+                           std::vector<CommWorkPtr>& pending) const {
+  auto layout = pmb_->get_layout();
+  TORCH_CHECK(layout->has_process_group(),
+              "[Exchange:seam] a remote block requires a process group");
+  auto& comm = *layout->comm;
+  auto opts = layout->options;
+  int bpp = std::max(1, opts->blocks_per_process());
+  TORCH_CHECK(bpp <= 16, "[Exchange:seam] at most 16 blocks per process");
+  int me = opts->local_block_index(opts->rank());
+  std::lock_guard<std::mutex> lock(g_process_comm_mutex);
+  bool grouped = comm.supports_coalescing();
+  if (grouped) comm.start_coalescing();
+  for (auto* s : remote) {
+    int peer = opts->local_block_index(s->peer);
+    int proc = opts->owner_process_rank(s->peer);
+    if (s->send.defined()) {
+      std::vector<torch::Tensor> buf{s->send};
+      int id = tag + s->peer_side + (me * bpp + peer) * 0x10000;
+      if (auto w = comm.send(buf, proc, id)) pending.push_back(w);
+    }
+    if (s->take) {
+      std::vector<torch::Tensor> buf{s->recv};
+      int id = tag + s->side + (peer * bpp + me) * 0x10000;
+      if (auto w = comm.recv(buf, proc, id)) pending.push_back(w);
+    }
+  }
+  if (grouped) {
+    if (auto w = comm.end_coalescing()) pending.push_back(w);
+  }
 }
 
 CommWorkPtr LayoutImpl::send_to_block(std::vector<torch::Tensor>& tensors,

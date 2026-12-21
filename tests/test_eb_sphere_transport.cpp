@@ -390,6 +390,16 @@ TEST(SphereEmbeddedTransport, owner_graph_agrees_after_panel_subdivision) {
   if (world && std::stoi(world) > 1) {
     ASSERT_NE(reference, nullptr);
     SphereRun split(1, false);
+    if (std::stoi(world) == 2) {
+      // Confirm the adjacent triples independently of the canonical gather.
+      constexpr int adjacent[2][3] = {{0, 1, 3}, {2, 4, 5}};
+      ASSERT_EQ(split.m->blocks.size(), 3u);
+      for (int i = 0; i < 3; ++i) {
+        auto l = split.m->blocks[i]->get_layout();
+        int proc = l->options->process_rank();
+        EXPECT_EQ(l->panel_of(l->options->rank()), adjacent[proc][i]);
+      }
+    }
     split.advance(split.m->max_time_step(split.vars));
     torch::Tensor expected;
     torch::load(expected, reference);

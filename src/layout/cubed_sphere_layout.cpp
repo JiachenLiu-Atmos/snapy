@@ -79,6 +79,13 @@ static int face_state_x1_extent(MeshBlockImpl const* pmb) {
 
 namespace {
 
+// In exchange_state the sync type describes the hydro field. The tracer
+// ratios or densities share the exchange but have no vector components,
+// regardless of how many tracer rows are present.
+bool is_tracer_state(std::string const& name) {
+  return name == "scalar_r" || name == "scalar_s";
+}
+
 //! A variable named "name:+" is sent only towards +x2/+x3 and received only
 //! from -x2/-x3; "name:-" the other way round.
 bool skips_partial(std::string const& name, int dy, int dx, bool send) {
@@ -686,8 +693,9 @@ void CubedSphereLayoutImpl::serialize(MeshBlockImpl const* pmb, Variables& vars,
       auto var_send = send_bufs[ivar];
       auto scratch = work_bufs[ivar];
 
-      _transform_velocity_(opts, bid, /*to_global=*/true, alpha, beta,
-                           cosine_cell, sub3, var_send);
+      if (!is_tracer_state(name))
+        _transform_velocity_(opts, bid, /*to_global=*/true, alpha, beta,
+                             cosine_cell, sub3, var_send);
 
       // check reverse flag
       if (rev_flag) {
@@ -809,8 +817,9 @@ void CubedSphereLayoutImpl::deserialize(MeshBlockImpl const* pmb,
         pcoord->interp_ghost(var, offset);
       }
 
-      _transform_velocity_(opts, bid, /*to_global=*/false, alpha, beta,
-                           cosine_cell, sub3, var.index(sub));
+      if (!is_tracer_state(name))
+        _transform_velocity_(opts, bid, /*to_global=*/false, alpha, beta,
+                             cosine_cell, sub3, var.index(sub));
     }
   });
 }

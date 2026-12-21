@@ -83,33 +83,12 @@ torch::Tensor IdealMoistImpl::internal_energy_offset(
   return offset;
 }
 
-IdealMoistPerturbations IdealMoistImpl::perturbations(
-    torch::Tensor const& stored, bool defer_check) const {
-  TORCH_CHECK(phydro->has_reference(),
-              "ideal-moist perturbations require an anomaly background");
-  auto u = phydro->fp32_perturbation() ? stored : stored.to(torch::kFloat64);
-  auto species0 = phydro->species_ref_as(u);
-  TORCH_CHECK(species0.defined(),
-              "ideal-moist perturbations require the original species "
-              "background; this legacy restart only supports anomaly storage");
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+IdealMoistImpl::pressure_coefficients(torch::Tensor const& u) const {
   auto const& thermo = pthermo->options;
-  TORCH_CHECK(!thermo->use_nasa9_cp() && !thermo->use_h2_cp(),
-              "ideal-moist perturbations require constant heat capacities");
-  auto ref = phydro->u_ref_like(u);
-  int ny = nvar() - ICY;
-  TORCH_CHECK(stored.size(0) == nvar() && species0.size(0) == ny,
-              "ideal-moist perturbations: species count mismatch");
-  auto rho0 = ref[0].unsqueeze(0);
-  auto drho = u[IDN].unsqueeze(0);
-  if (ny > 0) {
-    auto s0 = species0.expand({ny, u.size(1), u.size(2), u.size(3)});
-    rho0 = torch::cat({rho0, s0}, 0);
-    // lane 3: under dynamics.perturbation the rows are the departures
-    auto ds = phydro->species_departures(stored) ? u.narrow(0, ICY, ny)
-                                                 : u.narrow(0, ICY, ny) - s0;
-    drho = torch::cat({drho, ds}, 0);
-  }
-
+  TORCH_CHECK(
+      !thermo->use_nasa9_cp() && !thermo->use_h2_cp(),
+      "ideal-moist pressure derivatives require constant heat capacities");
   // Compare host options, preserving double-valued constants even after
   // Module::to(float32). Warmup populates device tensors before graph capture.
   int ngas = thermo->vapor_ids().size(), ncloud = thermo->cloud_ids().size();
@@ -130,9 +109,34 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
     split_ngas_ = ngas;
     split_ncloud_ = ncloud;
   }
-  auto const& cv = split_cv_;
-  auto const& offset = split_offset_;
-  auto const& gas = split_gas_;
+  return {split_cv_, split_gas_, split_offset_};
+}
+
+IdealMoistPerturbations IdealMoistImpl::perturbations(
+    torch::Tensor const& stored, bool defer_check) const {
+  TORCH_CHECK(phydro->has_reference(),
+              "ideal-moist perturbations require an anomaly background");
+  auto u = phydro->fp32_perturbation() ? stored : stored.to(torch::kFloat64);
+  auto species0 = phydro->species_ref_as(u);
+  TORCH_CHECK(species0.defined(),
+              "ideal-moist perturbations require the original species "
+              "background; this legacy restart only supports anomaly storage");
+  auto ref = phydro->u_ref_like(u);
+  int ny = nvar() - ICY;
+  TORCH_CHECK(stored.size(0) == nvar() && species0.size(0) == ny,
+              "ideal-moist perturbations: species count mismatch");
+  auto rho0 = ref[0].unsqueeze(0);
+  auto drho = u[IDN].unsqueeze(0);
+  if (ny > 0) {
+    auto s0 = species0.expand({ny, u.size(1), u.size(2), u.size(3)});
+    rho0 = torch::cat({rho0, s0}, 0);
+    // lane 3: under dynamics.perturbation the rows are the departures
+    auto ds = phydro->species_departures(stored) ? u.narrow(0, ICY, ny)
+                                                 : u.narrow(0, ICY, ny) - s0;
+    drho = torch::cat({drho, ds}, 0);
+  }
+
+  auto [cv, gas, offset] = pressure_coefficients(u);
   auto dot = [](torch::Tensor const& r, torch::Tensor const& c) {
     if (r.size(0) == 1) return r[0] * c[0];
     return (r * c.view({-1, 1, 1, 1})).sum(0);

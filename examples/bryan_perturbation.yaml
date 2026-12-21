@@ -31,9 +31,8 @@ distribute:
   layout: slab
 
 dynamics:
-  # the perturbation form in FP32 (FP32 storage needs ideal-moist and hllc).
-  # bryan.cpp replaces this column with the bubble-free environment it
-  # builds; the deck only has to name one for the key to be admitted
+  # FP32 perturbations use ideal-moist with hllc or lmars.
+  # bryan.cpp replaces this required column with the bubble-free environment.
   perturbation: true
   precision: float32
   reference-column: {pressure: 1.e5, temperature: [289.85]}

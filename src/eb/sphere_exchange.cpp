@@ -79,8 +79,9 @@ torch::Tensor SphereExchange::gather(const torch::Tensor& owned) const {
   }
   auto global = torch::zeros({owned.size(0), count_}, owned.options());
   for (int i = 0; i < l.blocks_per_process(); ++i) {
+    auto rank = l.global_block_rank(l.process_rank(), i);
     auto part =
-        i == 0 ? owned : layout_->take_from_local_block(root + i, input_tag);
+        i == 0 ? owned : layout_->take_from_local_block(rank, input_tag);
     global.index_copy_(1, local_indices_[i], part.flatten(1));
   }
   if (layout_->has_process_group()) {
@@ -92,7 +93,8 @@ torch::Tensor SphereExchange::gather(const torch::Tensor& owned) const {
     global = values.front().to(owned.device());
   }
   for (int i = 1; i < l.blocks_per_process(); ++i)
-    layout_->post_to_local_block(root + i, global, result_tag);
+    layout_->post_to_local_block(l.global_block_rank(l.process_rank(), i),
+                                 global, result_tag);
   return global;
 }
 

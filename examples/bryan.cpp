@@ -1,4 +1,5 @@
 // C/C++
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -440,8 +441,12 @@ int main(int argc, char** argv) {
   mesh->make_outputs(vars, current_time);
 
   int cycle = mesh->blocks.front()->cycle;
+  auto const tlim = mesh->blocks.front()->pintg->options->tlim();
+  bool const exact_stop = config["problem"]["exact-stop"].as<bool>(false);
   while (!mesh->blocks.front()->pintg->stop(cycle, current_time)) {
     auto dt = mesh->max_time_step(vars);
+    if (exact_stop && tlim > current_time)
+      dt = std::min(dt, tlim - current_time);
     mesh->print_cycle_info(vars, current_time, dt);
 
     for (int stage = 0; stage < mesh->blocks.front()->pintg->stages.size();

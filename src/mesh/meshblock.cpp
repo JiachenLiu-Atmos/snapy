@@ -39,8 +39,13 @@ namespace snap {
 // so each caller passes that device (a coordinate may hold no tensor)
 void MeshBlockImpl::_reset_policy(torch::Device device) {
   auto const &icorr = phydro->options->icorr();
-  policy = PrecisionPolicy(phydro->options->precision(), device,
-                           icorr ? icorr->precision() : "auto",
+  auto implicit = icorr ? icorr->precision() : "auto";
+  // The spherical column solve requires the wide metric and state. Keep
+  // the prognostic departures in FP32 and respect explicit precision choices.
+  if (icorr && implicit == "auto" && phydro->fp32_perturbation() &&
+      pcoord->options->type() == "gnomonic-equiangle")
+    implicit = "float64";
+  policy = PrecisionPolicy(phydro->options->precision(), device, implicit,
                            phydro->options->perturbation());
 }
 
