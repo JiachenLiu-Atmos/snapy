@@ -56,187 +56,6 @@ void fill_radial(const snap::MeshBlockImpl *block, Tensor f, int depth) {
   }
 }
 
-// Every block has the same potential at every horizontal position on
-// one radial level, including ghosts. In the first message, use that slot
-// for the second layer's r and append its volume. Preserve tracer order.
-// The second message carries only two layers of the Horner iterate.
-template <typename Real>
-Tensor pack_two(const AcousticFilter<Real> &op, Tensor near, Tensor far) {
-  int phi = op.nvar + 2;
-  std::vector<Tensor> rows{near.narrow(0, 0, phi), far.narrow(0, snap::IDN, 1)};
-  if (op.ntracer) rows.push_back(near.narrow(0, phi + 1, op.ntracer));
-  rows.push_back(far.narrow(0, op.nvar + 1, 1));
-  return torch::cat(rows);
-}
-
-template <typename Real>
-void unpack_two(const AcousticFilter<Real> &op, Tensor near, Tensor far,
-                Tensor rows) {
-  if (near.size(0) == 1) {
-    near.copy_(rows.narrow(0, 0, 1));
-    far.copy_(rows.narrow(0, 1, 1));
-    return;
-  }
-  int phi = op.nvar + 2;
-  near.narrow(0, 0, phi).copy_(rows.narrow(0, 0, phi));
-  if (op.ntracer)
-    near.narrow(0, phi + 1, op.ntracer)
-        .copy_(rows.narrow(0, phi + 1, op.ntracer));
-  far[snap::IDN].copy_(rows[phi]);
-  far[op.nvar + 1].copy_(rows[phi + 1 + op.ntracer]);
-}
-
-// The two-pass stencil needs two cells across a face and one across each
-// pair of faces. It never reaches a point across three faces. Pack all
-// these inputs in the same round, including any split vertical faces.
-template <typename Real>
-class BoxHalo {
-  using Side = snap::Exchange::SeamSide;
-  snap::Exchange exchange;
-  AcousticFilter<Real> &op;
-  std::vector<Side> sides;
-  bool periodic[6] = {};
-  // Axes are x2, x3, x1 so the first four sides use the panel seam IDs.
-  static constexpr int dim[] = {2, 1, 3};
-  static constexpr int axes[][2] = {{0, 1}, {0, 2}, {1, 2}};
-
-  // depth 0 and 1 are the first two owned layers, -1 and -2 are ghosts.
-  Tensor strip(Tensor f, int side, int depth) const {
-    int axis = dim[side / 2];
-    int i = op.ng + depth;
-    if (side % 2) i = f.size(axis) - 1 - i;
-    return f.select(axis, i)
-        .narrow(1, op.ng, axis == 1 ? op.nx : op.ny)
-        .narrow(2, op.ng, axis == 3 ? op.nx : op.nz);
-  }
-
-  // Edges 6..17 run along the remaining axis of each pair, in order.
-  Tensor edge(Tensor f, int side, bool ghost) const {
-    auto pair = axes[(side - 6) / 4];
-    int bits = (side - 6) % 4;
-    for (int d = 1; d <= 3; ++d) {
-      int k = d == dim[pair[0]] ? 0 : d == dim[pair[1]] ? 1 : -1;
-      int n = f.size(d) - 2 * op.ng;
-      int i = op.ng;
-      if (k >= 0) i += ((bits >> k) & 1) ? n - 1 + ghost : -int(ghost);
-      f = f.narrow(d, i, k < 0 ? n : 1);
-    }
-    return f.flatten(1);
-  }
-
- public:
-  BoxHalo(const snap::MeshBlockImpl *block, AcousticFilter<Real> &op)
-      : exchange(block), op(op) {
-    auto layout = block->get_layout();
-    auto opts = layout->options;
-    auto loc = layout->loc_of(opts->rank());
-    bool panel[4] = {};
-    op.split_column = !op.horizontal_only && opts->pz() > 1;
-    sides.reserve(layout->has_distributed_panels() ? 4 : 18);
-    for (int i = 0; i < (op.horizontal_only ? 4 : 6); ++i) {
-      int axis = 4 - dim[i / 2];
-      Side s{axis, i < 4 ? i : i - 4, {}, {}};
-      bool split = (i < 4 && opts->is_cubed_sphere()) || opts->nb(axis) > 1;
-      if (!split || !exchange.resolve_seam(s, false)) {
-        periodic[i] =
-            exchange.kind(2 * (axis - 1) + i % 2) == snap::FaceKind::periodic;
-        continue;
-      }
-      if (i < 4) {
-        panel[i] = opts->is_cubed_sphere() &&
-                   layout->panel_of(s.peer) != layout->panel_of(opts->rank());
-        op.reversed[i] = s.reversed;
-      } else {
-        s.side += 4;
-        s.peer_side += 4;
-      }
-      op.peer_side[i] = s.peer_side;
-      sides.push_back(s);
-    }
-
-    for (int p = 0; p < (op.split_column ? 3 : 1); ++p) {
-      for (int bits = 0; bits < 4; ++bits) {
-        int a = 2 * axes[p][0] + bits % 2;
-        int b = 2 * axes[p][1] + bits / 2;
-        if (op.peer_side[a] < 0 || op.peer_side[b] < 0) continue;
-        if (p == 0 && panel[a] && panel[b]) {
-          op.vertex[bits] = true;
-          continue;
-        }
-        int offset[3] = {};
-        for (int i : {a, b}) offset[dim[i / 2] - 1] = i % 2 ? 1 : -1;
-        int tag = 6 + 4 * p;
-        Side s{0, tag + bits, {}, {}};
-        s.peer = layout->neighbor_rank(loc, {offset[0], offset[1], offset[2]});
-        TORCH_CHECK(s.peer >= 0, "missing acoustic halo edge ", s.side);
-        s.peer_side = tag + (bits ^ 3);
-        if (p == 0 && (panel[a] || panel[b])) {
-          // One panel crossing. Its normal maps to the peer's seam.
-          // The return tangential step changes sign unless reversed.
-          int cross = panel[a] ? a : b, other = panel[a] ? b : a;
-          int normal = op.peer_side[cross];
-          int along = (other % 2) ^ !op.reversed[cross];
-          s.peer_side = tag + (normal < 2 ? normal + 2 * along
-                                          : along + 2 * (normal % 2));
-        }
-        sides.push_back(s);
-      }
-    }
-  }
-
-  // Copy physical sides last so the copies include the adjacent peer
-  // strips at a wall or local periodic wrap, including radial end levels.
-  void physical(Tensor f) const {
-    for (int i = 0; i < (op.horizontal_only ? 4 : 6); ++i) {
-      if (op.peer_side[i] >= 0) continue;
-      int d = dim[i / 2];
-      physical_halo(f, d, op.ng, f.size(d) - 2 * op.ng, 1, i % 2, periodic[i]);
-    }
-  }
-
-  void fill(Tensor f, std::function<void()> const &interior) {
-    bool first = f.size(0) > 1;
-    for (auto &s : sides) {
-      s.recv = Tensor();
-      if (s.side >= 6) {
-        auto e = edge(f, s.side, false);
-        s.send = first ? torch::stack({e[0], e[op.nvar + 1]}) : e.clone();
-      } else {
-        auto near = strip(f, s.side, 0), far = strip(f, s.side, 1);
-        if (!first) {
-          s.send = torch::cat({near, far});
-        } else if (s.dim == 1) {
-          // Across radial seams the potential is not horizontally shared.
-          s.send = torch::cat(
-              {near, far.narrow(0, 0, 1), far.narrow(0, op.nvar + 1, 1)});
-        } else {
-          s.send = pack_two(op, near, far);
-        }
-      }
-    }
-    if (!op.split_column && !op.horizontal_only) physical(f);
-    exchange.seam_exchange(sides, snap::kTagAcousticSides, interior);
-    for (auto &s : sides) {
-      auto rows = s.reversed ? s.recv.flip(1) : s.recv;
-      if (s.side >= 6) {
-        auto e = edge(f, s.side, true);
-        e[0].copy_(rows[0]);
-        if (first) e[op.nvar + 1].copy_(rows[1]);
-      } else {
-        auto near = strip(f, s.side, -1), far = strip(f, s.side, -2);
-        if (first && s.dim == 1) {
-          near.copy_(rows.narrow(0, 0, near.size(0)));
-          far[0].copy_(rows[near.size(0)]);
-          far[op.nvar + 1].copy_(rows[near.size(0) + 1]);
-        } else {
-          unpack_two(op, near, far, rows);
-        }
-      }
-    }
-    physical(f);
-  }
-};
-
 // Pack depth into the channel index, nearest cell first. The seam exchange
 // orders the along-edge index even when one panel's x2 joins another's x3.
 // Exchange x1 first so a 2-D diagonal crossing two block faces is available.
@@ -460,36 +279,16 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
     auto next = torch::zeros_like(field);
     op.next = next.data_ptr<Real>();
     op.base = field.data_ptr<Real>();
-    auto layout = pmb->get_layout();
-    if (layout && layout->has_process_group() && !in_capture_rehearsal() &&
-        !in_segment_capture()) {
-      BoxHalo<Real> halo(pmb, op);
-      auto smooth_pair = [&](Tensor payload) {
-        halo.fill(payload, [&]() { launch(Op::smooth, Op::interior); });
-        launch(Op::smooth, Op::boundary);
-        launch(Op::smooth, Op::halo);
-      };
-      smooth_pair(packet);
-      // Save r only after the incoming first-layer values are present.
-      auto initial = field.clone();
-      op.base = initial.data_ptr<Real>();
-      field.copy_(next);
-      halo.physical(field);
+    // One schedule on every layout. Each smoothing pass reads one halo layer,
+    // which the seams refill before the next pass. A schedule that depends on
+    // the rank count makes the increment depend on the rank count as well.
+    fill_halos(pmb, packet, 1, horizontal_only);
+    auto initial = field.clone();
+    op.base = initial.data_ptr<Real>();
+    for (int pass = 0; pass < 3; ++pass) {
       launch(Op::smooth);
       field.copy_(next);
-      smooth_pair(field);
-      field.copy_(next);
-      halo.physical(field);
-    } else {
-      // Local meshes and captured graphs keep the single-layer schedule.
-      fill_halos(pmb, packet, 1, horizontal_only);
-      auto initial = field.clone();
-      op.base = initial.data_ptr<Real>();
-      for (int pass = 0; pass < 3; ++pass) {
-        launch(Op::smooth);
-        field.copy_(next);
-        fill_halos(pmb, field, 1, horizontal_only);
-      }
+      fill_halos(pmb, field, 1, horizontal_only);
     }
     launch(Op::transfer);
   };
