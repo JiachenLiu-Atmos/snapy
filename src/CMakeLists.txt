@@ -61,6 +61,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/hydro/reference_column.cpp
     PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  # the acoustic filter's increment is compared bit for bit between one rank and
+  # two ranks, so its arithmetic must not depend on FMA contraction
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/hydro/acoustic_filter.cpp
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
 if(NOT UCX_FOUND)

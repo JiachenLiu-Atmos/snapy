@@ -313,6 +313,14 @@ REGISTER_ALL_CPU_DISPATCH(call_acoustic_filter_double, &acoustic_cpu<double>);
 
 namespace snap {
 
+std::function<void(MeshBlockImpl const *, Tensor const &, Tensor const &)> &
+acoustic_filter_capture() {
+  static std::function<void(MeshBlockImpl const *, Tensor const &,
+                            Tensor const &)>
+      sink;
+  return sink;
+}
+
 void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
                                           Variables const &vars, Tensor ds) {
   auto coord = pmb->pcoord;
@@ -502,6 +510,8 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
   // All transfers stay on one height when x1 is implicit. The column
   // solver has already accounted for the vertical mass and its work.
   if (horizontal_only || !radial_exact_work()) {
+    if (auto &sink = acoustic_filter_capture(); sink)
+      sink(pmb, change, tracer_change);
     du.add_(change);
     return;
   }
@@ -516,6 +526,8 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
         Exchange(pmb).x1_rows(rows, 1, false, kTagAcousticMass);
       },
       &_pe_work)[0];
+  if (auto &sink = acoustic_filter_capture(); sink)
+    sink(pmb, change, tracer_change);
   du.add_(change);
 }
 }  // namespace snap

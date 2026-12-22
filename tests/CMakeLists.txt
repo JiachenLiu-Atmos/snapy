@@ -27,6 +27,17 @@ set_tests_properties(${acoustic_mesh_tests}
   PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
   ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
 
+# The filter increment itself, not just the state it is added to, must be
+# bitwise equal on one rank and two ranks. One rank repeats its own run.
+setup_test(test_acoustic_filter_increment)
+add_test(NAME test_acoustic_filter_increment_mp.${buildl}
+  COMMAND torchrun --standalone --no-python --nproc-per-node=2
+    $<TARGET_FILE:test_acoustic_filter_increment.${buildl}>)
+set_tests_properties(test_acoustic_filter_increment.${buildl}
+  test_acoustic_filter_increment_mp.${buildl}
+  PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
+  ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
+
 setup_test(test_eos)
 # shallow water: the primitive limiter has no pressure or species row
 setup_test(test_shallow_water_limiter)
