@@ -54,8 +54,8 @@ class PrecisionPolicy {
     // density with no reference to cancel, so it and its stage tendency stay
     // wide; dynamics.tracer-precision: float32 opts back into FP32 tracers.
     if (_fp32 && perturbation) {
-      for (auto q : {Quantity::kHydroState, Quantity::kBackup,
-                     Quantity::kPrimitive})
+      for (auto q :
+           {Quantity::kHydroState, Quantity::kBackup, Quantity::kPrimitive})
         _rows[static_cast<int>(q)] = {narrow, narrow};
       if (tracer == "float32")
         _rows[static_cast<int>(Quantity::kScalarState)] = {narrow, narrow};

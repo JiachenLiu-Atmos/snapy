@@ -63,6 +63,9 @@ def deck(precision="float32", key=True, eos="ideal-moist", nx1=32, nx2=128,
         cfg["dynamics"]["reference-column"] = {
             "pressure": 1.0e5, "potential-temperature": [300.0]}
     cfg["dynamics"].update({"perturbation": key, "precision": precision,
+                            # R2-1: key-on tracers are FP64 by default;
+                            # this probe keeps the FP32 lane's promise
+                            "tracer-precision": "float32",
                             "riemann-solver": {"type": "lmars"}})
     cfg["integration"].update({"ncycle_out": 0, "execution": execution,
                                "execution-strict": strict})

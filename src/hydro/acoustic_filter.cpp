@@ -373,13 +373,12 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
       torch::zeros({nv + 3 + nt, co->nc3(), co->nc2(), co->nc1()}, w.options());
   Tensor tracer_change;
   if (nt) {
-    TORCH_CHECK(ds.defined() && ds.is_contiguous() &&
-                    ds.device() == w.device() &&
-                    (ds.dtype() == torch::kFloat32 ||
-                     ds.dtype() == torch::kFloat64) &&
-                    ds.sizes() == packet.narrow(0, nv + 3, nt).sizes(),
-                "acoustic-filter needs an FP32 or FP64 tracer increment "
-                "matching the state layout");
+    TORCH_CHECK(
+        ds.defined() && ds.is_contiguous() && ds.device() == w.device() &&
+            (ds.dtype() == torch::kFloat32 || ds.dtype() == torch::kFloat64) &&
+            ds.sizes() == packet.narrow(0, nv + 3, nt).sizes(),
+        "acoustic-filter needs an FP32 or FP64 tracer increment "
+        "matching the state layout");
     // All transport, the vertical implicit correction and native dry
     // sources must have updated both provisional states before this ratio.
     auto dry = dry_density(vars.at("hydro_u")) + delta[IDN];
