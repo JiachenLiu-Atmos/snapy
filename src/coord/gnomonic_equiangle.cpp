@@ -6,6 +6,7 @@
 // snap
 #include <snap/snap.h>
 
+#include <snap/eb/geometry.hpp>
 #include <snap/eos/equation_of_state.hpp>
 #include <snap/hydro/hydro.hpp>
 #include <snap/layout/cubed_sphere_layout.hpp>
@@ -69,6 +70,10 @@ void GnomonicEquiangleImpl::reset() {
 
   // register buffers defined in the base class
   register_buffer("x1f", x1f);
+  x1_moment2_ =
+      register_buffer("x1_moment2", radial_face_moment2_(x1f, options->nc1()));
+  x1_shift_ = register_buffer("x1_shift",
+                              radial_face_centroid_shift_(x1f, options->nc1()));
   register_buffer("x2f", x2f);
   register_buffer("x3f", x3f);
 
@@ -152,6 +157,8 @@ void GnomonicEquiangleImpl::reset() {
                     corner.slice(0, 0, nc3).slice(1, 0, nc2))
                        .unsqueeze(-1);
   register_buffer("solid_angle_kj", solid_angle_kj);
+
+  build_grid_constants();  // the areas and volume, read below
 
   auto fx = face_area2() * sine_face2_kj;
   auto fy = face_area3() * sine_face3_kj;
@@ -258,6 +265,61 @@ void GnomonicEquiangleImpl::reset() {
   usrc_LR = register_buffer(
       "usrc_LR", usrc.narrow(-1, offset_y, op->nx3()).transpose(0, 1).clone());
   usrc_shift_LR = margin - offset_y;
+
+  build_grid_constants();  // again, with usrc
+}
+
+// fixed for the grid; called by reset() and after MeshBlock::to (device/dtype)
+void GnomonicEquiangleImpl::build_grid_constants() {
+  auto put = [&](torch::Tensor& b, std::string const& name, torch::Tensor v) {
+    if (named_buffers(false).contains(name))
+      b.set_data(v);
+    else
+      b = register_buffer(name, v);
+  };
+  auto const& op = options;
+  int nc2 = op->nc2(), nc3 = op->nc3();
+  // the face areas and cell volume
+  put(area1_, "area1", (x1f * x1f).unsqueeze(0).unsqueeze(1) * solid_angle_kj);
+  put(area2_, "area2",
+      (x1v * dx1f).unsqueeze(0).unsqueeze(1) * dx3f_ang_face2_kj);
+  put(area3_, "area3",
+      (x1v * dx1f).unsqueeze(0).unsqueeze(1) * dx2f_ang_face3_kj);
+  // exact: solid angle times (rp^3 - rm^3) / 3, written as
+  // dr (rp^2 + rp rm + rm^2) / 3 so that thin shells do not cancel
+  auto rm = x1f.slice(0, 0, op->nc1()), rp = x1f.slice(0, 1, op->nc1() + 1);
+  put(volume_, "volume",
+      (dx1f * (rp * rp + rp * rm + rm * rm) / 3.0).unsqueeze(0).unsqueeze(1) *
+          solid_angle_kj);
+
+  // the x2/x3 face metric and the face rotation scales
+  auto cos2 = cosine_face2_kj.narrow(1, 0, nc2);
+  auto sin2 = sine_face2_kj.narrow(1, 0, nc2);
+  auto cos3 = cosine_face3_kj.narrow(0, 0, nc3);
+  auto sin3 = sine_face3_kj.narrow(0, 0, nc3);
+  put(ones2_, "ones2", torch::ones_like(cos2));
+  put(ones3_, "ones3", torch::ones_like(cos3));
+  put(gi2_, "gi2", 1. / (sin2 * sin2));
+  put(gi3_, "gi3", 1. / (sin3 * sin3));
+  put(sq2_, "sq2", gi2_.sqrt());
+  put(rsq2_, "rsq2", 1.0 / gi2_.sqrt());
+  put(t32_, "t32", -gi2_.sqrt() * cos2);  // g33 = 1
+  put(sq3_, "sq3", gi3_.sqrt());
+  put(rsq3_, "rsq3", 1.0 / gi3_.sqrt());
+  put(t23_, "t23", -cos3 * gi3_.sqrt());  // g22 = 1
+
+  // the edge interpolation's indices (exact) and weights; usrc comes last
+  if (!usrc_LR.defined()) return;
+  int margin = cs_interp_margin(op->nghost());
+  for (int p = 0; p < 4; ++p) {
+    bool lr = p < 2, flip = p % 2;
+    auto const& u = lr ? usrc_LR : usrc_BT;
+    auto [idx, w] = ghost_plan_(flip ? u : u.flip(lr ? 1 : 0),
+                                lr ? usrc_shift_LR : usrc_shift_BT,
+                                (lr ? op->nx3() : op->nx2()) + 2 * margin);
+    put(ghost_idx_[p], "ghost_idx" + std::to_string(p), idx);
+    put(ghost_w_[p], "ghost_w" + std::to_string(p), w);
+  }
 }
 
 torch::Tensor GnomonicEquiangleImpl::center_width2() const {
@@ -269,25 +331,27 @@ torch::Tensor GnomonicEquiangleImpl::center_width3() const {
 }
 
 torch::Tensor GnomonicEquiangleImpl::face_area1() const {
-  return (x1f * x1f).unsqueeze(0).unsqueeze(1) * solid_angle_kj;
+  if (auto eb = pmb->eb_geometry())
+    return eb->background_face_area[0] * eb->face_fraction[0];
+  return area1_;
 }
 
 torch::Tensor GnomonicEquiangleImpl::face_area2() const {
-  return (x1v * dx1f).unsqueeze(0).unsqueeze(1) * dx3f_ang_face2_kj;
+  if (auto eb = pmb->eb_geometry())
+    return eb->background_face_area[1] * eb->face_fraction[1];
+  return area2_;
 }
 
 torch::Tensor GnomonicEquiangleImpl::face_area3() const {
-  return (x1v * dx1f).unsqueeze(0).unsqueeze(1) * dx2f_ang_face3_kj;
+  if (auto eb = pmb->eb_geometry())
+    return eb->background_face_area[2] * eb->face_fraction[2];
+  return area3_;
 }
 
 torch::Tensor GnomonicEquiangleImpl::cell_volume() const {
-  // exact: solid angle times (rp^3 - rm^3) / 3, written as
-  // dr (rp^2 + rp rm + rm^2) / 3 so that thin shells do not cancel
-  auto rm = x1f.slice(0, 0, options->nc1());
-  auto rp = x1f.slice(0, 1, options->nc1() + 1);
-  auto radial =
-      (dx1f * (rp * rp + rp * rm + rm * rm) / 3.0).unsqueeze(0).unsqueeze(1);
-  return radial * solid_angle_kj;
+  if (auto eb = pmb->eb_geometry())
+    return eb->background_volume * eb->volume_fraction;
+  return volume_;
 }
 
 torch::Tensor GnomonicEquiangleImpl::face_moment2_x1() const {
@@ -295,7 +359,7 @@ torch::Tensor GnomonicEquiangleImpl::face_moment2_x1() const {
   // face_area3 likewise: both are the r-weighted radial measure times an
   // angular factor that does not vary along x1 on one face. The angular factor
   // carries the non-orthogonal metric and sqrt(g) and cancels in the average.
-  return radial_face_moment2_(x1f, options->nc1());
+  return x1_moment2_;
 }
 
 torch::Tensor GnomonicEquiangleImpl::face_centroid_shift_x1() const {
@@ -303,7 +367,7 @@ torch::Tensor GnomonicEquiangleImpl::face_centroid_shift_x1() const {
   // an angular factor and an x2/x3 face is r dr times one, so the shift is
   // the same. cell_volume() above is the exact radial integral (rp^3-rm^3)/3
   // times the same solid angle as face_area1().
-  return radial_face_centroid_shift_(x1f, options->nc1());
+  return x1_shift_;
 }
 
 void GnomonicEquiangleImpl::interp_ghost(
@@ -328,32 +392,16 @@ void GnomonicEquiangleImpl::interp_ghost(
 
 // TODO(cli):: CHECK
 void GnomonicEquiangleImpl::_set_face2_metric() const {
-  auto cos_theta = cosine_face2_kj.narrow(1, 0, options->nc2());
-  auto sin_theta = sine_face2_kj.narrow(1, 0, options->nc2());
-
-  g11.set_(torch::ones_like(cos_theta));
-  g22.set_(torch::ones_like(cos_theta));
-  g23.set_(cos_theta);
-  g33.set_(torch::ones_like(cos_theta));
-
-  gi11.set_(torch::ones_like(cos_theta));
-  gi22.set_(1. / (sin_theta * sin_theta));
-  gi33.set_(1. / (sin_theta * sin_theta));
+  for (auto g : {g11, g22, g33, gi11}) g.set_(ones2_);
+  g23.set_(cosine_face2_kj.narrow(1, 0, options->nc2()));
+  for (auto g : {gi22, gi33}) g.set_(gi2_);
 }
 
 // TODO(cli):: CHECK
 void GnomonicEquiangleImpl::_set_face3_metric() const {
-  auto cos_theta = cosine_face3_kj.narrow(0, 0, options->nc3());
-  auto sin_theta = sine_face3_kj.narrow(0, 0, options->nc3());
-
-  g11.set_(torch::ones_like(cos_theta));
-  g22.set_(torch::ones_like(cos_theta));
-  g23.set_(cos_theta);
-  g33.set_(torch::ones_like(cos_theta));
-
-  gi11.set_(torch::ones_like(cos_theta));
-  gi22.set_(1. / (sin_theta * sin_theta));
-  gi33.set_(1. / (sin_theta * sin_theta));
+  for (auto g : {g11, g22, g33, gi11}) g.set_(ones3_);
+  g23.set_(cosine_face3_kj.narrow(0, 0, options->nc3()));
+  for (auto g : {gi22, gi33}) g.set_(gi3_);
 }
 
 // A radial face uses the cell's angular metric. Keep the projection and its
@@ -420,7 +468,13 @@ static void rotate_face_rows(torch::Tensor n, torch::Tensor t,
     at::native::call_cs_face_rotate(n.device().type(), iter, cosine.defined());
     return;
   }
-  auto tf = (shear * n + tscale * t).to(t.scalar_type());
+  if (!cosine.defined() && !gradients && n.dtype() == t.dtype() &&
+      n.dtype() == shear.dtype() && n.dtype() == nscale.dtype()) {
+    t.add_(shear * n);  // in place, t first (it reads the old n)
+    n.mul_(nscale);
+    return;
+  }
+  auto tf = (shear * n + t).to(t.scalar_type());  // tscale = 1 on every face
   auto nf = (nscale * n).to(n.scalar_type());
   if (cosine.defined()) {
     n.copy_(nf + tf * cosine);
@@ -438,13 +492,8 @@ void GnomonicEquiangleImpl::prim2local2_(torch::Tensor const& w) const {
   auto uu2 = w[IVY];
   auto uu3 = w[IVZ];
 
-  // Calculate transformation matrix
-  auto T22 = 1.0 / gi22.sqrt();
-  auto T32 = g23 / g33.sqrt();
-  auto T33 = g33.sqrt();
-
-  // Transform projected velocities
-  rotate_face_rows(uu2, uu3, T22, T32, T33);
+  // Transform projected velocities (T22, T32 = g23 / sqrt(g33), T33 = 1)
+  rotate_face_rows(uu2, uu3, rsq2_, g23, ones2_);
 }
 
 void GnomonicEquiangleImpl::prim2local3_(torch::Tensor const& w) const {
@@ -454,13 +503,8 @@ void GnomonicEquiangleImpl::prim2local3_(torch::Tensor const& w) const {
   auto uu2 = w[IVY];
   auto uu3 = w[IVZ];
 
-  // Calculate transformation matrix
-  auto T22 = g22.sqrt();
-  auto T23 = g23 / g22.sqrt();
-  auto T33 = 1.0 / gi33.sqrt();
-
-  // Transform projected velocities
-  rotate_face_rows(uu3, uu2, T33, T23, T22);
+  // Transform projected velocities (T33, T23 = g23 / sqrt(g22), T22 = 1)
+  rotate_face_rows(uu3, uu2, rsq3_, g23, ones3_);
 }
 
 // de-orthonormal and transforms to covariant form
@@ -486,12 +530,7 @@ void GnomonicEquiangleImpl::flux2global2_(torch::Tensor const& flux) const {
   auto txy = flux[IVY];
   auto txz = flux[IVZ];
 
-  // Calculate transformation matrix
-  auto T22 = gi22.sqrt();
-  auto T32 = -gi22.sqrt() * g23 / g33;
-  auto T33 = 1.0 / g33.sqrt();
-
-  rotate_face_rows(txy, txz, T22, T32, T33, g23);
+  rotate_face_rows(txy, txz, sq2_, t32_, ones2_, g23);  // T33 = 1
 }
 
 // de-orthonormal and transforms to covariant form
@@ -502,12 +541,7 @@ void GnomonicEquiangleImpl::flux2global3_(torch::Tensor const& flux) const {
   auto txy = flux[IVY];
   auto txz = flux[IVZ];
 
-  // Calculate transformation matrix
-  auto T22 = 1.0 / g22.sqrt();
-  auto T23 = -g23 / g22 * gi33.sqrt();
-  auto T33 = gi33.sqrt();
-
-  rotate_face_rows(txz, txy, T33, T23, T22, g23);
+  rotate_face_rows(txz, txy, sq3_, t23_, ones3_, g23);  // T22 = 1
 }
 
 torch::Tensor GnomonicEquiangleImpl::forward(torch::Tensor prim,
@@ -590,6 +624,49 @@ torch::Tensor GnomonicEquiangleImpl::forward_split(
   return div;
 }
 
+torch::Tensor GnomonicEquiangleImpl::forward_perturbation(
+    torch::Tensor prim, torch::Tensor flux1, torch::Tensor flux2,
+    torch::Tensor flux3, torch::Tensor const& dp_face1,
+    torch::Tensor const& dp_cell) {
+  auto div = CoordinateImpl::forward(prim, flux1, flux2, flux3);
+  auto const& like = div;
+  int si = il(), ei = iu() + 1;
+  // FP64 products, then one cast each (L5.4)
+  auto sine2 = sine2_cast_.get(
+      cached_geometry_(_sine2_cache, [&] { return sine_cell_kj.square(); }),
+      like);
+  auto a1hi = a1hi_cast_.get(
+      cached_geometry_(_a1hi_cache,
+                       [&] {
+                         return CoordinateImpl::face_area1(si + 1, ei + 1) /
+                                cell_volume().slice(-1, si, ei);
+                       }),
+      like);
+  auto a1lo = a1lo_cast_.get(
+      cached_geometry_(_a1lo_cache,
+                       [&] {
+                         return CoordinateImpl::face_area1(si, ei) /
+                                cell_volume().slice(-1, si, ei);
+                       }),
+      like);
+  auto cosine = cosine_cell_kj_as(like);
+  auto radius = x1v_as(like).unsqueeze(0).unsqueeze(1);
+  auto rho = prim[IDN], v2 = prim[IVY], v3 = prim[IVZ];
+  auto v_2 = v2 + v3 * cosine, v_3 = v3 + v2 * cosine;
+  // radial: centrifugal on totals; the face-form pressure metric on p'*
+  auto src1 = rho * (v2 * v_2 + v3 * v_3) / radius;
+  auto hi = dp_face1.slice(-1, si + 1, ei + 1), lo = dp_face1.slice(-1, si, ei);
+  src1.slice(-1, si, ei) +=
+      a1hi * hi - a1lo * lo - (hi - lo) / dx1f_as(like).slice(0, si, ei);
+  div[IVX] -= src1;
+  // lateral: p'_c and the kinetic metric on totals
+  div[IVY] -=
+      xov_cast_.get(x_ov_rD_kji, like) * (dp_cell + rho * v3 * v3 * sine2);
+  div[IVZ] -=
+      yov_cast_.get(y_ov_rC_kji, like) * (dp_cell + rho * v2 * v2 * sine2);
+  return div;
+}
+
 void GnomonicEquiangleImpl::x1_mass_source_(torch::Tensor du,
                                             torch::Tensor const& prim,
                                             torch::Tensor const& m1,
@@ -597,33 +674,20 @@ void GnomonicEquiangleImpl::x1_mass_source_(torch::Tensor du,
   // du[v_i] -= dt m1 v_i / r with the covariant v_2 = v2 + c v3, v_3 = v3 + c
   // v2. (-dt m1 / r) first, as addcmul_(mr, v, -dt) forms (-dt mr) v: the
   // same bits with a host dt, and a device dt (V3 B3) is read on the device
-  auto c = cosine_cell_kj;
-  auto mdt = (-dt) * (m1 / x1v.unsqueeze(0).unsqueeze(1));
+  // the grid in du's dtype (the masters themselves when du is FP64)
+  auto c = cosine_cell_kj_as(du);
+  auto mdt = (-dt) * (m1 / x1v_as(du).unsqueeze(0).unsqueeze(1));
   du[IVY].addcmul_(mdt, torch::addcmul(prim[IVY], prim[IVZ], c));
   du[IVZ].addcmul_(mdt, torch::addcmul(prim[IVZ], prim[IVY], c));
 }
 
-torch::Tensor GnomonicEquiangleImpl::_interp_ghost(torch::Tensor buf,
-                                                   torch::Tensor usrc_t,
-                                                   int shift, int dim) const {
-  auto vec = usrc_t.sizes().vec();
-  vec.push_back(1);
-  for (int n = 0; n < buf.dim() - 3; n++) {
-    vec.insert(vec.begin(), 1);
-  }
-
+std::pair<torch::Tensor, torch::Tensor> GnomonicEquiangleImpl::ghost_plan_(
+    torch::Tensor usrc_t, int shift, int64_t len) const {
   // weight from the GLOBAL coordinate; block shift applied to the integer index
   // only
   auto u0f = usrc_t.floor();
-  auto x = (usrc_t - u0f).view(vec);
-  auto u0 = u0f.to(torch::kInt64).view(vec) + shift;
-  auto u1 = u0 + 1;
-
-  // set the correct output dimensions
-  vec.back() = buf.size(-1);
-  for (int n = 0; n < buf.dim() - 3; n++) {
-    vec[n] = buf.size(n);
-  }
+  auto x = usrc_t - u0f;
+  auto u0 = u0f.to(torch::kInt64) + shift;
 
   // geometry/cells/interp_order: 4 replaces the linear rule by 4-point
   // Lagrange along the edge. Window
@@ -640,7 +704,6 @@ torch::Tensor GnomonicEquiangleImpl::_interp_ghost(torch::Tensor buf,
   // needed since the window never leaves the received strip. Written about
   // node 1 so that a uniform field is returned exactly.
   bool const cubic = options->interp_order() == 4;
-  int64_t len = buf.size(dim);
   int64_t lo = std::max<int64_t>(0, shift);
   int64_t hi = std::min<int64_t>(len - 1, (int64_t)shift + usrc_ncell - 1);
   if (cubic && hi - lo >= 3) {
@@ -649,31 +712,47 @@ torch::Tensor GnomonicEquiangleImpl::_interp_ghost(torch::Tensor buf,
     auto c0 = -(t - 1.) * (t - 2.) * (t - 3.) / 6.;
     auto c2 = -t * (t - 1.) * (t - 3.) / 2.;
     auto c3 = t * (t - 1.) * (t - 2.) / 6.;
-    auto b0 = buf.gather(dim, s.expand(vec));
-    auto b1 = buf.gather(dim, (s + 1).expand(vec));
-    auto b2 = buf.gather(dim, (s + 2).expand(vec));
-    auto b3 = buf.gather(dim, (s + 3).expand(vec));
-    return b1 + c0 * (b0 - b1) + c2 * (b2 - b1) + c3 * (b3 - b1);
+    return {torch::stack({s, s + 1, s + 2, s + 3}).to(x.scalar_type()),
+            torch::stack({c0, c2, c3})};
   }
-
-  auto buf0 = buf.gather(dim, u0.expand(vec));
-  auto buf1 = buf.gather(dim, u1.expand(vec));
-
   // linear, written about buf0 so that equal neighbours give buf0 exactly
   // (interp_order 2, and cubic windows with fewer than 4 source cells)
-  return buf0 + x * (buf1 - buf0);
+  return {torch::stack({u0, u0 + 1}).to(x.scalar_type()), x.unsqueeze(0)};
+}
+
+torch::Tensor GnomonicEquiangleImpl::_interp_ghost(torch::Tensor buf, int p,
+                                                   int dim) const {
+  auto const &idx = ghost_idx_[p], &w = ghost_w_[p];
+  TORCH_CHECK(buf.size(dim) == (p < 2 ? options->nx3() : options->nx2()) +
+                                   2 * cs_interp_margin(options->nghost()),
+              "GnomonicEquiangle: unexpected ghost strip length");
+  // the plan's [usrc] shape as [1.., usrc, 1], expanded over buf's other dims
+  auto vec = idx[0].sizes().vec();
+  vec.push_back(1);
+  for (int n = 0; n < buf.dim() - 3; n++) vec.insert(vec.begin(), 1);
+  auto out = vec;
+  out.back() = buf.size(-1);
+  for (int n = 0; n < buf.dim() - 3; n++) out[n] = buf.size(n);
+  auto b = [&](int k) {
+    return buf.gather(dim, idx[k].to(torch::kInt64).view(vec).expand(out));
+  };
+  auto c = [&](int k) { return w[k].view(vec); };
+  if (idx.size(0) == 4) {
+    auto b1 = b(1);
+    return b1 + c(0) * (b(0) - b1) + c(1) * (b(2) - b1) + c(2) * (b(3) - b1);
+  }
+  auto buf0 = b(0);
+  return buf0 + c(0) * (b(1) - buf0);
 }
 
 torch::Tensor GnomonicEquiangleImpl::_interp_ghost_LR(torch::Tensor buf,
                                                       bool flip) const {
-  return _interp_ghost(buf, flip ? usrc_LR : usrc_LR.flip(1), usrc_shift_LR,
-                       -3);
+  return _interp_ghost(buf, flip ? 1 : 0, -3);
 }
 
 torch::Tensor GnomonicEquiangleImpl::_interp_ghost_BT(torch::Tensor buf,
                                                       bool flip) const {
-  return _interp_ghost(buf, flip ? usrc_BT : usrc_BT.flip(0), usrc_shift_BT,
-                       -2);
+  return _interp_ghost(buf, flip ? 3 : 2, -2);
 }
 
 }  // namespace snap

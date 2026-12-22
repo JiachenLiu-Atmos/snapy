@@ -25,8 +25,13 @@ The two key names are provisional until the V3 naming is confirmed.
   other case runs eagerly, and each reason is logged once per block (a
   warning). With ``execution-strict: true`` such a case is refused before its
   first launch, and the error lists the reasons.
-- A ``Mesh`` runs its blocks eagerly; ``execution-strict: true`` is refused
-  there (graphs for several blocks come with a later milestone).
+- A ``Mesh`` can capture multiple blocks, including cubed-sphere panels.
+  With ``dynamics.acoustic-filter`` enabled, graph capture supports a
+  cubed sphere with all panels in one process on one GPU, in FP32 or
+  FP64. Other filtered geometries and distributed filtered meshes use
+  eager execution. All other
+  capture conditions apply, including the exclusion of passive tracers
+  with the EOS limiter enabled.
 
 Capability matrix
 -----------------
@@ -39,16 +44,17 @@ Numerical support is the eager columns; graph support is separate.
    "Cartesian dry, 1 block", "yes", "yes", "yes (below)", "yes (below)"
    "Cartesian, N blocks, UCX ranks", "yes", "yes", "yes (ranks, below)", "yes (ranks, below)"
    "kintera moist", "yes", "partly", "no (G2)", "no (G2)"
-   "vertical implicit correction", "yes", "Cartesian ideal-moist", "yes (below)", "yes (below)"
-   "cubed sphere", "yes", "no (G5)", "no (G6)", "no (G6)"
+   "vertical implicit correction", "yes", "Cartesian or wide sphere solve", "yes (below)", "yes (below)"
+   "cubed sphere", "yes", "yes", "yes (below)", "yes (below)"
+   "acoustic filter", "yes", "yes", "local cubed sphere", "local cubed sphere"
    "user TorchScript forcing", "yes", "yes", "no", "no"
    "radiation (pyharp/pydisort)", "not on the step path", "no", "no", "no"
 
-CPU and MPS run eager only. The graph rows that say yes cover the dry Straka
-case: a CUDA device, Cartesian geometry, one species, no reactions, the EOS
-limiter off, an ideal-moist EOS, the hllc Riemann solver, rk3, one block,
-no solid mask and constant gravity. Its vertical implicit solve reads the
-block's device timestep.
+CPU and MPS run eager only. CUDA graph tests include a dry Cartesian Straka
+case with one species, no reactions, the EOS limiter off, an ideal-moist EOS,
+HLLC, RK3, one block, no solid mask and constant gravity. Its vertical
+implicit solve reads the block's device timestep. Cubed-sphere graph tests
+use six dry gnomonic-equiangle panels with a radial reference column.
 
 The stage executor supports both ``rk2`` and ``rk3``. The production
 Double Mach reflection example captures one graph per RK2 stage on CUDA
@@ -94,7 +100,8 @@ also includes ``dt`` in its capture key. The store's generation changes
 when its buffers move: ``to()``, a restart, or a variable that the caller
 replaced between steps (it is copied into the block's fixed storage).
 ``bump_config_generation()`` recaptures after a change the graph cannot see,
-such as ``implicit-fallback-fp64`` or a live forcing scalar (``type: 123``
+such as the acoustic filter switch, its configured CFL,
+``implicit-fallback-fp64`` or a live forcing scalar (``type: 123``
 Coriolis ``omega*``, heating ``flux``/``dTdt``, relaxation ``tau``, diffusion
 ``nu_iso``/``kappa_iso``
 and wall temperatures). These host options are baked into captures; after
@@ -158,9 +165,15 @@ reads only conserved variables can call
 redo is disabled and the run has no configured outputs. In that case
 ``hydro_w`` contains the primitives at the start of the last RK stage.
 
-In mixed precision, ``dynamics.perturbation-flux: false`` makes HLLC carry
-the total pressure in its momentum flux. This skips the perturbation EOS,
-background pressure shifts at faces, and separate background gradient.
+With ``dynamics.perturbation: true``, FP32 storage requires ``ideal-moist``
+and supports both HLLC and LMARS on Cartesian and cubed-sphere grids.
+Both solvers compute face pressure departures from the prescribed column.
+
+With ``dynamics.perturbation`` off, mixed precision uses HLLC and keeps
+the conserved state in FP64. Setting ``dynamics.perturbation-flux: false``
+makes HLLC carry the total pressure in its momentum flux. This skips the
+perturbation EOS, background pressure shifts at faces, and separate
+background gradient.
 The Cartesian shock sweeps share one FP32 copy of the primitive state.
 The Double Mach reflection example uses total pressure. In a stratified
 atmosphere, use ``perturbation-flux: true`` when the pressure differences

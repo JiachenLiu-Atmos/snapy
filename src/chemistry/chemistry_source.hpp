@@ -19,9 +19,9 @@ using Variables = std::map<std::string, torch::Tensor>;
 
 //! V3 lane K, S-K4 (K.rst rev 3.1 section 3.6, row S-K4): the chemistry step
 //! after the last stage as one snapy-owned op over kintera's Kinetics,
-//! ThermoX and evolve_implicit. One adapter per block, built on the calling
-//! thread from a by-value copy of the reaction options (member-wise: the
-//! thermo vectors the first Kinetics build rewrites are the copy's, the
+//! ThermoX, ThermoY and evolve_implicit. One adapter per block, built on the
+//! calling thread from a by-value copy of the reaction options (member-wise:
+//! the thermo vectors the first Kinetics build rewrites are the copy's, the
 //! reaction sub-options stay shared) and the block's thermo options;
 //! afterwards read-only. forward() is the pin step of
 //! examples/run_hydro.cpp:171-198: FP64 rates, Jacobian and one implicit
@@ -45,6 +45,8 @@ class ChemistrySource {
   kintera::ThermoX thermo_x = nullptr;
 
  private:
+  // The block's EOS may be cast to FP32 independently of kinetics.
+  kintera::ThermoY thermo_y = nullptr;
   kintera::KineticsOptions _reactions;  // the by-value copy, read-only
 };
 

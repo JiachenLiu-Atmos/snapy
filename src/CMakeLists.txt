@@ -38,6 +38,7 @@ file(GLOB src_files
     chemistry/*.cpp
     coord/*.cpp
     diagnostics/*.cpp
+    eb/*.cpp
     eos/*.cpp
     eos/aneos/*.cpp
     hydro/*.cpp
@@ -53,6 +54,19 @@ file(GLOB src_files
     sedimentation/*.cpp
     layout/*.cpp
     )
+
+# the reference column (CANOE-77) is a fixed-step FP64 quadrature on the host
+# that every host must reproduce bit for bit: no FMA contraction in that file
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/hydro/reference_column.cpp
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+
+if(NOT UCX_FOUND)
+  list(REMOVE_ITEM src_files "${CMAKE_CURRENT_SOURCE_DIR}/layout/process_group_ucx.cpp")
+  list(APPEND src_files layout/stubs/process_group_ucx.cpp)
+endif()
 
 add_library(${namel}_${buildl}
     SHARED
@@ -73,6 +87,7 @@ target_link_libraries(${namel}_${buildl}
     ${KINTERA_LIBRARY}
     ${NETCDF_LIBRARIES}
     ${PNETCDF_LIBRARIES}
+    ${ADIOS2_LIBRARIES}
     ${TORCH_LIBRARY}
     ${TORCH_CPU_LIBRARY}
     ${C10_LIBRARY}

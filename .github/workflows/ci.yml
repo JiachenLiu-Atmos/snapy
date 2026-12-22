@@ -89,14 +89,17 @@ jobs:
       # energy flux sum by 7.6e-7 (its reference is re-recorded). 2.6.14
       # (chengcli/kintera#160) keeps the log-SVP state per call, so Mesh blocks run
       # chemistry concurrently; pinned exactly so every leg compares
-      # like for like.
-      - name: Install kintera 2.6.14
-        run: pip install 'kintera==2.6.14'
+      # like for like. 2.7.0 adds equilibrate_reference() and
+      # forward_increments(), which dynamics.perturbation's static reference
+      # column needs; 2.7.4 the per-species eval_const_cv_pressure_delta
+      # (kintera #174) that IdealMoistImpl::perturbations calls for p'.
+      - name: Install kintera 2.7.4
+        run: pip install 'kintera==2.7.4'
 
       - name: Install commux UCX backend
         if: runner.os == 'Linux'
         run: |
-          pip install 'commux>=0.1.4' 'pinc>=0.2.0'
+          pip install 'commux>=0.2.2' 'pinc>=0.2.0'
           python -c "import commux; commux.register(); print('commux import OK')"
 
       - name: Configure CMake
@@ -117,7 +120,8 @@ jobs:
             cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 3
           else
             cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 3 \
-                  --target test_eos.release test_plm.release test_gloo_one_tensor.release
+                  --target test_eos.release test_plm.release test_gloo_one_tensor.release \
+                           test_acoustic_mesh.release test_acoustic_filter_increment.release
           fi
 
       - name: Install the project
@@ -131,6 +135,76 @@ jobs:
           elif [[ "${{ github.event_name }}" != "pull_request" ]]; then
             ctest --output-on-failure -E '^(test_straka|test_shallow_xy|test_shallow_splash|test_shock_cpu|test_run_hydro_cpu|test_mesh_multi_block\.release)$'
           else
-            ctest --output-on-failure \
-                  -R '^(test_(eos|plm|gloo_one_tensor)\.release|test_python_import_path_python)$'
+            # Exercise the distributed sphere and VIC precision paths before
+            # merging. The CPU VIC check also runs on hosts without MPS.
+            native='(eos|plm|gloo_one_tensor|acoustic_mesh_mp_(partition|seam)|acoustic_filter_increment_mp)\.release'
+            python_tests='(python_import_path|mps_matches_cpu|cpu_vic_dtype|perturbation_kinetics)_python'
+            ctest --output-on-failure -R "^test_(${native}|${python_tests})$"
           fi
+
+  # lane 5 (output formats): one leg with the ADIOS2 option on, so the sink is
+  # compiled on every run and the PR's own adios2 ctests run (the six-panel BP5
+  # layout, one stream per process, a slice spanning blocks; each stream is
+  # read back with the adios2 Python bindings and compared with NetCDF).
+  # Ubuntu only: a macOS leg with ADIOS2 would add a second long build.
+  build-and-test-adios2:
+    needs: pre-commit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Python dependencies
+        run: |
+          pip install wheel numpy pyyaml pytest netcdf4
+          pip install 'torch==2.10.0'
+          pip install setuptools-scm 'pyharp>=2.7.17' 'kintera==2.7.4'
+          # the adios2 Python bindings read the BP5 streams the tests write
+          pip install adios2
+
+      - name: Install NetCDF and ADIOS2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnetcdf-dev libucx-dev libadios2-serial-c++11-dev
+          # the ADIOS2 version this leg builds against (the PR description quotes it);
+          # the c++11-dev name is transitional on newer images, so list the real packages
+          dpkg-query -W -f='ADIOS2 ${Package} ${Version}\n' 'libadios2-serial-*-dev'
+          python -c "import adios2; print('adios2 python bindings', adios2.__version__)"
+
+      - name: Configure CMake
+        run: |
+          cmake -B ${{ github.workspace }}/build \
+                -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+                -DCUDA=OFF \
+                -DNETCDF=ON \
+                -DADIOS2=ON \
+                -DUCX=OFF \
+                -DPNETCDF=OFF \
+                -DBUILD_TESTS=ON \
+                -DBUILD_EXAMPLES=ON \
+                -DFULL_TESTS=OFF \
+                -DSNAPY_TEST_PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+
+      - name: Build the library, the example drivers the adios2 tests run and the SST test
+        run: |
+          cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 4 \
+                --target straka.release shallow_splash.release test_adios2_sst.release
+
+      - name: Run the adios2 tests
+        # SST readers are local child processes. Some hosted runners advertise
+        # RDMA verbs but fail to allocate an endpoint when the writer opens.
+        env:
+          FI_PROVIDER: tcp
+        run: |
+          cd ${{ github.workspace }}/build/tests
+          ctest -L adios2 --no-tests=error --output-on-failure 2>&1 | tee adios2_ctest.log
+          test "${PIPESTATUS[0]}" -eq 0
+          # a skip (exit 125: a missing binding or binary) would pass ctest silently
+          if grep -q 'Skipped' adios2_ctest.log; then echo "an adios2 test skipped"; exit 1; fi

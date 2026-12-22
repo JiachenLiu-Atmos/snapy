@@ -13,7 +13,7 @@ The release workflow targets CPython 3.10–3.13 on Linux x86-64 and macOS arm64
 python -m pip install 'torch==2.10.0' snapy
 ```
 
-Each example pairs a YAML input deck with a driver. The deck selects the grid, numerical schemes, time integrator and outputs. The driver supplies the initial state and advances it. From the repository root, load the Sod shock-tube deck and construct its block in Python.
+Each example pairs a YAML input deck with a driver. The deck selects the grid, numerical schemes, time integrator and outputs. The driver supplies the initial state and advances it. From the repository root, load the deck for the two-dimensional Sod shock around an embedded cylinder and construct its block in Python.
 
 ```python
 import snapy
@@ -22,7 +22,7 @@ options = snapy.MeshBlockOptions.from_yaml("examples/shock.yaml")
 block = snapy.MeshBlock(options)
 ```
 
-The [shock driver](examples/shock.cpp) shows how to set the left and right gas states, initialize the block and advance Runge–Kutta stages. For a multi-block example, the [shallow-water driver](examples/shallow_xy.cpp) initializes each block and advances the mesh as a whole. The [example decks](examples/) include single-block and distributed versions of the same problem.
+The [shock driver](examples/shock.cpp) sets the left and right gas states, installs the cylindrical slip wall and advances the block to `t = 1`. For a multi-block example, the [shallow-water driver](examples/shallow_xy.cpp) initializes each block and advances the mesh as a whole. The [example decks](examples/) include single-block and distributed versions of the same problem.
 
 ## How V3 advances a simulation
 
@@ -43,6 +43,8 @@ Start from a deck with the geometry and physics you want. For example, [shock.ya
 - Set `integration.execution` to `auto`, `eager` or `cuda-graph`. In Python, `block.execution_capability(vars)` reports capture eligibility for the configured block and its initialized variables.
 - Set `dynamics.flux-covariance` (default `true`) for the x2/x3 face-flux correction and `dynamics.x1-mass-covariance` (default `false`) for the reconstructed x1 velocity correction. Use the same settings on every block. The x1 correction needs at least three x1 cells per block.
 
+With commux 0.2.2 or newer, Snapy's UCX backend busy-polls for one CUDA block per process and uses a 1 ms timed wait for multiple blocks or a CPU layout. Set `COMMUX_ACTIVE_PROGRESS=0` to force timed waiting on a CPU-constrained job or `1` to force busy polling. If a CPU or multi-block layout reuses an existing worker, its automatic mode stays timed for that worker's lifetime.
+
 The [option tables](src/options/) document keys and defaults for geometry, layout, output, hydro and individual forcings. CMake generates their C++ readers during configuration. Physics modules such as the [equations of state](src/eos/) also read their own options.
 
 ## Build and run from source
@@ -57,8 +59,8 @@ On macOS, use `brew install netcdf nco`. From the repository root, install the P
 
 ```bash
 python -m pip install numpy pyyaml wheel setuptools-scm pytest netcdf4 \
-  'torch==2.10.0' 'kintera==2.6.14' 'pyharp>=2.7.17' \
-  'commux>=0.1.4; platform_system == "Linux"' \
+  'torch==2.10.0' 'kintera==2.7.4' 'pyharp>=2.7.17' \
+  'commux>=0.2.2; platform_system == "Linux"' \
   'pinc>=0.2.0; platform_system == "Linux"'
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCUDA=OFF -DNETCDF=ON -DBUILD_TESTS=ON
 cmake --build build --parallel 3

@@ -31,6 +31,26 @@
 namespace snap {
 
 namespace {
+// A reflecting x1 wall mirrors the dry density *departure*. The reference
+// continues through the ghost cells, so mirroring total tracer density
+// would create a mixing-ratio jump even for a uniform passive tracer.
+void reflect_tracer_ratios(MeshBlockImpl const& block, torch::Tensor const& u,
+                           torch::Tensor const& s) {
+  if (!block.phydro->options->perturbation() || u.size(-1) == 1) return;
+  auto const& faces = block.options->bfuncs();
+  int ng = block.pcoord->options->nghost(), nc = u.size(-1);
+  torch::Tensor dry;
+  for (int side : {0, 1}) {
+    if (side >= int(faces.size()) || !is_reflecting(faces[side])) continue;
+    if (!dry.defined()) dry = block.phydro->dry_density(u);
+    int src = side ? nc - 2 * ng : ng, dst = side ? nc - ng : 0;
+    auto carrier = dry.narrow(-1, src, ng);
+    auto ratio =
+        torch::where(carrier > 0., s.narrow(-1, src, ng) / carrier, 0.);
+    s.narrow(-1, dst, ng).copy_(ratio.flip(-1) * dry.narrow(-1, dst, ng));
+  }
+}
+
 //! P1: the works a launch's host step posted (launch_exchange in a segment
 //! capture, with a process group), waited by finalize_exchange's own cut
 struct PostedWorks : CommWork {
@@ -144,17 +164,12 @@ void MeshBlockImpl::finalize_exchange(Variables& vars, SyncOptions const& opts,
 
 void MeshBlockImpl::exchange_state(Variables& vars, char const* hydro, int type,
                                    char const* scalar) {
-  SyncOptions opts;
-  opts.interpolate(true).type(type);
+  // Both fields need the same neighbors and interpolation phases. Keep
+  // their distinct buffers and dtypes, but post and wait for them together.
   Variables sync_vars;
   sync_vars[hydro] = vars.at(hydro);
-  exchange(sync_vars, opts);
-  if (pscalar->nvar() > 0) {
-    opts.type(kScalar);
-    sync_vars.clear();
-    sync_vars[scalar] = vars.count(scalar) ? vars.at(scalar) : torch::Tensor();
-    exchange(sync_vars, opts);
-  }
+  if (pscalar->nvar() > 0) sync_vars[scalar] = vars.at(scalar);
+  exchange(sync_vars, SyncOptions().interpolate(true).type(type));
 }
 
 void MeshBlockImpl::exchange_ghost_zones(Variables& vars) {
@@ -238,6 +253,7 @@ void MeshBlockImpl::exchange_ghost_zones(Variables& vars) {
   }
 
   if (pscalar->nvar() > 0) {
+    reflect_tracer_ratios(*this, hydro_u, scalar_s);
     set_scalar_primitive(vars, scalar_s, hydro_u, *phydro);
   }
 }
@@ -325,6 +341,7 @@ void MeshBlockImpl::apply_boundaries(Variables& vars, torch::Tensor hydro,
     }
   }
   flush();
+  if (!primitive && has_tracers) reflect_tracer_ratios(*this, hydro, tracers);
 }
 
 }  // namespace snap

@@ -48,30 +48,37 @@ void put_text(int f, int v, char const* key, std::string const& text) {
 // one shared file for all blocks; float only, no slices
 class PNetcdfSink : public Sink {
  public:
-  void write(MeshBlockImpl* pmb, Frame const& fr, OutputOptionsImpl const& op,
-             int file_number, double time) override;
+  void begin_step(OutputOptionsImpl const& op, double time,
+                  int file_number) override {
+    time_ = time;
+    file_number_ = file_number;
+  }
+  void write(WriteContext const& ctx, Frame const& fr,
+             OutputOptionsImpl const& op) override;
+
+ private:
+  double time_ = 0.;
+  int file_number_ = 0;
 };
 
-void PNetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
-                        OutputOptionsImpl const& op, int file_number,
-                        double time) {
+void PNetcdfSink::write(WriteContext const& ctx, Frame const& fr,
+                        OutputOptionsImpl const& op) {
   // Belt and braces: the real rejection is in make_pnetcdf_sink, at setup.
   // This one catches a double_precision() mutated afterwards.
   TORCH_CHECK(!op.double_precision(),
               "PNetcdfOutput: double_precision is not implemented for the "
               "parallel-netcdf writer; it would silently write NC_FLOAT. Use "
               "type: netcdf for double-precision output.");
-  auto layout = pmb->get_layout();
+  auto layout = ctx.block->get_layout();
   if (layout->options->blocks_per_process() != 1)
     throw std::runtime_error(
         "PNetcdfOutput currently requires blocks_per_process=1");
-  make_output_dir(pmb);
+  make_output_dir(ctx.block);
 
   char number[6];
-  snprintf(number, sizeof(number), "%05d", file_number);
-  std::string fname = pmb->options->output_dir() + "/" +
-                      pmb->options->basename() + "." + op.file_id() + "." +
-                      number + ".nc";
+  snprintf(number, sizeof(number), "%05d", file_number_);
+  std::string fname = ctx.output_dir + "/" + ctx.basename + "." + op.file_id() +
+                      "." + number + ".nc";
   int ifile;
   SNAP_PINC_CHECK(ncmpix_create(PINC_COMM_WORLD, fname.c_str(), NC_CLOBBER,
                                 PINC_INFO_NULL, &ifile));
@@ -79,8 +86,7 @@ void PNetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
   int nc[3] = {fr.ie - fr.is + 1, fr.je - fr.js + 1, fr.ke - fr.ks + 1};
   int nf[3];
   for (int d = 0; d < 3; ++d) nf[d] = nc[d] > 1 ? nc[d] + 1 : nc[d];
-  auto [level, lx1, lx2, lx3, nb1, nb2, nb3, face, pcol, prow] =
-      output_block_location(layout, layout->options->rank());
+  auto [level, lx1, lx2, lx3, nb1, nb2, nb3, face, pcol, prow] = ctx.location;
   int nb[3] = {nb1, nb2, nb3};
 
   int idt, idx[3], idxf[3];
@@ -99,8 +105,7 @@ void PNetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
   put_text(ifile, ivt, "axis", "T");
   put_text(ifile, ivt, "units", "s");
   put_text(ifile, ivt, "long_name", "time");
-  std::string const hunits =
-      horizontal_axis_units(pmb->options->coord()->type());
+  std::string const hunits = horizontal_axis_units(ctx.coord_type);
   for (int d = 0; d < 3; ++d) {
     auto t = axis_text(d, hunits);
     SNAP_PINC_CHECK(
@@ -138,7 +143,7 @@ void PNetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
   }
   SNAP_PINC_CHECK(ncmpix_enddef(ifile));
 
-  float timef = time;
+  float timef = time_;
   PINC_Offset stime = 0, ctime = 1;
   SNAP_PINC_CHECK(
       ncmpix_put_vara_float_all(ifile, ivt, &stime, &ctime, &timef));
@@ -150,9 +155,8 @@ void PNetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
   PINC_Offset off[3] = {start[1], start[3], start[2]};
   int lo[3] = {fr.is, fr.js, fr.ks};
   double shift[3] = {0., pcol * M_PI / 2., prow * M_PI / 2.};
-  auto pc = pmb->pcoord;
-  torch::Tensor cv[3] = {pc->x1v, pc->x2v, pc->x3v};
-  torch::Tensor cf[3] = {pc->x1f, pc->x2f, pc->x3f};
+  torch::Tensor cv[3] = {ctx.x1v, ctx.x2v, ctx.x3v};
+  torch::Tensor cf[3] = {ctx.x1f, ctx.x2f, ctx.x3f};
   for (int d = 0; d < 3; ++d) {
     for (int face_axis = 0; face_axis < 1 + (nc[d] > 1); ++face_axis) {
       // the float value, then the panel shift (in double), as before

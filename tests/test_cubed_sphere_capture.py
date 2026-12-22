@@ -68,7 +68,8 @@ def deck(execution, strict, scalar, co4):
     return d
 
 
-def make(execution, strict, scalar, co4, forcing=None, stretched=False, vapor=False):
+def make(execution, strict, scalar, co4, forcing=None, stretched=False, vapor=False,
+         eos=None, edit=None):
     import snapy
     from snapy import Mesh, MeshOptions, kIDN, kIPR, kIV1, kIV2, kIV3, kICY
 
@@ -76,6 +77,8 @@ def make(execution, strict, scalar, co4, forcing=None, stretched=False, vapor=Fa
     os.environ["DEVICE_ID"] = "0"
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         cfg = deck(execution, strict, scalar, co4)
+        if eos:  # equation-of-state keys over the deck's (limiter, floors)
+            cfg["dynamics"]["equation-of-state"].update(eos)
         if vapor:
             cfg["species"] += [
                 {"name": "H2O", "composition": {"H": 2, "O": 1},
@@ -92,6 +95,8 @@ def make(execution, strict, scalar, co4, forcing=None, stretched=False, vapor=Fa
             if forcing.get("diffusion", {}).get("implicit_radial"):
                 cfg["dynamics"]["equation-of-state"] = {
                     "type": "ideal-gas", "gammad": 1.4, "weight": 0.029}
+        if edit:  # the caller's last word on the deck
+            edit(cfg)
         yaml.safe_dump(cfg, f)
     try:
         opts = MeshOptions.from_yaml(f.name)

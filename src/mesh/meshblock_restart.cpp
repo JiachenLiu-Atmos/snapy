@@ -37,6 +37,8 @@ double MeshBlockImpl::_init_from_restart(Variables &vars, std::string fname) {
 
   auto data = load_restart(restart_path.string(), options->layout()->rank());
 
+  read_eb_restart(data);
+
   // check required variables
   TORCH_CHECK(data.count("hydro_u"),
               "Restart file is missing required variable: hydro_u");
@@ -133,9 +135,10 @@ double MeshBlockImpl::_init_from_restart(Variables &vars, std::string fname) {
       continue;
     }
     // held by hydro.ref / used below, or a budget carry: not kept in vars
-    if (name.rfind(kBudgetCarryPrefix, 0) == 0 || name == "hydro_ref" ||
-        name == "hydro_ref_species" || name == "hydro_u_stored" ||
-        name == kHydroRestartMetadata ||
+    if (name.rfind("eb.", 0) == 0 || name.rfind(kBudgetCarryPrefix, 0) == 0 ||
+        name == "hydro_ref" || name == "hydro_ref_species" ||
+        name == "hydro_u_stored" || name == kHydroRestartMetadata ||
+        name == kHydroReferenceColumn[0] || name == kHydroReferenceColumn[1] ||
         std::find(kHydroReferenceGrid.begin(), kHydroReferenceGrid.end(),
                   name) != kHydroReferenceGrid.end())
       continue;
@@ -145,6 +148,28 @@ double MeshBlockImpl::_init_from_restart(Variables &vars, std::string fname) {
   // anomaly storage: the file holds totals. Reuse its reference when it has
   // one; otherwise rebuild it from the restored state at rest (single-block
   // runs only: a per-block rebuild would not match across block seams)
+  if (phydro->options->perturbation()) {
+    // CANOE-77: resume on the file's column, never one rebuilt from a
+    // moving state
+    for (auto key : {kHydroReferenceColumn[0], kHydroReferenceColumn[1],
+                     "hydro_ref", "hydro_ref_species", kHydroRestartMetadata})
+      TORCH_CHECK(data.count(key),
+                  "restart: dynamics.perturbation is refused: the file has "
+                  "no '",
+                  key,
+                  "' (a perturbation run writes the reference column, "
+                  "hydro_ref, hydro_ref_species and the anomaly metadata); it "
+                  "was not written by a perturbation run");
+    auto dev = vars.at("hydro_u").device();
+    phydro->pref->set("column_cells",
+                      data.at(kHydroReferenceColumn[0]).to(dev));
+    phydro->pref->set("column_faces",
+                      data.at(kHydroReferenceColumn[1]).to(dev));
+    TORCH_CHECK(
+        phydro->column_cells().size(1) == pcoord->options->nc1() &&
+            phydro->column_faces().size(0) == pcoord->options->nc1() + 1,
+        "restart: the reference column does not fit this block");
+  }
   if (phydro->anomaly()) {
     auto &hydro_u = vars.at("hydro_u");
     bool stored = false;
@@ -184,12 +209,11 @@ double MeshBlockImpl::_init_from_restart(Variables &vars, std::string fname) {
       build_hydro_reference(tmp);
     }
     if (!stored) phydro->sub_reference_(hydro_u);
-    // the solid fill values are kept in the stored form too; the file has
-    // them in totals
-    if (vars.count("fill_solid_hydro_u") &&
-        vars.at("fill_solid_hydro_u").defined() &&
-        !vars.at("fill_solid_hydro_u").is_same(hydro_u))
-      phydro->sub_reference_(vars.at("fill_solid_hydro_u"));
+    // kintera's reference cache is per module: fill it again (CANOE-79 F4)
+    if (phydro->options->perturbation()) {
+      phydro->store_reference_rows();
+      prime_reference_increment();
+    }
   }
 
   if (policy.fp32() || phydro->options->perturbation_flux()) {

@@ -236,7 +236,7 @@ void RegisterMonitor::begin_stage(int stage) {
 }
 
 void RegisterMonitor::place_amounts(torch::Device device) {
-  auto wide = PrecisionPolicy::wide(device);
+  auto wide = _wide ? PrecisionPolicy::wide(device) : torch::kFloat32;
   auto placed = [&](torch::Tensor const& t) {
     return t.device() == device && t.scalar_type() == wide;
   };
@@ -451,6 +451,7 @@ void FluxRegister::reset(int nvar, std::array<int64_t, 3> const& cells,
   _pfree = {};
   _prow = {};
   _pwall_set = {false, false, false};
+  _wall_rate = _wall_impulse = torch::Tensor();
   _coord = nullptr;
   _slot = {};
   _monitor.reset(req);
@@ -469,6 +470,12 @@ void FluxRegister::reset(CoordinateImpl const* coord,
   reset(nvar, {nc3, nc2, nc1}, {nc1 > 1, nc2 > 1, nc3 > 1},
         policy.storage(Quantity::kFlux), req);
   _coord = coord;
+  _book_wide = !policy.fp32_perturbation();
+  _monitor.set_wide(_book_wide);
+}
+
+torch::Dtype FluxRegister::book_dtype(torch::Tensor const& t) const {
+  return _book_wide ? PrecisionPolicy::wide(t.device()) : t.scalar_type();
 }
 
 void FluxRegister::request_step_field(int dim) {
@@ -482,7 +489,7 @@ void FluxRegister::begin_attempt_() {
   for (int d = 0; d < 3; ++d) {
     if (!_want_step[d]) continue;
     auto const& t = _total[d];
-    auto wide = PrecisionPolicy::wide(t.device());
+    auto wide = book_dtype(t);
     if (!_step[d].defined() || _step[d].device() != t.device() ||
         _step[d].scalar_type() != wide)
       _step[d] = torch::zeros(t.sizes(), t.options().dtype(wide));
@@ -499,6 +506,7 @@ void FluxRegister::begin_attempt_() {
 }
 
 void FluxRegister::begin_step() {
+  if (_wall_impulse.defined()) _wall_impulse.zero_();
   begin_attempt_();
   _monitor.begin_step();
 }
@@ -506,6 +514,7 @@ void FluxRegister::begin_step() {
 // V3 S4: the monitor's rollback, not its begin_step, so its host stage
 // bookkeeping survives for a graph-replayed redo (RegisterMonitor::rollback)
 void FluxRegister::rollback() {
+  if (_wall_impulse.defined()) _wall_impulse.zero_();
   begin_attempt_();
   _monitor.rollback();
 }
@@ -588,7 +597,7 @@ void FluxRegister::overwrite_(int dim, std::string const& name,
   int d = dim - 1, ax = 4 - dim;  // the face axis of [nvar, nc3, nc2, nc1]
   auto t = _total[d];
   _written[d] = true;  // apply_prescribed clears it after
-  auto wide = PrecisionPolicy::wide(t.device());
+  auto wide = book_dtype(t);
   // A_f of face index i of T_d is face_area_d() at i (CoordinateImpl's
   // divergence pairs flux index i with area index i): the weights, laid out
   // like the written faces, built once per set of faces (and per device)
@@ -630,8 +639,8 @@ void FluxRegister::replace_panel_strip(
           peer.size(0) == nvar * static_cast<int64_t>(1 + kept.size()) &&
           peer.scalar_type() == own.scalar_type() &&
           peer.device() == own.device() && weights.device() == own.device() &&
-          weights.scalar_type() == PrecisionPolicy::wide(own.device()) &&
-          weights.dim() == 1 && weights.numel() == own.numel(),
+          weights.scalar_type() == book_dtype(own) && weights.dim() == 1 &&
+          weights.numel() == own.numel(),
       "[FluxRegister] incompatible panel strip, peer rows or weights");
   auto after = peer.narrow(0, 0, nvar);
   auto delta = after.to(weights.scalar_type()) - own.to(weights.scalar_type());
@@ -682,6 +691,25 @@ void FluxRegister::replace(int dim, torch::Tensor const& faces,
   }
   overwrite_(dim, dim == 1 ? "reconcile.x1" : "reconcile.panel",
              merged(t, peer.narrow(0, 0, nvar)));
+}
+
+void FluxRegister::prescribe_face_row(int dim, torch::Tensor const& face,
+                                      int row) const {
+  TORCH_CHECK(dim >= 1 && dim <= 3 && face.defined() && face.dim() == 3,
+              "[FluxRegister] prescribe_face_row: a (nc3, nc2, nc1) face field "
+              "of direction 1-3");
+  int d = dim - 1, ax = 3 - dim;  // the face axis of (nc3, nc2, nc1)
+  if (_pwall_set[d]) {
+    // host-side plane and free-row lists: no device read in a stage
+    for (size_t k = 0; k < _pwall[d].size(); ++k) {
+      auto const& fr = _pfree[d][k];
+      if (std::find(fr.begin(), fr.end(), row) != fr.end()) continue;
+      face.select(ax, _pwall[d][k]).zero_();
+    }
+  } else if (_pmask[d].defined()) {
+    auto m = _pmask[d].size(0) == 1 ? _pmask[d][0] : _pmask[d][row];
+    face.masked_fill_(m.to(face.device()), 0.);
+  }
 }
 
 void FluxRegister::set_prescribed(int dim, torch::Tensor const& mask,
@@ -745,7 +773,7 @@ void FluxRegister::keep(int dim, std::string const& part,
 void FluxRegister::cell_amount(std::string const& name,
                                torch::Tensor const& vol_du, double stage_weight,
                                AmountKind kind) {
-  auto wide = PrecisionPolicy::wide(vol_du.device());
+  auto wide = book_dtype(vol_du);
   auto a = vol_du.to(wide);
   if (a.dim() > 1) {
     std::vector<int64_t> dims(a.dim() - 1);
@@ -807,6 +835,20 @@ void FluxRegister::begin_stage(int stage, harp::IntegratorWeight const& w) {
   _w2 = w.wght2();
   _in_stage = true;
   _monitor.begin_stage(stage);
+  if (_wall_rate.defined()) _wall_rate.zero_();
+}
+
+void FluxRegister::post_wall_pressure(int dim, torch::Tensor const& rate) {
+  TORCH_CHECK(_in_stage && dim >= 1 && dim <= 3);
+  if (!_wall_rate.defined() || _wall_rate.device() != rate.device()) {
+    _wall_rate = torch::zeros({_total[dim - 1].size(0)},
+                              rate.options().dtype(book_dtype(rate)));
+    _wall_impulse = torch::zeros_like(_wall_rate);
+  }
+  if (rate.dim() == 1)
+    _wall_rate.narrow(0, IVX, 3).add_(rate);
+  else
+    _wall_rate[IVX + dim - 1].add_(rate);
 }
 
 void FluxRegister::end_stage(StepDt dt) {
@@ -822,6 +864,7 @@ void FluxRegister::end_stage(StepDt dt) {
     axpy_(_rec[d].mul_(_w1), _total[d].to(_rec[d].scalar_type()), w2dt);
     torch::add_out(_step[d], _rec[d], _direct[d]);
   }
+  if (_wall_rate.defined()) axpy_(_wall_impulse.mul_(_w1), _wall_rate, w2dt);
   _monitor.end_stage(_w1, w2dt);
   _in_stage = false;
 }

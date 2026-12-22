@@ -1,6 +1,7 @@
 #pragma once
 
 // C/C++
+#include <array>
 #include <functional>
 #include <map>
 #include <string>
@@ -14,6 +15,34 @@
 namespace snap {
 
 class HydroImpl;
+class MeshBlockImpl;
+struct EBGeometry;
+struct CutCellStencil;
+class SphereReconstruction;
+
+// Linear reconstruction on physically connected volume centroids. Only faces
+// whose ordinary stencil intersects the embedded wall use this reconstruction.
+// `cell_width` holds the cell widths along x1, x2, x3 (dx1f, dx2f, dx3f); the
+// least-squares fit measures centroid offsets in these units.
+class CutCellReconstruction {
+ public:
+  CutCellReconstruction(EBGeometry const& geometry, torch::Tensor const& state,
+                        int width,
+                        std::array<torch::Tensor, 3> const& cell_width,
+                        const MeshBlockImpl* sphere_block = nullptr,
+                        bool velocity = false);
+  torch::Tensor faces(torch::Tensor const& regular, int dim, int width) const;
+  torch::Tensor wall_state() const;
+  torch::Tensor wall_gradient(int row, const torch::Tensor& cells) const;
+  torch::Tensor irregular_faces(int dim, int width) const;
+
+ private:
+  torch::Tensor evaluate(torch::Tensor const& points) const;
+  EBGeometry const& _geometry;
+  std::shared_ptr<SphereReconstruction> _mapped;
+  std::shared_ptr<CutCellStencil> _stencil;
+  torch::Tensor _state, _packed, _gradient, _lower, _upper;
+};
 class ReconstructImpl;
 class RegisterMonitor;
 class RiemannSolverImpl;
@@ -48,20 +77,24 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
 //! one Riemann solve of the face states lr into flux, with its events. On the
 //! split path (perturb) the solver sees perturbations about background (the
 //! static face gauge if undefined) and face_pressure keeps totals
+//! u_eff: the energy split's FP64 face row (HydroImpl::u_eff(dim)) on the
+//! split path; undefined otherwise
 void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
                    torch::Tensor flux, torch::Tensor face_pressure,
                    torch::Tensor& background,
                    IdealMoistPerturbations const* perturb,
-                   torch::Tensor central = torch::Tensor());
+                   torch::Tensor central = torch::Tensor(),
+                   torch::Tensor u_eff = torch::Tensor(),
+                   torch::Tensor face_departure = torch::Tensor());
 
-//! called with the post-solid, unrotated face states before the solve
+//! called with the unrotated face states before the solve
 using FaceHook = std::function<void(torch::Tensor const&, int)>;
 
-//! the x2/x3 sweep after reconstruction: immersed solid -> before_solve ->
+//! the x2/x3 sweep after reconstruction: before_solve ->
 //! Riemann into slot(d, "riemann"), riemann.central@d when central, then
-//! post_slot. Disabled: the solid step only
+//! post_slot. Disabled sweeps return immediately
 void solve_faces(HydroImpl& hydro, FaceDir const& dir,
-                 torch::Tensor const& faces, Variables const& other,
+                 torch::Tensor const& faces,
                  IdealMoistPerturbations const* perturb,
                  torch::Tensor& background, bool central,
                  FaceHook const& before_solve = {});

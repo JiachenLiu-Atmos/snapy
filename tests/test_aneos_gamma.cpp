@@ -101,8 +101,7 @@ boundary-condition:
 }
 }  // namespace
 
-// The implicit solve's adiabatic index is that of the state it solves: under
-// ANEOS with a solid mask, wi (the solid cells filled), not w (audit 1 row E1)
+// The implicit solve obtains the adiabatic index from its ANEOS state.
 TEST(AneosGamma, implicit_index_takes_the_solved_state) {
   auto block = make_block();
   auto hydro = block->phydro;
@@ -114,25 +113,16 @@ TEST(AneosGamma, implicit_index_takes_the_solved_state) {
   auto w = torch::zeros({nvar, nc3, nc2, nc1}, opts);
   w[IDN].fill_(1.);
   w[IPR].fill_(1.e5);
-  auto fill = w.clone();
-  fill[IDN].fill_(2.);
-  auto solid = torch::zeros({nc3, nc2, nc1}, opts.dtype(torch::kBool));
-  int il = block->pcoord->il();
-  solid.narrow(-1, il, 4).fill_(true);  // the lowest four interior cells
-  Variables other{{"solid", solid}, {"fill_solid_hydro_w", fill}};
   auto du = torch::zeros_like(w);
 
   g_sound_speed_dens.clear();
-  (hydro.get()->*ImplicitStep::ptr())(du, w, 1., other, 0.);
+  (hydro.get()->*ImplicitStep::ptr())(du, w, 1., 0.);
 
   int checked = 0;
   for (auto const& rho : g_sound_speed_dens) {
-    if (rho.sizes() != solid.sizes()) continue;
+    if (rho.sizes() != w[IDN].sizes()) continue;
     ++checked;
-    EXPECT_TRUE(torch::all(rho.masked_select(solid) == 2.).item<bool>())
-        << "the index was computed from w's solid cells (density "
-        << rho.masked_select(solid)[0].item<double>()
-        << "), not from the filled state the solve uses (density 2)";
+    EXPECT_TRUE(torch::equal(rho, w[IDN]));
   }
   EXPECT_GT(checked, 0) << "no sound speed was taken on the solved state";
 }

@@ -4,9 +4,9 @@ examples/straka.yaml as shipped (ideal-gas EOS, lmars, weno5, rk3, const-gravity
 one scalar tracer) was refused as a CUDA graph by two rules that only named the
 X3 prototype's case (ideal-moist, hllc), and a deck with no forcing block by the
 const-gravity condition. Nothing in the ideal-gas EOS or the lmars solver reads
-the host, so these cases capture. Strict cuda-graph Mesh against an eager Mesh,
-bitwise after every step, FP64 (the deck's ideal-gas/lmars physics has no FP32
-path: float32 needs perturbation-flux, which needs ideal-moist and hllc):
+the host, so these cases capture. Compare strict cuda-graph Mesh against an
+eager Mesh bitwise after every step in FP64. The shipped deck uses ideal-gas.
+FP32 LMARS requires ideal-moist and dynamics.perturbation.
 
   straka_1block     the shipped deck in one block
   straka_2block     the shipped deck as shipped (nb2 = 2, one process)

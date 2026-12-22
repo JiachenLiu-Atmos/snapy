@@ -13,6 +13,7 @@ The moist column stops before its last stage: the saturation adjustment there
 calls the thermodynamics library, which has no MPS kernel.
 
   python test_mps_matches_cpu.py
+  python test_mps_matches_cpu.py --cpu-vic
 """
 import copy
 import math
@@ -176,20 +177,6 @@ def recon_arms():
             yield compare(f"recon {kind} scale={scale}", run, tol=0.0)
 
 
-def solid_arm():
-    from snapy import InternalBoundary, InternalBoundaryOptions
-
-    torch.manual_seed(0)
-    solid = (torch.rand(1, 12, 16) > 0.6).int()
-
-    def run(device, dtype):
-        out, flips = InternalBoundary(InternalBoundaryOptions()).rectify_solid(
-            solid.clone().to(device))
-        assert flips > 0
-        return {"out": torch.cat([out.cpu().double().flatten(), torch.tensor([flips])])[None]}
-    yield compare("rectify_solid", run)
-
-
 def deck_arms():
     moist = with_(moist_cfg(), integration__implicit_scheme=0)
     dry = {
@@ -235,13 +222,28 @@ def refused(cfg, says):
 
 
 def main():
+    if sys.argv[1:] == ["--cpu-vic"]:
+        # The MPS comparison first runs a CPU block converted to FP32.
+        # Exercise that path even on runners without an Apple GPU.
+        torch.set_num_threads(1)
+        for scheme in (1, 9):
+            dry = with_(DRY, integration__implicit_scheme=scheme)
+            moist = with_(moist_cfg(), integration__implicit_scheme=scheme)
+            for dtype in (torch.float32, torch.float64):
+                bubble = evolve(dry, lambda b: bubble_ic(b, -15.0), "cpu", dtype, 5)
+                column = evolve(moist, lambda b: column_ic(b, moist), "cpu", dtype, 1,
+                                skip_last_stage=True)
+                for state in (bubble, column):
+                    assert all(v.isfinite().all() for v in state.values()), (scheme, dtype)
+                print(f"PASS CPU bubble and column VIC {scheme} {dtype}")
+        return 0
     if not torch.backends.mps.is_available():
         print("SKIP: MPS not available")
         return 125
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
     failures = []
-    for name, err, f64, msg, tol in [*recon_arms(), *solid_arm(), *deck_arms()]:
+    for name, err, f64, msg, tol in [*recon_arms(), *deck_arms()]:
         ok = err <= (max(TOL, 3 * f64) if tol is None else tol)
         print(f"{'ok  ' if ok else 'FAIL'} {name:28s} err={err:.2e} f64={f64:.2e} {msg}")
         if not ok:

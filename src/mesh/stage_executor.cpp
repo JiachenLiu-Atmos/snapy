@@ -611,7 +611,7 @@ std::vector<std::string> StageExecutor::vars_reasons(Variables const& vars) {
   auto it = vars.find("hydro_u");
   if (it == vars.end() || !it->second.defined() || !it->second.is_cuda())
     why.push_back("the state is not on a CUDA device");
-  if (vars.count("solid")) why.push_back("a solid mask is set");
+
   return why;
 }
 
@@ -662,10 +662,30 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   // layout): its in-stage panel-seam exchanges are cuts
   bool cubed_sphere = op->coord()->type() == "gnomonic-equiangle" &&
                       pmb->_playout->options->is_cubed_sphere();
+  if (hydro->acoustic_filter() &&
+      (!cubed_sphere || pmb->_playout->has_process_group()))
+    why.push_back("acoustic-filter capture requires a local cubed sphere");
   if (op->coord()->type() != "cartesian" && !cubed_sphere)
     why.push_back("geometry is " + op->coord()->type() +
                   ", not cartesian or a cubed sphere");
-  if (hydro->eos()->limiter()) why.push_back("the EOS limiter is on");
+  // the EOS limiter on a dry state (no species rows, no passive scalars) is
+  // device-only: NaN and floor clamps, the energy floor and the redo marks
+  // OR'd on the device (tests/test_graph_eos_limiter_dry.py). Its host read
+  // (the vapor repair's failure count), its collective (gather_x1 on an x1
+  // split) and the species and scalar positivity paths sit behind species
+  // rows or scalars; scalars stay refused, species rows unless ideal-moist
+  if (hydro->eos()->limiter()) {
+    int ny = pmb->phydro->peos->nvar() - ICY;
+    // ideal-moist species rows: the vapor failure count stays on the device
+    if (ny > 0 && hydro->eos()->type() != "ideal-moist")
+      why.push_back("the EOS limiter is on with species rows (" +
+                    std::to_string(ny) +
+                    "); capture allows it on a dry state or ideal-moist");
+    if (pmb->pscalar && pmb->pscalar->nvar() > 0)
+      why.push_back(
+          "the EOS limiter is on with passive scalars; capture allows it on a "
+          "dry state only");
+  }
   // an allow-list of the equations of state and Riemann solvers a capture
   // test covers (tests/test_graph_capture_lifts.py, the graph = eager tests);
   // every other one (aneos, moist-mixture, shallow-water; roe, shallow-roe,
@@ -678,10 +698,21 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   if (!capture_riemann.count(hydro->riemann()->type()))
     why.push_back("riemann solver is " + hydro->riemann()->type() +
                   "; capture allows lmars, hllc");
+  // the integrators a capture test covers: rk2 and rk3
+  // (tests/test_stage_executor_capture.py and the graph = eager tests) and
+  // rk3s4 (tests/test_graph_rk3s4_strict.py: four stages, dt changing
+  // between steps, the vertical implicit correction on). Nothing on the
+  // capture path depends on the stage count: graphs are keyed per (block,
+  // stage, segment), the flux register sizes its slots from the integrator's
+  // stages (grow_slots_), the hydro step scales the implicit correction by
+  // the stage weight it reads by index, and the last-stage work keys off
+  // stages.size(). rk1 (euler) is refused, named, until a test covers it
+  static std::set<std::string> const capture_integrators = {"rk2", "rk3",
+                                                            "rk3s4"};
   auto const& integrator = op->intg()->type();
-  if (integrator != "rk2" && integrator != "rk3")
+  if (!capture_integrators.count(integrator))
     why.push_back("integration type is " + integrator +
-                  "; capture allows rk2, rk3");
+                  "; capture allows rk2, rk3, rk3s4");
   // N blocks (B2): the blocks of one process capture. Their exchanges inside
   // a stage (conversion-order 4's primitive ghosts, the positivity limiters'
   // theta sync) are cuts (B3: pack and unpack captured, the rendezvous on the
@@ -694,6 +725,12 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
     why.push_back(
         "an x1 split (pz > 1): its relays inside the stage are not cut into "
         "segments yet (P2, P3)");
+  if (pmb->eb_geometry()) why.push_back("embedded boundary geometry is set");
+  // #420: under capture the closure on drifts as the closure off
+  if (pmb->phydro->paam->closes())
+    why.push_back(
+        "the conserve-axial-momentum closure is on (exact); capture does not "
+        "close the axial momentum (#420)");
   auto source_reasons = pmb->phydro->sources.capture_reasons();
   why.insert(why.end(), source_reasons.begin(), source_reasons.end());
   // an outflow (radiating) ghost fill checks its inputs on the host (#314):

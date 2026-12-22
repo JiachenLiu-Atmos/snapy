@@ -41,23 +41,23 @@ REGISTER_NO_CPU_DISPATCH(call_rk_stage);
 namespace snap {
 
 static c10::impl::GenericDict stage_forcing_variables(
-    MeshBlockImpl const &block, Variables const &vars) {
+    MeshBlockImpl const& block, Variables const& vars) {
   c10::impl::GenericDict inputs(c10::StringType::get(), c10::TensorType::get());
-  for (auto const &item : block.named_buffers(/*recurse=*/true)) {
+  for (auto const& item : block.named_buffers(/*recurse=*/true)) {
     inputs.insert(item.key(), item.value());
   }
-  for (auto const &[name, value] : vars) {
+  for (auto const& [name, value] : vars) {
     inputs.insert_or_assign(name, value);
   }
   return inputs;
 }
 
-static Variables stage_forcing_result(c10::IValue const &result, size_t index) {
+static Variables stage_forcing_result(c10::IValue const& result, size_t index) {
   TORCH_CHECK(result.isGenericDict(), "User stage forcing ", index,
               " must return Dict[str, Tensor], but returned ", result.tagKind(),
               ".");
   Variables output;
-  for (auto const &item : result.toGenericDict()) {
+  for (auto const& item : result.toGenericDict()) {
     TORCH_CHECK(item.key().isString(), "User stage forcing ", index,
                 " returned a dictionary with a non-string key.");
     TORCH_CHECK(item.value().isTensor(), "User stage forcing ", index,
@@ -68,7 +68,7 @@ static Variables stage_forcing_result(c10::IValue const &result, size_t index) {
   return output;
 }
 
-double MeshBlockImpl::max_time_step(Variables const &vars) {
+double MeshBlockImpl::max_time_step(Variables const& vars) {
   return global_time_step(local_max_time_step(vars));
 }
 
@@ -81,21 +81,12 @@ double MeshBlockImpl::global_time_step(double dt_local) const {
   return pow(2., -pintg->current_redo) * pintg->options->cfl() * dt;
 }
 
-double MeshBlockImpl::local_max_time_step(Variables const &vars) const {
-  auto const &w = vars.at("hydro_w");
-  double dt_min = 1.e9;
-
-  // hyperbolic hydro time step
-  if (vars.count("solid")) {
-    dt_min = phydro->max_time_step(w, vars.at("solid"));
-  } else {
-    dt_min = phydro->max_time_step(w);
-  }
-
-  return dt_min;
+double MeshBlockImpl::local_max_time_step(Variables const& vars) const {
+  auto const& w = vars.at("hydro_w");
+  return phydro->max_time_step(w);
 }
 
-void MeshBlockImpl::forward(Variables &vars, double dt, int stage) {
+void MeshBlockImpl::forward(Variables& vars, double dt, int stage) {
   // Exchange BEFORE reconstruction consumes the ghosts (same count per step):
   // host-side operator-split source terms applied between forward calls
   // (e.g. condensation on hydro_u) are then synced before use, removing a
@@ -114,12 +105,12 @@ void MeshBlockImpl::forward(Variables &vars, double dt, int stage) {
   }
 }
 
-void MeshBlockImpl::advance_local(Variables &vars, double dt, int stage) {
+void MeshBlockImpl::advance_local(Variables& vars, double dt, int stage) {
   _executor->run_local(_executor_index, vars, dt, stage);
 }
 
-void MeshBlockImpl::keep_stage_tendency(char const *name, torch::Tensor &slot,
-                                        torch::Tensor const &value) {
+void MeshBlockImpl::keep_stage_tendency(char const* name, torch::Tensor& slot,
+                                        torch::Tensor const& value) {
   // allocated once (eager: a first stage or a capture's warm-up), then
   // written in place; a new one bumps the store generation
   if (!buffer_matches(slot, value)) {
@@ -132,9 +123,9 @@ void MeshBlockImpl::keep_stage_tendency(char const *name, torch::Tensor &slot,
 // A dry source is inside the RK tendency. Addition carries the ratio at
 // source entry; removal carries the complete source-free stage result so it
 // cannot amplify a ratio that transport or the implicit solve just changed.
-void MeshBlockImpl::carry_dry_source(Variables &vars, int stage,
-                                     torch::Tensor const &dry,
-                                     torch::Tensor const &scalar_base) {
+void MeshBlockImpl::carry_dry_source(Variables& vars, int stage,
+                                     torch::Tensor const& dry,
+                                     torch::Tensor const& scalar_base) {
   if (!dry.defined() || !vars.count("scalar_r")) return;
   auto hydro_u = vars.at("hydro_u");
   auto scalar_s = vars.at("scalar_s");
@@ -152,7 +143,7 @@ void MeshBlockImpl::carry_dry_source(Variables &vars, int stage,
   _stage_ds.add_(carry_r * dry.unsqueeze(0));
 }
 
-void MeshBlockImpl::stage_advance(Variables &vars, StepDt dt, int stage) {
+void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
   TORCH_CHECK(stage >= 0 && stage < pintg->stages.size(),
               "Invalid stage: ", stage);
   DeferVaporCheck defer(phydro->peos.get());
@@ -160,7 +151,7 @@ void MeshBlockImpl::stage_advance(Variables &vars, StepDt dt, int stage) {
   // Publish the stage: the vertical implicit correction is nonlinear in dt and
   // must weight dt INSIDE the solve, so it needs to know which stage it is in.
   phydro->rk_stage = stage;
-  auto &freg = phydro->flux_register();
+  auto& freg = phydro->flux_register();
 
   _state.adopt(vars);  // a rebound hydro_u/scalar_s is copied in
   if (_wall_batch) _wall_batch->begin_stage();
@@ -176,7 +167,7 @@ void MeshBlockImpl::stage_advance(Variables &vars, StepDt dt, int stage) {
     freg.begin_step();
     if (_wall_batch) _wall_batch->clear();  // a rejected attempt's bookings
     auto splits = phydro->sources.splits();
-    for (auto &s : splits) s->begin_split(hydro_u, dt, freg);
+    for (auto& s : splits) s->begin_split(hydro_u, dt, freg);
     if (!splits.empty()) {
       apply_boundaries(vars, hydro_u, scalar_s);
       exchange_ghost_zones(vars);
@@ -191,7 +182,7 @@ void MeshBlockImpl::stage_advance(Variables &vars, StepDt dt, int stage) {
     // attempt's start
     prepare_thermo(hydro_u);
     if (auto pthermo = thermo()) pthermo->snapshot_active_set(_active_set0);
-    if (auto moist = dynamic_cast<IdealMoistImpl *>(phydro->peos.get()))
+    if (auto moist = dynamic_cast<IdealMoistImpl*>(phydro->peos.get()))
       moist->clear_heat_capacity_failure();
     if (phydro->picorr) {
       phydro->picorr->reset_dry_clamp_step();
@@ -210,8 +201,8 @@ void MeshBlockImpl::stage_advance(Variables &vars, StepDt dt, int stage) {
   // -------- (2) set containers for future results --------
   // the stage tendencies are fixed block storage (A3b): the forcing and
   // combine ops read them across a segment boundary
-  auto &fut_hydro_du = _stage_du;
-  auto &fut_scalar_ds = _stage_ds;
+  auto& fut_hydro_du = _stage_du;
+  auto& fut_scalar_ds = _stage_ds;
 
   // -------- (3) launch all jobs --------
   // (3.A) hydro forward
@@ -238,26 +229,57 @@ void MeshBlockImpl::stage_advance(Variables &vars, StepDt dt, int stage) {
               .to(P.options());
       at::native::donor_cap(P.device().type(), P, held, pcoord->il(),
                             pcoord->iu());
-      auto P_above = torch::constant_pad_nd(P.slice(-1, 1, nc1), {0, 1});
-      fut_scalar_ds.add_((P - P_above) / pcoord->cell_volume());
+      auto P_above = torch::zeros_like(P);
+      P_above.slice(-1, 0, nc1 - 1) = P.slice(-1, 1, nc1);
+      auto vol = pcoord->cell_volume();
+      if (_eb) vol = torch::where(vol > 0., vol, 1.);
+      fut_scalar_ds.add_((P - P_above) / vol);
     }
+  }
+  if (_eb) {
+    auto const& weight = pintg->stages[stage];
+    double substep = weight.wght2() / weight.wght1();
+    auto transport = phydro->eb_transport_increment();
+    auto before = hydro_u + substep * transport;
+    auto after = before.clone();
+    torch::Tensor tracer, tracer_before;
+    if (scalar_s.defined()) {
+      tracer_before = scalar_s + substep * fut_scalar_ds;
+      tracer = tracer_before.clone();
+    }
+    auto bad = redistribute(after, tracer, hydro_u);
+    freg.monitor().flag_retry("eb.inadmissible", bad);
+    // A rejected candidate must not reach a thermodynamic solve before
+    // the global decision. Keep its transport state at the stage input.
+    after = torch::where(bad, hydro_u, after);
+    if (tracer.defined()) tracer = torch::where(bad, scalar_s, tracer);
+    auto adjusted = (after - hydro_u) / substep;
+    fut_hydro_du.copy_(torch::where(
+        after.ne(before), (fut_hydro_du - transport) + adjusted, fut_hydro_du));
+    if (tracer.defined())
+      fut_scalar_ds.add_((tracer - tracer_before) / substep);
+  }
+  if (pscalar->nvar() > 0) {
     // Native dry sources follow transport and the implicit tracer transfer.
     carry_dry_source(vars, stage, phydro->forcing_dry_increment(),
                      fut_scalar_ds);
+    if (phydro->options->acoustic_filter())
+      phydro->filter_acoustic_increment(vars.at("hydro_w"), fut_hydro_du, vars,
+                                        fut_scalar_ds);
   }
 }
 
-void MeshBlockImpl::stage_forcing(Variables &vars, StepDt dt, int stage) {
+void MeshBlockImpl::stage_forcing(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
   auto hydro_u = vars.at("hydro_u");
-  auto &fut_hydro_du = _stage_du;
-  auto &fut_scalar_ds = _stage_ds;
+  auto& fut_hydro_du = _stage_du;
+  auto& fut_scalar_ds = _stage_ds;
 
   // (3.C) user stage forcings
-  auto apply_extra_forcing = [&](Variables const &extra_forcing,
-                                 std::string const &source) {
+  auto apply_extra_forcing = [&](Variables const& extra_forcing,
+                                 std::string const& source) {
     // the two keys in map order (hydro_du, then scalar_ds), as added before
-    for (auto const &[name, d] : extra_forcing) {
+    for (auto const& [name, d] : extra_forcing) {
       TORCH_CHECK(name == "hydro_du" || name == "scalar_ds", source,
                   " returned unsupported key '", name,
                   "'. Expected one or both of: hydro_du, scalar_ds.");
@@ -271,7 +293,7 @@ void MeshBlockImpl::stage_forcing(Variables &vars, StepDt dt, int stage) {
                     " returned scalar_ds before native scalar tendencies were "
                     "initialized.");
       }
-      auto &target = scalar ? fut_scalar_ds : fut_hydro_du;
+      auto& target = scalar ? fut_scalar_ds : fut_hydro_du;
       TORCH_CHECK(d.sizes() == target.sizes(), source, " returned ", name,
                   " with shape ", d.sizes(), ", expected ", target.sizes(),
                   ".");
@@ -310,7 +332,7 @@ void MeshBlockImpl::stage_forcing(Variables &vars, StepDt dt, int stage) {
   }
   if (clip_species) {
     auto du = fut_hydro_du.narrow(0, ICY, nspec);
-    auto floor = torch::minimum(species_base, -hydro_u.narrow(0, ICY, nspec));
+    auto floor = torch::minimum(species_base, -phydro->species_total(hydro_u));
     // only the binding cells are rewritten (signed zeros stay as they are)
     du.copy_(torch::where(du < floor, floor, du));
   }
@@ -321,14 +343,22 @@ void MeshBlockImpl::stage_forcing(Variables &vars, StepDt dt, int stage) {
   }
 }
 
-void MeshBlockImpl::stage_combine(Variables &vars, StepDt dt, int stage) {
+void MeshBlockImpl::rk_stage_delta(torch::Tensor const& initial,
+                                   torch::Tensor& state,
+                                   torch::Tensor const& tendency, double w1,
+                                   double w2) {
+  auto d = state - initial;
+  state.copy_(initial.add(d, w1).add(tendency, w2));
+}
+
+void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
-  auto &freg = phydro->flux_register();
+  auto& freg = phydro->flux_register();
   auto hydro_u = vars.at("hydro_u");
   auto scalar_s =
       vars.count("scalar_s") ? vars.at("scalar_s") : torch::Tensor();
-  auto &fut_hydro_du = _stage_du;
-  auto &fut_scalar_ds = _stage_ds;
+  auto& fut_hydro_du = _stage_du;
+  auto& fut_scalar_ds = _stage_ds;
 
   // the stage's prescribed-wall rates, hydro and scalar, in one batch
   if (_wall_batch) _wall_batch->flush();
@@ -336,9 +366,17 @@ void MeshBlockImpl::stage_combine(Variables &vars, StepDt dt, int stage) {
   freg.end_stage(dt);
 
   // -------- (4) multi-stage averaging --------
-  auto combine = [&](torch::Tensor const &initial, torch::Tensor &state,
-                     torch::Tensor const &tendency) {
-    if (state.is_cuda() && state.scalar_type() == torch::kFloat64 &&
+  auto combine = [&](torch::Tensor const& initial, torch::Tensor& state,
+                     torch::Tensor const& tendency) {
+    // the fused kernel (rk_stage.cu) rounds as pyharp does in FP64, bitwise
+    // with the integrator; in FP32 it takes the delta form instead (below);
+    // the FP32 state is the perturbation form's, the anomaly path keeps FP64
+    // the FP32 (delta-form) combine belongs to the perturbation form: with
+    // the key off an FP32 state takes the integrator's path on every device
+    auto fused_dtype = state.scalar_type() == torch::kFloat64 ||
+                       (state.scalar_type() == torch::kFloat32 &&
+                        phydro->options->perturbation());
+    if (state.is_cuda() && fused_dtype &&
         initial.options().type_equal(state.options()) &&
         tendency.options().type_equal(state.options()) &&
         initial.device() == state.device() &&
@@ -348,17 +386,32 @@ void MeshBlockImpl::stage_combine(Variables &vars, StepDt dt, int stage) {
         !initial._fw_grad(0).defined() && !state._fw_grad(0).defined() &&
         !tendency._fw_grad(0).defined() &&
         at::native::call_rk_stage.is_device_supported(at::kCUDA)) {
-      auto const &weight = pintg->stages.at(stage);
+      auto const& weight = pintg->stages.at(stage);
       at::native::call_rk_stage(at::kCUDA, initial, state, tendency,
                                 weight.wght0(), weight.wght1(), weight.wght2());
       torch::autograd::increment_version(state);
+    } else if (state.scalar_type() == torch::kFloat32 &&
+               phydro->options->perturbation() &&
+               std::abs(pintg->stages.at(stage).wght0() +
+                        pintg->stages.at(stage).wght1() - 1.) < 1.e-14) {
+      // the perturbation form's FP32 state without the fused kernel (CPU,
+      // or the kernel's guards failing): the delta form (rk_stage_delta),
+      // the same form as rk_stage.cu but not its operation order, so this
+      // path and the fused CUDA path are not bitwise; both leave a state at
+      // rest exactly unchanged. Without the key an FP32 state (MPS, which
+      // has no FP64) keeps the integrator's weighted form as before.
+      auto const& weight = pintg->stages.at(stage);
+      rk_stage_delta(initial, state, tendency, weight.wght1(), weight.wght2());
     } else {
       pintg->forward(stage, initial, state, tendency, state);
     }
   };
   combine(_state.u0(), hydro_u, fut_hydro_du);
   if (stage + 1 == static_cast<int>(pintg->stages.size()))
-    for (auto &s : phydro->sources.splits()) s->finish_split(hydro_u, dt, freg);
+    for (auto& s : phydro->sources.splits()) s->finish_split(hydro_u, dt, freg);
+  // The RK combination and external sources never evolve covered storage.
+  auto covered = _eb ? _eb->flags.eq(2) : torch::Tensor();
+  if (_eb) hydro_u.copy_(torch::where(covered, _state.u0(), hydro_u));
   // skipped dry and scalar-free before the last stage: next U->W applies it
   if (hydro_u.size(0) > ICY || pscalar->nvar() > 0 ||
       stage + 1 == static_cast<int>(pintg->stages.size()))
@@ -366,20 +419,14 @@ void MeshBlockImpl::stage_combine(Variables &vars, StepDt dt, int stage) {
 
   if (pscalar->nvar() > 0) {
     combine(_state.s0(), scalar_s, fut_scalar_ds);
+    if (_eb) scalar_s.copy_(torch::where(covered, _state.s0(), scalar_s));
     set_scalar_primitive(vars, scalar_s, hydro_u, *phydro);
-  }
-
-  // -------- (5) update ghost zones --------
-
-  if (vars.count("solid")) {
-    pib->fill_cons_solid_(hydro_u, vars.at("solid"),
-                          vars.at("fill_solid_hydro_u"));
   }
 }
 
-void MeshBlockImpl::stage_saturation(Variables &vars, StepDt dt, int stage) {
+void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
-  auto &freg = phydro->flux_register();
+  auto& freg = phydro->flux_register();
   auto hydro_u = vars.at("hydro_u");
 
   // -------- (6) saturation adjustment --------
@@ -391,31 +438,78 @@ void MeshBlockImpl::stage_saturation(Variables &vars, StepDt dt, int stage) {
 
     // thermodynamics needs totals; only the species rows are written back
     auto ut = phydro->total_u(hydro_u);
-    auto ke = phydro->peos->compute("U->K", {ut});
-    auto rho = ut[IDN] + ut.narrow(0, ICY, ny).sum(0);
-    auto ie = ut[IPR] - ke;
-
-    auto yfrac = hydro_u.narrow(0, ICY, ny) / rho;
-
     auto pthermo = thermo();
     TORCH_CHECK(pthermo, "saturation adjustment needs hydro.eos.thermo");
-
-    auto sub = part({0, 0, 0}, PartOptions().exterior(false));
-    auto sub3 = part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
-    pthermo->forward(rho.index(sub3), ie.index(sub3), yfrac.index(sub),
-                     /*warm_start=*/true);
-
-    hydro_u.narrow(0, ICY, ny) = yfrac * rho;
+    if (phydro->species_departures(hydro_u)) {
+      // dynamics.perturbation (CANOE-79 option A, closure (ii)): one FP64
+      // solve about the stored FP64 reference, passed as the interior of
+      // reference_for's views (the ones the setup call filled kintera's
+      // cache with) on prepare_thermo's interior shape, so a capture keeps
+      // kintera's buffers; kintera returns the species increments less the
+      // reference's own, exactly zero where the solve changed nothing
+      auto drho =
+          torch::cat({hydro_u[IDN].unsqueeze(0), hydro_u.narrow(0, ICY, ny)});
+      // E' less the kinetic energy in the stored dtype (kintera upcasts the
+      // departures exactly for its FP64 solve)
+      auto de = hydro_u[IPR] - phydro->peos->compute("U->K", {ut});
+      auto [rho_ref, e_ref] = phydro->reference_for(de.sizes());
+      auto sub = part({0, 0, 0}, PartOptions().exterior(false));
+      auto sub3 = part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
+      auto inc =
+          pthermo->forward_increments(rho_ref.index(sub), e_ref.index(sub3),
+                                      drho.index(sub), de.index(sub3));
+      apply_phase_increments_(hydro_u.narrow(0, ICY, ny).index(sub),
+                              inc.narrow(0, 1, ny));
+    } else if (_eb) {
+      // Kintera stores one warm-start active set per adjusted cell. Its
+      // ordering agrees with prepare_thermo and stays fixed across retries.
+      auto const& ids = eb_fluid_indices();
+      if (ids.numel() > 0) {
+        auto packed =
+            ut.flatten(1).index_select(1, ids).view({ut.size(0), 1, 1, -1});
+        auto rho = packed[IDN] + packed.narrow(0, ICY, ny).sum(0);
+        // Evaluate kinetic energy in the coordinate module's native layout.
+        auto ke = phydro->peos->compute("U->K", {ut})
+                      .flatten()
+                      .index_select(0, ids)
+                      .view_as(rho);
+        auto ie = packed[IPR] - ke;
+        auto y = packed.narrow(0, ICY, ny) / rho;
+        pthermo->forward(rho, ie, y, /*warm_start=*/true);
+        auto species = hydro_u.narrow(0, ICY, ny);
+        species.copy_(
+            species.flatten(1)
+                .index_copy(1, ids, (y * rho).flatten(1).to(species.options()))
+                .view_as(species));
+      }
+    } else {
+      auto ke = phydro->peos->compute("U->K", {ut});
+      auto rho = ut[IDN] + ut.narrow(0, ICY, ny).sum(0);
+      auto ie = ut[IPR] - ke;
+      auto yfrac = hydro_u.narrow(0, ICY, ny) / rho;
+      auto sub = part({0, 0, 0}, PartOptions().exterior(false));
+      auto sub3 = part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
+      pthermo->forward(rho.index(sub3), ie.index(sub3), yfrac.index(sub),
+                       /*warm_start=*/true);
+      hydro_u.narrow(0, ICY, ny) = yfrac * rho;
+    }
     // K2 (K.rst 3.2): rows 1-2 of the counter, the step's temperature and
     // pressure solves that did not converge, posted once per step; they are
     // not retry causes. Row 0 is consumed by local_redo_flag_tensor.
-    auto const &fails = pthermo->failures();
+    auto const& fails = pthermo->failures();
     freg.monitor().count("thermo.temp_solve", fails[1]);
     freg.monitor().count("thermo.pres_solve", fails[2]);
   }
 }
 
-void MeshBlockImpl::stage_chemistry(Variables &vars, StepDt dt, int stage) {
+void apply_phase_increments_(torch::Tensor rows, torch::Tensor const& inc) {
+  // Cheng's ruling 2 (lane 3): skip every element whose increment is exactly
+  // zero (+0.0 and -0.0 alike, so a stored -0.0 survives); NaN is not zero
+  // and is written
+  rows.copy_(torch::where(inc.eq(0), rows, rows + inc));
+}
+
+void MeshBlockImpl::stage_chemistry(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
   // S-K4 (K.rst 3.5): the chemistry step, the last op of the last stage, on a
   // bare block and on a Mesh's block alike (before the axial closure)
@@ -423,7 +517,7 @@ void MeshBlockImpl::stage_chemistry(Variables &vars, StepDt dt, int stage) {
     _chemistry->forward(*this, vars, dt.value());
 }
 
-void MeshBlockImpl::stage_boundaries(Variables &vars, StepDt dt, int stage) {
+void MeshBlockImpl::stage_boundaries(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
   // Physical ghosts must include the final-stage species adjustment.
   auto hydro_u = vars.at("hydro_u");
@@ -433,14 +527,14 @@ void MeshBlockImpl::stage_boundaries(Variables &vars, StepDt dt, int stage) {
 }
 
 torch::Tensor MeshBlockImpl::axial_closure_sums() const {
-  auto const &s = phydro->axial_closure_sums();  // device, FP64 (MPS: FP32)
+  auto const& s = phydro->axial_closure_sums();  // device, FP64 (MPS: FP32)
   auto wide = PrecisionPolicy::wide(pcoord->x1v.device());
   return s.defined() ? s.clone()
                      : torch::zeros({2}, pcoord->x1v.options().dtype(wide));
 }
 
-void MeshBlockImpl::apply_axial_closure(Variables &vars, double dt, int stage,
-                                        torch::Tensor const &global) {
+void MeshBlockImpl::apply_axial_closure(Variables& vars, double dt, int stage,
+                                        torch::Tensor const& global) {
   // lane A's fixer (A.rst 3.3), with this stage's weight; R and I stay on
   // the device (X4): a mask replaces the host branch
   AxialClosureFixer(phydro->paam.get())

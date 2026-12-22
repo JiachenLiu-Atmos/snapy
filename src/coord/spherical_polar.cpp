@@ -103,6 +103,10 @@ void SphericalPolarImpl::reset() {
       ((sin_p - sin_m) / polar_volume).unsqueeze(0).unsqueeze(-1));
 
   register_buffer("x1f", x1f);
+  x1_moment2_ =
+      register_buffer("x1_moment2", radial_face_moment2_(x1f, options->nc1()));
+  x1_shift_ = register_buffer("x1_shift",
+                              radial_face_centroid_shift_(x1f, options->nc1()));
   register_buffer("x2f", x2f);
   register_buffer("x3f", x3f);
 }
@@ -164,12 +168,12 @@ torch::Tensor SphericalPolarImpl::cell_volume() const {
 torch::Tensor SphericalPolarImpl::face_moment2_x1() const {
   // an x2 face is r sin(theta) dr dphi and an x3 face is r dr dtheta, so both
   // carry the same radial weight w(r) = r
-  return radial_face_moment2_(x1f, options->nc1());
+  return x1_moment2_;
 }
 
 torch::Tensor SphericalPolarImpl::face_centroid_shift_x1() const {
   // cell measure r^2 dr (cell_volume above), x2/x3 face measure r dr
-  return radial_face_centroid_shift_(x1f, options->nc1());
+  return x1_shift_;
 }
 
 torch::Tensor SphericalPolarImpl::forward(torch::Tensor prim,

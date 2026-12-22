@@ -80,6 +80,119 @@ For internal use, Snapy can save tensors in TorchScript format:
     loaded = torch.jit.load("output.pt")
     hydro_w = loaded.hydro_w
 
+ADIOS2 Output
+~~~~~~~~~~~~~
+
+With the build option ``ADIOS2=ON`` (off by default; point ``CMAKE_PREFIX_PATH``
+or ``ADIOS2_ROOT`` at an ADIOS2 2.10 install built with SST and, for CUDA
+builds, CUDA), an output block can write BP5 files or an SST stream:
+
+.. code-block:: yaml
+
+    outputs:
+      - type: adios2
+        variables: [prim]
+        dt: 300.
+        engine: BP5          # BP5 (file, default) or SST (live stream)
+        precision: float32   # or float64
+        engine_params: {}    # the engine's own parameters, by name
+
+Every process writes one stream, ``<basename>.<fileid>[.r<process>].bp`` (no
+suffix when the run has one process), shared by its local blocks, with the
+ADIOS2 step as the time axis: each write is one step carrying ``time`` and
+``file_number``, every local block Put at its global offset, and the step
+committed once every local block of the process has checked in (the tail
+process of an uneven decomposition included). Beside the stream the writer
+puts ``<basename>.<fileid>[.r<process>].index.json`` after the first step
+commits, with the process, the layout, the precision, every variable's global
+shape and, per local block, its rank, local index, face and the start and
+count the block wrote. The same values sit on the stream as attributes
+(``layout``, ``time_axis``, ``precision``, ``process``, ``block_ranks``,
+``faces``; per variable ``<name>/global_shape``; per block
+``<name>/r<rank>/start`` and ``<name>/r<rank>/count``). A step of the output
+is committed when every process stream has it, so a reader takes the minimum
+step count over the streams. The single shared dataset of an MPI build is a
+follow-up; until then readers assemble the process streams from the index
+files.
+
+Layout. Cells are one global array ``[x1, x3, x2]`` per step (``[time, x1, x3,
+x2]`` across steps), each block at its global offset, with the coordinates
+``x1``, ``x2``, ``x3`` written once per block. On the cubed sphere every global
+array carries a face axis, ``[x1, face, x3, x2]``, with each panel's block at
+``(x1, face, x3, x2)``; ``x2`` and ``x3`` are then the panel-local angles, the
+same on every face, and ``lon`` and ``lat`` are written once as ``[face, x3,
+x2]`` arrays. The 3 x 2 panel mosaic of the combined NetCDF and PNetCDF files
+is not used by the ADIOS2 output. Refused at setup, by name: ``include_ghost_zones``
+(the ghost rows of neighbouring blocks would overlap in the global array), an
+``engine`` other than ``BP5`` or ``SST``, and, on the cubed sphere, the
+horizontal face grids (``x2`` and ``x3`` face axes) until a per-panel face axis
+is designed. ``precision: float64`` writes every variable, the coordinates
+included, as float64; the default is float32; ``time`` is always float64.
+
+Device-resident fields. The sink takes the fields where the model holds them:
+on a CUDA run with an ADIOS2 built with CUDA every field is Put from device
+memory (no host copy); with an ADIOS2 built without CUDA the sink copies the
+field to the host first. Nothing in the deck selects this. ADIOS2 copies a
+device buffer on the CUDA default stream, which does not wait for torch's
+streams, so the sink synchronizes the device before each device Put; a
+``StatsLevel: "0"`` case in ``tests/test_adios2_sst.cpp`` guards that
+ordering (with the default statistics ADIOS2's own min/max pass happens to
+synchronize the device as well, which would hide a missing wait).
+
+Restart. A BP5 stream appends on a restart. The writer numbers every record
+it emits (``file_number``) and the restart file restores that counter, so the
+store keeps exactly the first ``file_number`` records and the run appends
+after them: records written past the last restart dump by the run that died
+are overwritten by the replay, as the NetCDF file numbering overwrites them. A
+store with fewer steps than the restart counter is refused by name. SST is a
+live stream and always starts fresh.
+
+SST. The stream is opened with ``RendezvousReaderCount 0``, ``QueueLimit 3``,
+``QueueFullPolicy Discard``, ``ReserveQueueLimit 1`` and ``MarshalMethod BP5``
+(``engine_params`` overrides any of them): the model never waits for a reader,
+a reader may attach late, and a slow reader cannot stall the model (it loses
+steps instead). The queue holds at most three steps of the output payload per
+process stream. A reader that attaches while the stream is open is admitted
+by the writer inside its next output step (SST services late registrations in
+``EndStep``), so it joins at the next output, at the earliest with the newest
+kept step; a reader that must see the first step asks for it with
+``engine_params: {RendezvousReaderCount: "1"}``, which holds the first output
+until a reader is attached. With a reader attached, the step that would
+overfill the queue is the one dropped (ADIOS2 discards the newest step then,
+the oldest when no reader is attached); closing the stream delivers the
+queued steps to an attached reader first. A reader that dies without closing
+(killed) leaves the writer to finish on its own. ``tests/test_adios2_sst.cpp``
+holds one test per promise, with a C++ reader in a child process linked to
+the same ADIOS2 as the writer (SST serves one control manager per process, so
+the reader cannot share the writer's process): no reader; a rendezvous reader
+from ``engine_params`` receiving every step bitwise; a late reader joining at
+the next step; a slow reader losing steps while the writer never waits; the
+reader killed mid-stream; and, on a CUDA build, a field produced on a
+non-default torch stream read back bitwise from BP5.
+
+Reading. ``examples/adios2_reader.py`` assembles a BP5 output from its process
+streams and ``examples/adios2_sst_reader.py`` follows a running SST output;
+both use the adios2 Python bindings:
+
+.. code-block:: python
+
+    import sys; sys.path.insert(0, "examples")
+    from adios2_reader import Run
+
+    run = Run("out", "simulation", "out1")
+    print(run.steps, run.variables())
+    rho = run.read("rho")        # [x1, x3, x2] or [x1, face, x3, x2]
+    lon = run.read("lon")        # [face, x3, x2] on the cubed sphere
+
+.. code-block:: bash
+
+    python examples/adios2_reader.py out simulation out1 rho
+    python examples/adios2_sst_reader.py out simulation out1 --timeout 60
+
+The SST reader must use the adios2 Python bindings of the ADIOS2 version the
+writer links: BP5 files read across versions, an SST stream does not.
+
+
 Output Variables
 ----------------
 

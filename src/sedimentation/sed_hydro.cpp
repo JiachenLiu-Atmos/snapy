@@ -68,8 +68,46 @@ torch::Tensor SedHydroImpl::forward(torch::Tensor wr,
   vsed.zero_();  // the kernel adds into it
   TORCH_CHECK(flux.is_contiguous(), "[SedHydro] the flux must be contiguous");
   sedimentation_flux(wr, temp, en, flux, vsed, a.cosine_cell_kj, a.radius,
-                     a.density, a.const_vsed, a.hydro_ids, p);
+                     a.density, a.const_vsed, a.hydro_ids, a.open1, a.flags, p);
   return flux;
+}
+
+torch::Tensor settling_speed_bound(SedHydroImpl& sed, torch::Tensor w) {
+  auto const& so = sed.options->sedvel();
+  TORCH_CHECK(so->upper_limit() >= 0.,
+              "[SedHydro] upper-limit must be nonnegative");
+  // Constant velocities need neither a temperature field nor a kernel.
+  double speed = 0.;
+  bool stokes = false;
+  for (double v : so->const_vsed()) {
+    TORCH_CHECK(std::isfinite(v), "[SedHydro] invalid const-vsed");
+    if (v == 0.) stokes = true;
+    speed = std::max(speed, std::abs(v));
+  }
+  if (!stokes)
+    return torch::scalar_tensor(std::min(speed, so->upper_limit()),
+                                w.options());
+
+  // Reuse the very same slip correction and cap as the stage. Face values
+  // can cancel when neighboring donors move in opposite directions.
+  w = w.contiguous();
+  auto temp =
+      sed.phydro->peos->compute("W->T", {w}).to(w.options()).contiguous();
+  auto& a = sed.kernel_args(w);
+  auto v = torch::empty(
+      {sed.hydro_ids.size(0), w.size(1), w.size(2), w.size(3)}, w.options());
+  auto unused = torch::empty({0}, w.options());
+  SedParams p{-1,
+              int(w.size(3)),
+              sed.phydro->options->grav()->grav1(),
+              so->a_diameter(),
+              so->a_epsilon_LJ(),
+              so->a_mass(),
+              so->upper_limit()};
+  p.cell_speeds_only = true;
+  sedimentation_flux(w, temp, unused, unused, v, a.cosine_cell_kj, a.radius,
+                     a.density, a.const_vsed, a.hydro_ids, a.open1, a.flags, p);
+  return v.abs().amax(0);
 }
 
 SedKernelArgs& SedHydroImpl::kernel_args(torch::Tensor const& like) {
@@ -81,10 +119,32 @@ SedKernelArgs& SedHydroImpl::kernel_args(torch::Tensor const& like) {
            t.scalar_type() == dtype;
   };
   auto dt = like.scalar_type();
+  // the embedded geometry: its open x1 faces and cell flags, keyed on the
+  // installed geometry and the block's install count (a new geometry is a
+  // new object, but it can reuse the freed address of the one it replaced;
+  // none clears them)
+  auto eb = phydro->pmb->eb_geometry();
+  auto generation = phydro->pmb->eb_generation();
+  bool geometry_current =
+      eb == a.geometry && generation == a.generation &&
+      (!eb || (here(a.open1, dt) && here(a.flags, torch::kUInt8)));
   if (here(a.radius, dt) && here(a.density, dt) && here(a.const_vsed, dt) &&
-      here(a.cosine_cell_kj, dt) && here(a.hydro_ids, torch::kLong))
+      here(a.cosine_cell_kj, dt) && here(a.hydro_ids, torch::kLong) &&
+      geometry_current)
     return a;
   auto o = like.options();
+  a.geometry = eb;
+  a.generation = generation;
+  if (eb) {
+    // face i of the kernel is the lower x1 face of cell i: the first nc1 of
+    // the nc1 + 1 faces along x1
+    a.open1 =
+        eb->face_fraction[0].narrow(-1, 0, like.size(3)).to(o).contiguous();
+    a.flags = eb->flags.to(like.device(), torch::kUInt8).contiguous();
+  } else {
+    a.open1 = torch::Tensor();
+    a.flags = torch::Tensor();
+  }
   a.radius = radius.to(o).contiguous();
   a.density = density.to(o).contiguous();
   a.const_vsed = const_vsed.to(o).contiguous();
