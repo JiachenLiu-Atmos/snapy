@@ -124,19 +124,19 @@ MeshVariables initial(Mesh mesh) {
 // One filter increment per block per RK stage, taken from the seam.
 struct Captured {
   std::mutex mutex;
-  std::map<MeshBlockImpl const*, std::vector<torch::Tensor>> hydro, tracer;
+  std::map<MeshBlockImpl const *, std::vector<torch::Tensor>> hydro, tracer;
 };
 
 // Assemble the owned cells of one captured stage in global order.
 torch::Tensor assemble(
     Mesh mesh,
-    std::map<MeshBlockImpl const*, std::vector<torch::Tensor>> const &captured,
+    std::map<MeshBlockImpl const *, std::vector<torch::Tensor>> const &captured,
     int stage, int nvar) {
   auto layout = mesh->blocks.front()->get_layout();
   auto shape = mesh->blocks.front()->pcoord->options;
-  auto result = torch::zeros({nvar, 6, shape->global_nx3(), shape->global_nx2(),
-                              shape->global_nx1()},
-                             torch::kFloat64);
+  auto result = torch::zeros(
+      {nvar, 6, shape->global_nx3(), shape->global_nx2(), shape->global_nx1()},
+      torch::kFloat64);
   for (auto const &block : mesh->blocks) {
     auto co = block->pcoord->options;
     auto plane = layout->panel_of(block->options->layout()->rank());
@@ -208,8 +208,8 @@ bool require_equal(torch::Tensor const &local, torch::Tensor const &split,
     return true;
   }
   if (!get_rank()) {
-    auto worst = nz[flat.index_select(0, nz).argmax().item<int64_t>()]
-                     .item<int64_t>();
+    auto worst =
+        nz[flat.index_select(0, nz).argmax().item<int64_t>()].item<int64_t>();
     std::cout << "FAIL " << what << ": " << nz.size(0) << " of " << total
               << " elements differ, max |d| = " << flat[worst].item<double>()
               << std::endl;
@@ -219,8 +219,8 @@ bool require_equal(torch::Tensor const &local, torch::Tensor const &split,
     int64_t i3 = (worst / (k1 * k2)) % k3;
     int64_t panel = (worst / (k1 * k2 * k3)) % sizes[1];
     int64_t row = worst / (k1 * k2 * k3 * sizes[1]);
-    std::cout << "  largest at row " << row << " panel " << panel << " k3="
-              << i3 << " k2=" << i2 << " k1=" << i1 << std::endl;
+    std::cout << "  largest at row " << row << " panel " << panel
+              << " k3=" << i3 << " k2=" << i2 << " k1=" << i1 << std::endl;
     auto rows = diff.flatten(1);
     auto counts = (rows > 0.).sum(1);
     auto maxima = rows.amax(1);
@@ -273,7 +273,8 @@ int main(int argc, char **argv) {
                        " tracer increment, one rank vs two ranks";
     ok &= require_equal(local.second[s], split.second[s], what.c_str());
   }
-  TORCH_CHECK(ok, "the acoustic-filter increment is not bitwise equal on one "
-                  "rank and two ranks");
+  TORCH_CHECK(ok,
+              "the acoustic-filter increment is not bitwise equal on one "
+              "rank and two ranks");
   return 0;
 }
