@@ -79,6 +79,13 @@ static int face_state_x1_extent(MeshBlockImpl const* pmb) {
 
 namespace {
 
+// In exchange_state the sync type describes the hydro field. The tracer
+// ratios or densities share the exchange but have no vector components,
+// regardless of how many tracer rows are present.
+bool is_tracer_state(std::string const& name) {
+  return name == "scalar_r" || name == "scalar_s";
+}
+
 //! A variable named "name:+" is sent only towards +x2/+x3 and received only
 //! from -x2/-x3; "name:-" the other way round.
 bool skips_partial(std::string const& name, int dy, int dx, bool send) {
@@ -166,13 +173,21 @@ torch::Tensor const& CubedSphereLayoutImpl::_velocity_transform(
   auto found = _velocity_transform_cache.find(key);
   if (found != _velocity_transform_cache.end()) return found->second;
 
-  if (alpha.scalar_type() != velocity.scalar_type() ||
-      alpha.device() != velocity.device()) {
+  // lane 5: the FP64 inputs on the rows' device, the matrix cast at the end
+  bool const wide = _fp64_rotation && velocity.scalar_type() == torch::kFloat32;
+  auto const formed =
+      wide ? velocity.options().dtype(torch::kFloat64) : velocity.options();
+  if (wide) {
+    alpha = alpha.to(formed), beta = beta.to(formed);
+    if (cosine.defined()) cosine = cosine.to(formed);
+  } else if (alpha.scalar_type() != velocity.scalar_type() ||
+             alpha.device() != velocity.device()) {
     alpha = alpha.to(velocity.options());
     beta = beta.to(velocity.options());
   }
-  if (cosine.defined() && (cosine.scalar_type() != velocity.scalar_type() ||
-                           cosine.device() != velocity.device())) {
+  if (!wide && cosine.defined() &&
+      (cosine.scalar_type() != velocity.scalar_type() ||
+       cosine.device() != velocity.device())) {
     cosine = cosine.to(velocity.options());
   }
 
@@ -188,6 +203,7 @@ torch::Tensor const& CubedSphereLayoutImpl::_velocity_transform(
   auto matrix = PanelRotation().matrix(
       face_id, alpha, beta, to_global,
       opts.type() == kConserved ? cosine : torch::Tensor());
+  if (wide) matrix = matrix.to(velocity.options());
   return _velocity_transform_cache.emplace(std::move(key), std::move(matrix))
       .first->second;
 }
@@ -564,6 +580,7 @@ int CubedSphereLayoutImpl::neighbor_rank(
 
 void CubedSphereLayoutImpl::serialize(MeshBlockImpl const* pmb, Variables& vars,
                                       SyncOptions const& opts) {
+  _fp64_rotation = pmb->phydro && pmb->phydro->options->perturbation();
   if (options->verbose()) {
     SINFO(CubedSphereLayout) << "serializing data into send buffers\n";
   }
@@ -676,8 +693,9 @@ void CubedSphereLayoutImpl::serialize(MeshBlockImpl const* pmb, Variables& vars,
       auto var_send = send_bufs[ivar];
       auto scratch = work_bufs[ivar];
 
-      _transform_velocity_(opts, bid, /*to_global=*/true, alpha, beta,
-                           cosine_cell, sub3, var_send);
+      if (!is_tracer_state(name))
+        _transform_velocity_(opts, bid, /*to_global=*/true, alpha, beta,
+                             cosine_cell, sub3, var_send);
 
       // check reverse flag
       if (rev_flag) {
@@ -722,6 +740,7 @@ void CubedSphereLayoutImpl::serialize(MeshBlockImpl const* pmb, Variables& vars,
 void CubedSphereLayoutImpl::deserialize(MeshBlockImpl const* pmb,
                                         Variables& vars,
                                         SyncOptions const& opts) const {
+  _fp64_rotation = pmb->phydro && pmb->phydro->options->perturbation();
   if (options->verbose()) {
     SINFO(CubedSphereLayout) << "deserializing data from receive buffers\n";
   }
@@ -798,8 +817,9 @@ void CubedSphereLayoutImpl::deserialize(MeshBlockImpl const* pmb,
         pcoord->interp_ghost(var, offset);
       }
 
-      _transform_velocity_(opts, bid, /*to_global=*/false, alpha, beta,
-                           cosine_cell, sub3, var.index(sub));
+      if (!is_tracer_state(name))
+        _transform_velocity_(opts, bid, /*to_global=*/false, alpha, beta,
+                             cosine_cell, sub3, var.index(sub));
     }
   });
 }

@@ -430,6 +430,81 @@ TEST(HLLCPerturbation, float_pressure_difference_survives_large_background) {
   EXPECT_EQ(flux[IDN], 0.f);
 }
 
+TEST(LMARSPerturbation, dry_pressure_jump_and_split_energy) {
+  constexpr float p0 = 1.e7f;
+  for (int dim : {1, 2, 3}) {
+    for (float sign : {-1.f, 1.f}) {
+      std::array<float, ICY> left{}, right{}, flux{};
+      left[IDN] = right[IDN] = 2.f;
+      left[IPR] = sign * .03125f;
+      right[IPR] = -sign * .015625f;
+      ASSERT_EQ(p0 + left[IPR], p0 + right[IPR]);
+      // Dry face thermo supplies residual internal energy per volume.
+      float e[] = {2.5f * left[IPR], 2.5f * right[IPR]};
+      float gamma[] = {1.4f, 1.4f};
+      float pressure = 0.f, ref = p0;
+      double ueff = 0.;
+      float* operands[] = {
+          flux.data(), &pressure,    reinterpret_cast<float*>(&ueff),
+          left.data(), right.data(), e,
+          gamma,       nullptr,      &ref};
+      RiemannArgs<float> args{};
+      args.dim = dim;
+      args.stride = 1;
+      args.background = true;
+      riemann_face<RiemannKind::lmars, false, false, true>(operands, args);
+      double c = std::sqrt(1.4 * p0 / 2.);
+      double u = (left[IPR] - right[IPR]) / (4. * c);
+      double dp = sign > 0 ? left[IPR] : right[IPR];
+      EXPECT_NEAR(ueff, u, 1.e-12);
+      EXPECT_NEAR(flux[IDN], 2. * u, 2.e-12);
+      EXPECT_FLOAT_EQ(pressure, .5f * (left[IPR] + right[IPR]));
+      EXPECT_FLOAT_EQ(flux[IPR - dim], pressure);
+      EXPECT_NEAR(flux[IPR], u * 3.5 * dp, 1.e-13);
+    }
+  }
+}
+
+TEST(LMARSPerturbation, moist_flux_and_central_rows) {
+  constexpr int n = ICY + 2;
+  for (int dim : {1, 2, 3}) {
+    for (float speed : {-2.f, 2.f}) {
+      std::array<float, n> left{}, right{}, flux{}, total{}, central{};
+      left[IDN] = 1.25f;
+      right[IDN] = 1.5f;
+      left[IPR - dim] = right[IPR - dim] = speed;
+      left[IPR] = 2.125f;
+      right[IPR] = -.75f;
+      left[ICY] = right[ICY + 1] = .005f;
+      right[ICY] = left[ICY + 1] = .01f;
+      float e[] = {240000.f, 230000.f}, gamma[] = {1.4f, 1.38f};
+      float pressure, ptotal, ref = 1.e5f;
+      float* operands[] = {flux.data(), &pressure,    central.data(),
+                           left.data(), right.data(), e,
+                           gamma,       nullptr,      &ref};
+      RiemannArgs<float> args{};
+      args.dim = dim;
+      args.stride = 1;
+      args.ny = 2;
+      args.background = true;
+      riemann_face<RiemannKind::lmars, true, false, false>(operands, args);
+      // Exactly representable pressure departures let the ordinary LMARS
+      // solve serve as a reference for both upwind branches.
+      left[IPR] += ref;
+      right[IPR] += ref;
+      lmars_impl(total.data(), left.data(), right.data(), e[0] / left[IDN],
+                 e[1] / right[IDN], gamma[0], gamma[1], dim, 2, 1, 1, &ptotal);
+      EXPECT_FLOAT_EQ(pressure + ref, ptotal);
+      flux[IPR - dim] += ref;
+      for (int k = 0; k < n; ++k) EXPECT_FLOAT_EQ(flux[k], total[k]);
+      for (int k = ICY; k < n; ++k)
+        EXPECT_FLOAT_EQ(
+            central[k],
+            .5f * speed * (left[IDN] * left[k] + right[IDN] * right[k]));
+    }
+  }
+}
+
 TEST(HLLCFloat, shocks_rarefactions_and_boosts_match_double) {
   constexpr int n = ICY + 1;
   // Sod, strong shock, expansion, and an equal-state Galilean boost.

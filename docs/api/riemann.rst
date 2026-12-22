@@ -29,5 +29,5 @@ RiemannSolverOptions
 
       Get or set the Riemann solver type.
 
-      :return: Solver type (e.g., "hllc", "roe", "hll")
+      :return: Solver type (e.g., "hllc", "lmars", "roe")
       :rtype: str

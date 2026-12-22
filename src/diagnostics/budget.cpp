@@ -4,6 +4,8 @@
 
 #include "budget.hpp"
 
+#include <snap/eb/sphere_transport.hpp>
+
 // C/C++
 #include <iomanip>
 #include <limits>
@@ -67,7 +69,12 @@ torch::Tensor BudgetConsumer::totals(MeshBlockImpl const& block,
                                      torch::Tensor const& u) {
   auto interior = block.part({0, 0, 0}, PartOptions().exterior(false));
   auto vol = block.pcoord->cell_volume();
-  return (u * vol).index(interior).sum({1, 2, 3});
+  auto totals = (u * vol).index(interior).sum({1, 2, 3});
+  if (block.eb_geometry() && block.eb_geometry()->panel >= 0) {
+    auto xyz = sphere_momentum_to_cart(block, u.narrow(0, IVX, 3));
+    totals.narrow(0, IVX, 3).copy_((xyz * vol).index(interior).sum({1, 2, 3}));
+  }
+  return totals;
 }
 
 std::vector<std::string> BudgetConsumer::row_names(MeshBlockImpl const& block) {
@@ -81,10 +88,7 @@ torch::Tensor BudgetConsumer::boundary(MeshBlockImpl const& block,
   auto c = block.pcoord;
   std::array<int64_t, 3> lo = {c->kl(), c->jl(), c->il()};
   std::array<int64_t, 3> hi = {c->ku(), c->ju(), c->iu()};
-  if (!_weights_ready) {
-    torch::Tensor solid;
-    if (vars.count("solid") && vars.at("solid").defined())
-      solid = vars.at("solid").ne(0);
+  if (!_weights_ready || block.eb_geometry()) {
     std::array<torch::Tensor, 3> area = {c->face_area1(), c->face_area2(),
                                          c->face_area3()};
     for (int dim = 1; dim <= 3; ++dim) {
@@ -100,30 +104,11 @@ torch::Tensor BudgetConsumer::boundary(MeshBlockImpl const& block,
             .narrow(2, b[2] - (ax == 2) * shift, n[2]);
       };
       auto sign = torch::zeros(n, area[dim - 1].options().dtype(kF64));
-      if (solid.defined()) {
-        // a face with one solid neighbour, outward from the fluid cell, which
-        // must be this block's: the first face's left and the last face's
-        // right cell are ghosts
-        auto left = window(solid, 1), right = window(solid, 0);
-        sign = (left.logical_not() & right).to(kF64) -
-               (left & right.logical_not()).to(kF64);
-        sign.select(ax, 0).clamp_(c10::nullopt, 0.);
-        sign.select(ax, n[ax] - 1).clamp_(0., c10::nullopt);
-      }
       for (bool upper : {false, true}) {
         if (!boundary_face(block, dim, upper)) continue;
         int p = upper ? n[ax] - 1 : 0;
         auto plane = sign.select(ax, p);
         plane.fill_(upper ? 1. : -1.);
-        if (solid.defined()) {
-          int cell = upper ? hi[ax] : lo[ax];
-          auto inner =
-              solid.narrow(0, ax == 0 ? cell : b[0], ax == 0 ? 1 : n[0])
-                  .narrow(1, ax == 1 ? cell : b[1], ax == 1 ? 1 : n[1])
-                  .narrow(2, ax == 2 ? cell : b[2], ax == 2 ? 1 : n[2])
-                  .squeeze(ax);
-          plane.mul_(inner.logical_not().to(kF64));
-        }
       }
       _weight[dim - 1] = sign * window(area[dim - 1], 0).to(kF64);
       for (int a = 0; a < 3; ++a) {
@@ -131,7 +116,7 @@ torch::Tensor BudgetConsumer::boundary(MeshBlockImpl const& block,
         _window[dim - 1][3 + a] = n[a];
       }
     }
-    _weights_ready = true;
+    _weights_ready = !block.eb_geometry();
   }
 
   torch::Tensor out;
@@ -144,6 +129,15 @@ torch::Tensor BudgetConsumer::boundary(MeshBlockImpl const& block,
                  .narrow(2, win[1], win[4])
                  .narrow(3, win[2], win[5]);
     auto t = (s.to(kF64) * w.to(s.device())).sum({1, 2, 3});
+    if (block.eb_geometry() && block.eb_geometry()->panel >= 0) {
+      auto xyz = sphere_momentum_to_cart(
+                     block, reg.step_field(dim).narrow(0, IVX, 3), dim)
+                     .narrow(1, win[0], win[3])
+                     .narrow(2, win[1], win[4])
+                     .narrow(3, win[2], win[5]);
+      t.narrow(0, IVX, 3).copy_(
+          (xyz.to(kF64) * w.to(s.device())).sum({1, 2, 3}));
+    }
     out = out.defined() ? out + t : t;
   }
   if (!out.defined()) {
@@ -151,6 +145,8 @@ torch::Tensor BudgetConsumer::boundary(MeshBlockImpl const& block,
     out = torch::zeros({nvar},
                        torch::dtype(kF64).device(vars.at("hydro_u").device()));
   }
+  if (block.eb_geometry() && reg.wall_impulse().defined())
+    out.add_(reg.wall_impulse().to(out.options()));
   return out;
 }
 
@@ -322,10 +318,13 @@ void print_cycle_line(
       add(ke_sum, (ke * vol).index(interior).sum({1, 2, 3}));
       if (hydro->options->grav() && hydro->options->grav()->grav1() != 0.) {
         auto grav1 = hydro->options->grav()->grav1();
-        auto pe = rho * (-grav1 * coord->x1v);
+        auto eb = block->eb_geometry();
+        auto pe = rho * (-grav1 * (eb ? eb->cell_centroid[0] -
+                                            coord->options->global_x1min()
+                                      : coord->x1v));
         // face-based gravity work books the work of the corrected potential
         // energy P, so log P: E + P is what that work conserves
-        if (hydro->radial_exact_work()) {
+        if (!eb && hydro->radial_exact_work()) {
           int is = coord->il(), ie = coord->iu() + 1;
           // across an x1 seam the ghost rho (exchanged after every stage) is
           // the neighbour's: P of a split column is one block's (#303); a

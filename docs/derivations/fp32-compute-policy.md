@@ -1,5 +1,12 @@
 # M4 FP32 compute policy
 
+This note covers `anomaly: true` with `perturbation-flux: true`, which
+requires HLLC and keeps the conserved state in FP64. To store FP32
+departures from a prescribed hydrostatic column, select `perturbation: true`
+with `precision: float32`, `ideal-moist` and either `hllc` or `lmars`.
+Omit both anomaly switches in that case. See the
+[Bryan deck](../../examples/bryan_perturbation.yaml) for a complete example.
+
 This example selects mixed precision for the Cartesian ideal-moist HLLC
 perturbation-flux path.
 

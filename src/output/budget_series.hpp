@@ -5,10 +5,15 @@
 
 // snap
 #include <snap/diagnostics/budget.hpp>
+#include <snap/layout/layout.hpp>
 
 #include "output_type.hpp"
 
 namespace snap {
+
+//! the blocks this process owns: the last process of an uneven decomposition
+//! owns fewer than blocks_per_process, and never fewer than one
+int local_blocks(LayoutOptionsImpl const& lo);
 
 //! The budget time series (O.rst 3.2, budget_series.cdl): one NetCDF4 file
 //! per run, <basename>.budget.nc in the output directory, appended by the

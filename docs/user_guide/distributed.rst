@@ -20,8 +20,9 @@ variable:
 
     export BACKEND=gloo
 
-The YAML ``distribute`` block controls layout shape only; ``backend`` entries in
-YAML are ignored.
+The YAML ``distribute`` block sets the mesh partition. The solver chooses
+the exchange schedule automatically. The ``BACKEND`` environment variable
+selects the transport even if the deck contains a ``backend`` entry.
 
 Communication automatically follows each tensor's device type. For CUDA
 execution, build with ``-DCUDA=ON`` and set ``DEVICE=cuda`` when launching the
@@ -49,137 +50,82 @@ local random port.
 Python Code
 -----------
 
-Basic distributed simulation:
+Create one ``Mesh`` per process. It advances all local blocks together
+and manages the halo buffers, exchanges and waits. For example, this
+function advances one step from a fresh initial state. Supply a
+problem-specific ``initial_state(block)`` that returns the block's
+``hydro_w`` and, for passive tracers, ``scalar_r`` on the chosen device.
 
 .. code-block:: python
 
-    import torch.distributed as dist
-    from snapy import exchange
     import snapy
-    import argparse
 
-    # Parse arguments
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
-    parser.add_argument("--layout", default="slab",
-                       choices=["slab", "cubed", "cubed_sphere"])
-    parser.add_argument("--px3", type=int, default=2)
-    parser.add_argument("--px2", type=int, default=2)
-    parser.add_argument("--px1", type=int, default=1)
-    args = parser.parse_args()
-
-    # Initialize distributed environment
-    layout, ranks, device, info = exchange.init_dist(
-        args,
-        periodic_x3=True,
-        periodic_x2=True
-    )
-
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-
-    # Load configuration
-    options = snapy.MeshBlockOptions.from_yaml("config.yaml")
-    block = snapy.MeshBlock(options)
-
-    # Initialize variables
-    vars, time = block.initialize({})
-
-    # Initialize communication buffers
-    send_bufs, recv_bufs = exchange.init_buffers_2d(
-        layout, rank, block, vars
-    )
-
-    # Main simulation loop
-    while time < max_time:
-        dt = block.max_time_step(vars)
-
-        # Exchange halo data
-        exchange.slab_exchange(block, vars, ranks, send_bufs, recv_bufs)
-
-        # Forward integration
-        vars = block.forward(dt, 0, vars)
-        time += dt
-
-        # Output (rank 0 only)
-        if rank == 0 and time >= next_output:
-            block.make_outputs(vars, time)
-            next_output += output_interval
-
-    # Cleanup
-    dist.destroy_process_group()
+    def first_step(filename, initial_state, device):
+        options = snapy.MeshOptions.from_yaml(filename)
+        mesh = snapy.Mesh(options)
+        mesh.to(device)
+        states, _ = mesh.initialize([initial_state(b) for b in mesh.blocks])
+        mesh.set_cycle(1)
+        dt = mesh.max_time_step(states)
+        for stage in range(len(mesh.blocks[0].module("intg").stages)):
+            mesh.forward(states, dt, stage)
+        if mesh.check_redo(states):
+            raise RuntimeError("Mesh rejected the first timestep")
+        return mesh, states, dt
 
 Domain Layouts
 --------------
 
+Set the same ``distribute`` section on every process. The product of
+the process count and ``blocks_per_process`` must equal the number of
+global mesh blocks. Each of the following examples uses two processes.
+
 Slab Layout
 ~~~~~~~~~~~
 
-2D decomposition in the x2-x3 plane:
+Four blocks split the horizontal plane along x2. Each process owns two
+blocks and each block spans the full x1 column.
 
-.. code-block:: python
+.. code-block:: yaml
 
-    from snapy import SlabLayout
-
-    # Create slab layout: 4x2 = 8 processes
-    layout = SlabLayout(
-        nb3=4,  # 4 blocks in x3 direction
-        nb2=2,  # 2 blocks in x2 direction
-        periodic_x3=True,
-        periodic_x2=True
-    )
-
-    # Get location of rank 5
-    x3, x2 = layout.loc_of(5)  # Returns (1, 1)
-
-    # Get neighbor rank
-    neighbor = layout.neighbor_rank(x3, x2, dx3=1, dx2=0)
+    distribute: {layout: slab, nb2: 4, nb3: 1, blocks_per_process: 2}
 
 Cubed Layout
 ~~~~~~~~~~~~
 
-3D decomposition:
+Eight blocks split all three axes. Each process owns four blocks.
 
-.. code-block:: python
+.. code-block:: yaml
 
-    from snapy import CubedLayout
-
-    # Create cubed layout: 4x2x2 = 16 processes
-    layout = CubedLayout(
-        nb3=4,  # 4 blocks in x3 direction
-        nb2=2,  # 2 blocks in x2 direction
-        nb1=2,  # 2 blocks in x1 direction
-        periodic_x3=True,
-        periodic_x2=True,
-        periodic_x1=False
-    )
-
-    # Get location
-    x3, x2, x1 = layout.loc_of(rank)
-
-    # Get neighbor
-    neighbor = layout.neighbor_rank(x3, x2, x1, dx3=1, dx2=0, dx1=0)
+    distribute: {layout: cubed, nb1: 2, nb2: 2, nb3: 2, blocks_per_process: 4}
 
 Cubed Sphere Layout
 ~~~~~~~~~~~~~~~~~~~
 
-For global atmospheric simulations:
+For a cubed sphere, ``nb2`` and ``nb3`` specify the subdivision of each
+of the six faces. With one block per face and three blocks per process,
+process 0 automatically owns faces 0, 1, 3 and process 1 owns faces
+2, 4, 5. This leaves six edges between processes.
+
+.. code-block:: yaml
+
+    distribute: {layout: cubed-sphere, nb2: 1, nb3: 1, blocks_per_process: 3}
+
+Use each block's global rank to find its physical face, including
+when initializing fields or assembling distributed output.
 
 .. code-block:: python
 
-    from snapy import CubedSphereLayout
-
-    # Create cubed sphere layout: 6 faces × 4×4 = 96 processes
-    layout = CubedSphereLayout(nb_per_face=4)
-
-    # Get location (face, x3, x2)
-    face, x3, x2 = layout.loc_of(rank)
-
-    # Get neighbor
-    neighbor = layout.neighbor_rank(face, x3, x2, dx3=1, dx2=0)
+    for block in mesh.blocks:
+        layout = block.get_layout()
+        x2, x3, face = layout.loc_of(layout.options.rank())
 
 Communication Patterns
 ----------------------
+
+The following examples are for application code with a separately
+initialized PyTorch process group. Snapy manages the mesh exchanges
+and timestep reductions itself.
 
 Manual Exchange
 ~~~~~~~~~~~~~~~
@@ -223,18 +169,16 @@ Performance Optimization
 Communication Overlap
 ~~~~~~~~~~~~~~~~~~~~~
 
-Overlap communication with computation:
+The solver schedules independent work automatically for FP32 and FP64,
+including runs without the acoustic filter. Hydro and passive tracers
+share a state exchange on all layouts. UCX batches the remote requests
+for each block where supported.
 
-.. code-block:: python
-
-    # Start non-blocking communication
-    exchange.slab_exchange(block, vars, ranks, send_bufs, recv_bufs)
-
-    # Compute interior cells while communication is in progress
-    # (requires manual implementation of interior-only update)
-
-    # Wait for communication to complete
-    # (handled internally by slab_exchange)
+On a cubed sphere the solver packs both horizontal face directions,
+posts them together and computes the vertical flux while remote
+messages travel. For a vertically divided grid the solver can overlap
+the vertical flux exchange with horizontal reconstruction. The benefit
+depends on the partition, the work per block and the interconnect.
 
 GPU-Direct Communication
 ~~~~~~~~~~~~~~~~~~~~~~~~

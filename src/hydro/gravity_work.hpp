@@ -241,6 +241,41 @@ inline torch::Tensor corrected_pe_work_seam(
   return corrected_pe_factors(key)(ql);
 }
 
+//! corrected_pe_work of each density change in drho, given on the interior
+//! cells [is, ie) (shape (..., ie - is)), for a block with or without x1
+//! neighbours (seam_lo / seam_hi). Without one it is corrected_pe_work;
+//! with one, each change is placed in a whole x1 array (nc1 = x1v.size(0)),
+//! exchange_rows(arrays) fills the neighbour's row past each seam (one
+//! message for all of them), and corrected_pe_work_seam gives a seam cell the
+//! centred slope of a single block (#303). Used by the regular gravity work
+//! and by embedded gravity's x1 booking and edge work (#405).
+template <class ExchangeRows>
+std::vector<torch::Tensor> corrected_pe_works(
+    std::vector<torch::Tensor> const& drho, torch::Tensor const& x1f,
+    torch::Tensor const& x1v, int is, int ie, double grav1, X1Measure measure,
+    bool seam_lo, bool seam_hi, ExchangeRows&& exchange_rows,
+    CorrectedPEFactors* cache) {
+  std::vector<torch::Tensor> work;
+  if (!seam_lo && !seam_hi) {
+    for (auto const& d : drho)
+      work.push_back(
+          corrected_pe_work(d, x1f, x1v, is, ie, grav1, measure, cache));
+    return work;
+  }
+  std::vector<torch::Tensor> full;
+  for (auto const& d : drho) {
+    auto shape = d.sizes().vec();
+    shape.back() = x1v.size(0);
+    full.push_back(torch::zeros(shape, d.options()));
+    full.back().slice(-1, is, ie).copy_(d);
+  }
+  exchange_rows(full);
+  for (auto const& f : full)
+    work.push_back(corrected_pe_work_seam(f, x1f, x1v, is, ie, grav1, measure,
+                                          seam_lo, seam_hi, cache));
+  return work;
+}
+
 //! The x1 gravity work of lane I (V3 I-3): G[M] = W[M] + K[drho] (I.rst
 //! section 4). One object per vertical implicit solve holds every grid-only
 //! coefficient the solve uses, built once per grid:
@@ -275,7 +310,7 @@ class GravityWork {
   //! shape (of gamma) or grav1 changed
   template <class Coord>
   void update(Coord const& pc, torch::Tensor const& w,
-              torch::Tensor const& gamma, double grav1) {
+              torch::Tensor const& gamma, double grav1, bool embedded = false) {
     Key key;
     key.f1 = pc.x1f.unsafeGetTensorImpl();
     key.f2 = pc.x2f.unsafeGetTensorImpl();
@@ -287,17 +322,19 @@ class GravityWork {
     key.st = w.scalar_type();
     key.shape = gamma.sizes().vec();
     key.grav1 = grav1;
-    if (_key == key && _area.defined()) return;
+    if (_key == key && _area.defined() &&
+        (!embedded || _volume.is_same(pc.cell_volume())))
+      return;
     _area = pc.face_area1().to(w.options()).contiguous();
     _volume = pc.cell_volume().to(w.options()).contiguous();
     int nc1g = w.size(-1);
+    auto v = embedded ? torch::where(_volume > 0., _volume, 1.) : _volume;
     _face_lo = .5 * _area.narrow(-1, 0, nc1g) *
-               (pc.x1v - pc.x1f.narrow(0, 0, nc1g)) / _volume;
+               (pc.x1v - pc.x1f.narrow(0, 0, nc1g)) / v;
     _face_hi = .5 * _area.narrow(-1, 1, nc1g) *
-               (pc.x1f.narrow(0, 1, nc1g) - pc.x1v) / _volume;
+               (pc.x1f.narrow(0, 1, nc1g) - pc.x1v) / v;
     _face_lo = _face_lo.to(w.options()).unsqueeze(0).contiguous();
     _face_hi = _face_hi.to(w.options()).unsqueeze(0).contiguous();
-    _mask0 = torch::zeros_like(gamma);
     int isg = pc.il(), ieg = pc.iu() + 1;
     _phi = -grav1 * pc.x1v.slice(0, isg, ieg);
     auto zg = pc.x1v.slice(0, isg, ieg);
@@ -311,8 +348,6 @@ class GravityWork {
   //! W's face weights for the operator's energy row, [1, ..., nc1]
   torch::Tensor const& face_lo() const { return _face_lo; }
   torch::Tensor const& face_hi() const { return _face_hi; }
-  //! a zero solid mask of gamma's shape
-  torch::Tensor const& mask0() const { return _mask0; }
   //! cell potentials and face-minus-cell potentials of the interior x1 range
   torch::Tensor const& phi() const { return _phi; }
   torch::Tensor const& dp_lo() const { return _dp_lo; }
@@ -356,9 +391,8 @@ class GravityWork {
   torch::Tensor const& k_t1() const { return _k_t1; }
 
   //! K's rows applied to q [nx3, nx2, nx1] (the full corrected-PE operator,
-  //! no lumping); fluid (1 or 0 per cell) masks the rows of solid cells
-  torch::Tensor apply_rows(torch::Tensor const& q, torch::Tensor const& fluid,
-                           int nx1) const {
+  //! no lumping).
+  torch::Tensor apply_rows(torch::Tensor const& q, int nx1) const {
     auto s = _k_mid * q;
     s.narrow(-1, 1, nx1 - 1) +=
         _k_lo.narrow(-1, 1, nx1 - 1) * q.narrow(-1, 0, nx1 - 1);
@@ -366,7 +400,7 @@ class GravityWork {
         _k_hi.narrow(-1, 0, nx1 - 1) * q.narrow(-1, 1, nx1 - 1);
     s.select(-1, 0) += _k_t0 * q.select(-1, 2);
     s.select(-1, nx1 - 1) += _k_t1 * q.select(-1, nx1 - 3);
-    return fluid.defined() ? fluid * s : s;  // 1 * s == s
+    return s;
   }
 
   //! the stencil and work factors of corrected_pe_work, shared with the rows
@@ -374,8 +408,7 @@ class GravityWork {
 
  private:
   Key _key;
-  torch::Tensor _area, _volume, _face_lo, _face_hi, _mask0, _phi, _dp_lo,
-      _dp_hi;
+  torch::Tensor _area, _volume, _face_lo, _face_hi, _phi, _dp_lo, _dp_hi;
   X1GridKey _rows_key;
   torch::Tensor _k_lo, _k_mid, _k_hi, _k_t0, _k_t1;
   CorrectedPEFactors _pe;

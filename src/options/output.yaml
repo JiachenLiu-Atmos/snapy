@@ -34,9 +34,27 @@ options:
     type: string
     read: required
     error: "OutputOptions::from_yaml: output file type must be specified"
-    doc: "Writer: netcdf, pnetcdf, restart or budget (the budget time series)."
+    doc: "Writer: netcdf, pnetcdf, adios2, restart or budget (the budget time series)."
   - {name: variables, key: variables, type: "list[string]", read: if_present, doc: "Variables to write."}
   - {name: combine, key: combine, type: bool, default: true, doc: "Combine the per-block files after writing."}
+  - name: precision
+    key: precision
+    type: string
+    read: if_present
+    doc: >
+      Precision of every gridded format: float32 or float64. Leaving it out
+      keeps the writer's own default. On netcdf both it and double_precision
+      may be given when they agree; a conflict is a setup error that names
+      both keys.
+  - {name: chunks, key: chunks, type: "list[int]", read: if_present, doc: "Chunk shape; accepted only by the sinks that chunk."}
+  - {name: shards, key: shards, type: "list[int]", read: if_present, doc: "Shard shape; accepted only by the sinks that shard."}
+  - {name: compression, key: compression, type: string, read: if_present, doc: "Compression filter; accepted only by the sinks that compress."}
+  - {name: engine, key: engine, type: string, read: if_present, doc: "Storage engine; accepted only by the sinks that implement one."}
+  - name: engine_params
+    key: engine_params
+    type: "map[string,string]"
+    read: if_present
+    doc: "Engine parameters; accepted only by the sinks that implement them."
 check_sets:
   domain:
     args: "CoordinateOptionsImpl const& co"

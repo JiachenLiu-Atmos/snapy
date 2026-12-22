@@ -79,6 +79,8 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   explicit ImplicitHydroImpl(ImplicitOptions const& options,
                              torch::nn::Module* p = nullptr);
   void reset() override;
+  //! rebuild the grid-fixed values (reset(), and MeshBlock::to after a move)
+  void build_grid_constants();
 
   //! corrector for the implicit hydro
   torch::Tensor forward(torch::Tensor du, torch::Tensor w, torch::Tensor gamma,
@@ -92,15 +94,10 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   //! V3 I-6: with retry ([nc3, nc2] bool) defined, the predicated FP64
   //! stage: only those columns are solved, every other one is left as it
   //! came in (and posts -0)
-  //! V3 C4: dt and post_dt are StepDt: in a captured stage both are the
-  //! block's device dt (dt scaled by the stage weight), which the kernels and
-  //! the posts read, so no host dt is read and one graph serves every dt; a
-  //! host post_dt of 0 posts nothing
-  torch::Tensor forward_masked(torch::Tensor du, torch::Tensor w,
-                               torch::Tensor gamma, StepDt dt,
-                               torch::Tensor solid, FluxRegister* reg = nullptr,
-                               StepDt post_dt = StepDt(0.),
-                               torch::Tensor const& retry = {});
+  torch::Tensor forward_stage(torch::Tensor du, torch::Tensor w,
+                              torch::Tensor gamma, StepDt dt,
+                              FluxRegister* reg = nullptr, StepDt post_dt = 0.,
+                              torch::Tensor const& retry = {});
 
   //! V3 C1: allocates the solve's scratch, the step status and the FP64
   //! stage's predicate for a state of `shape` on `device`, the solve in
@@ -158,6 +155,7 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   torch::Tensor _fp64_fallbacks;
   torch::Tensor _status;  // [nc3, nc2] int32: the step's VicStatusBit
   mutable torch::Tensor _status_lut;  // [32] bool: status() per low-bit word
+  torch::Tensor _sin_theta;  // sqrt(1 - cos^2) of the cell angle (grid-fixed)
   torch::Tensor _stage_status;  // [nc3, nc2] the stage's, solve dtype (kernel)
   torch::Tensor _stage_failed;  // [nc3, nc2] bool: the FP64 stage's predicate
   //! the FP64 stage's scratch, swapped in for that stage (I-6)
@@ -176,17 +174,16 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   //! projection and the availability clamp, then the corrected potential
   //! energy's remainder g1 sigma^2 s[du - du0] beyond what the matrix booked;
   //! added to du[IPR] in that order
-  void book_remainder_(torch::Tensor du, int wsize, torch::Tensor const& mask,
-                       bool no_solid, bool radial_exact, double grav1,
-                       torch::Tensor const& rx_mass0,
-                       torch::Tensor const& rx_fluid, int nx1,
+  void book_remainder_(torch::Tensor du, int wsize, bool radial_exact,
+                       double grav1, torch::Tensor const& rx_mass0, int nx1,
                        torch::Tensor const& moved_total);
   //! I-4: the posts, the kept total and the amounts, after the stage's
   //! failure mask
   void post_(FluxRegister& reg, torch::Tensor const& du,
              torch::Tensor const& drop, torch::Tensor const& kdt,
              torch::Tensor const& ptan, torch::Tensor const& energy_solved,
-             torch::Tensor const& volume, torch::Tensor const& kept_before);
+             torch::Tensor const& volume, torch::Tensor const& kept_before,
+             torch::Tensor const& eb_flux);
 };
 TORCH_MODULE(ImplicitHydro);
 

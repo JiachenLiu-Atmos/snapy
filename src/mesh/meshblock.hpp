@@ -20,8 +20,8 @@
 
 // snap
 #include <snap/bc/bc_func.hpp>
-#include <snap/bc/internal_boundary.hpp>
 #include <snap/coord/coordinate.hpp>
+#include <snap/eb/geometry.hpp>
 #include <snap/eos/ef_status.hpp>
 #include <snap/hydro/hydro.hpp>
 #include <snap/layout/exchange.hpp>
@@ -98,13 +98,16 @@ struct MeshBlockOptionsImpl {
   ADD_ARG(std::string, basename) = "";
   ADD_ARG(std::string, output_dir) = ".";
   ADD_ARG(std::vector<OutputOptions>, outputs);
+  //! depth of the process's output queue (one queue for all its streams);
+  //! 0 keeps the synchronous writer. Read at the block level, not per output
+  //! entry, because the queue is shared by every stream of the process.
+  ADD_ARG(int, output_queue_depth) = 0;
 
   //! submodule options
   ADD_ARG(harp::IntegratorOptions, intg) = nullptr;
   ADD_ARG(CoordinateOptions, coord) = nullptr;
   ADD_ARG(HydroOptions, hydro) = nullptr;
   ADD_ARG(ScalarOptions, scalar) = nullptr;
-  ADD_ARG(InternalBoundaryOptions, ib) = nullptr;
 
   //! boundary functions
   ADD_ARG(std::vector<bcfunc_t>, bfuncs);
@@ -139,6 +142,8 @@ struct PartOptions {
 
 class StageExecutor;
 class ChemistrySource;
+class EmbeddedBoundaryUpdate;
+struct EBGravity;
 struct SeamRotationCache;
 
 class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
@@ -184,7 +189,29 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! submodules
   harp::Integrator pintg = nullptr;
   Coordinate pcoord = nullptr;
-  InternalBoundary pib = nullptr;
+  void set_embedded_boundary(EBGeometry const& geometry);
+  //! the geometry the dynamics uses; null without geometry or while an
+  //! all-regular cubed-sphere geometry is suspended
+  EBGeometry const* eb_geometry() const { return _eb.get(); }
+  //! counts the geometry installs and suspensions on this block. With the
+  //! pointer it keys caches derived from the geometry: a replaced geometry
+  //! can be freed and its address reused by the next one
+  uint64_t eb_generation() const { return _eb_generation; }
+  //! geometry installed on this block, active or suspended
+  bool has_embedded_boundary() const { return _eb || _eb_regular; }
+  //! true if the installed cubed-sphere geometry cuts or covers a cell or a
+  //! face of this block, ghosts included
+  bool sphere_eb_cuts_cells() const;
+  //! a cubed-sphere geometry with no cut or covered cell on any panel takes
+  //! the regular gnomonic discretization: Mesh::initialize keeps the geometry
+  //! (restart, device moves) but the dynamics run without it
+  void suspend_regular_embedded_boundary();
+  //! Flat indices into the full block tensor, owned fluid cells only.
+  torch::Tensor const& eb_fluid_indices() const { return _eb_fluid_indices; }
+  void prepare_embedded_boundary();
+  const EBGravity* eb_gravity() const;
+  void write_eb_restart(Variables& data) const;
+  void read_eb_restart(Variables const& data);
   Hydro phydro = nullptr;
   Scalar pscalar = nullptr;
 
@@ -248,6 +275,15 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   void stage_advance(Variables& vars, StepDt dt, int stage);
   void stage_forcing(Variables& vars, StepDt dt, int stage);
   void stage_combine(Variables& vars, StepDt dt, int stage);
+  //! the FP32 RK combine of the perturbation form without the fused kernel
+  //! (CPU, or the kernel's guards failing): the delta form
+  //! u0 + w1 (u1 - u0) + w2 du as u0.add(d, w1).add(du, w2), torch's
+  //! add-with-alpha rounding (CANOE-136); exact at rest. stage_combine takes
+  //! it for an FP32 state under dynamics.perturbation when w0 + w1 = 1
+  //! (every Shu-Osher stage); tests/test_rk_stage_eager.cpp calls it.
+  static void rk_stage_delta(torch::Tensor const& initial, torch::Tensor& state,
+                             torch::Tensor const& tendency, double w1,
+                             double w2);
   void stage_saturation(Variables& vars, StepDt dt, int stage);
   void stage_chemistry(Variables& vars, StepDt dt, int stage);
   void stage_boundaries(Variables& vars, StepDt dt, int stage);
@@ -270,6 +306,12 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! a Mesh hands its blocks its executor; this block is its index-th block
   void use_executor(std::shared_ptr<StageExecutor> executor, int index);
 
+  //! dynamics.perturbation (CANOE-77): build the static column into
+  //! hydro.ref and the reference u0 from it
+  void build_reference_column(torch::Tensor const& hydro_w);
+  //! fill kintera's per-reference cache with the rows and energy a stage
+  //! passes (outside capture); refuses an unequilibrated reference
+  void prime_reference_increment();
   //! build the anomaly reference (hydro.ref) from the initial hydro_w;
   //! called by finalize_initialization and by a restart without one
   void build_hydro_reference(Variables& vars);
@@ -343,11 +385,23 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   double _init_from_restart(Variables& vars, std::string fname);
 
  private:
+  std::shared_ptr<EBGeometry> _eb;
+  uint64_t _eb_generation = 0;
+  //! an installed all-regular cubed-sphere geometry while suspended
+  std::shared_ptr<EBGeometry> _eb_regular;
+  torch::Tensor _eb_fluid_indices, _eb_neutral_w, _eb_neutral_u;
+  mutable std::shared_ptr<EmbeddedBoundaryUpdate> _eb_update;
+  //! stage: the stage-input hydro state; the moist redistribution reference
+  //! takes its vapor mass fractions (default: hydro itself)
+  torch::Tensor redistribute(torch::Tensor hydro, torch::Tensor scalar,
+                             torch::Tensor stage = {});
+  void _reinstall_embedded_boundary();
+
   void _reset_policy(torch::Device device);
   //! one communication round; `exchange` splits a subdivided cubed-sphere
   //! sync into two of these
   void _exchange_once(Variables& vars, SyncOptions const& opts) const;
-  //! exchange vars[hydro] as `type`, then vars[scalar] as kScalar
+  //! Exchange hydro and passive scalars together, rotating only hydro.
   void exchange_state(Variables& vars, char const* hydro, int type,
                       char const* scalar);
 
@@ -398,6 +452,10 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
 };
 
 TORCH_MODULE(MeshBlock);
+
+//! dynamics.perturbation's phase write-back: rows += inc where inc != 0
+//! (a -0.0 increment is zero, a NaN one is written)
+void apply_phase_increments_(torch::Tensor rows, torch::Tensor const& inc);
 }  // namespace snap
 
 #undef ADD_ARG

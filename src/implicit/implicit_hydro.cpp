@@ -10,12 +10,14 @@
 #include <snap/snap.h>
 
 #include <snap/coord/coord_utils.hpp>
+#include <snap/eb/gravity.hpp>
 #include <snap/hydro/gravity_work_radial.hpp>
 #include <snap/hydro/hydro.hpp>
 #include <snap/input/check_keys.hpp>
 #include <snap/mesh/meshblock.hpp>
 #include <snap/utils/log.hpp>
 
+#include "eb_wall.hpp"
 #include "implicit_dispatch.hpp"
 #include "implicit_hydro.hpp"
 
@@ -126,6 +128,7 @@ void ImplicitHydroImpl::reset() {
               "0 in YAML, for no implicit correction");
   _fp64_fallbacks =
       register_buffer("fp64_fallbacks", torch::zeros({}, torch::kInt64));
+  build_grid_constants();
   _a = register_buffer("a", torch::empty({0}, torch::kFloat64));
   _b = register_buffer("b", torch::empty({0}, torch::kFloat64));
   _c = register_buffer("c", torch::empty({0}, torch::kFloat64));
@@ -242,6 +245,13 @@ torch::Tensor ImplicitHydroImpl::status() const {
   return _status_lut.index_select(0, word).any();
 }
 
+// fixed for the grid; called by reset() and after MeshBlock::to (device/dtype)
+void ImplicitHydroImpl::build_grid_constants() {
+  // the cell angle's sine sqrt(1 - cos^2); not a buffer (the FP64 boundary)
+  if (auto pc = phydro->pmb->pcoord)
+    _sin_theta = torch::sqrt(1.0 - pc->cosine_cell_kj * pc->cosine_cell_kj);
+}
+
 void ImplicitHydroImpl::reset_status() {
   if (_status.defined()) _status.zero_();
   if (_stage_failed.defined()) _stage_failed.zero_();
@@ -295,20 +305,20 @@ void ImplicitHydroImpl::report_failure(std::ostream& os) const {
 
 torch::Tensor ImplicitHydroImpl::forward(torch::Tensor du, torch::Tensor w,
                                          torch::Tensor gamma, double dt) {
-  return forward_masked(du, w, gamma, StepDt(dt), torch::Tensor());
+  return forward_stage(du, w, gamma, dt);
 }
 
-torch::Tensor ImplicitHydroImpl::forward_masked(
+torch::Tensor ImplicitHydroImpl::forward_stage(
     torch::Tensor du, torch::Tensor w, torch::Tensor gamma, StepDt dt,
-    torch::Tensor solid, FluxRegister* reg, StepDt post_dt,
-    torch::Tensor const& retry) {
-  TORCH_CHECK(phydro->options->grav(),
+    FluxRegister* reg, StepDt post_dt, torch::Tensor const& retry) {
+  auto eb = phydro->pmb->eb_geometry();
+  TORCH_CHECK(eb || phydro->options->grav(),
               "[ImplicitHydro] forcing does not have const-gravity");
 
   auto pcoord = phydro->pmb->pcoord;
   auto interior = phydro->pmb->part({0, 0, 0}, PartOptions().exterior(false));
   auto cos_theta = pcoord->cosine_cell_kj;
-  auto sin_theta = torch::sqrt(1.0 - cos_theta * cos_theta);
+  auto sin_theta = _sin_theta;
 
   /*if (torch::isnan(du.index(interior)).any().item<bool>()) {
     TORCH_CHECK(false, "[ImplicitHydro] NaN encountered before implicit solve");
@@ -356,16 +366,21 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
   pcoord->prim2local1_(du);
 
   // the geometry below depends on the grid only
-  bool no_solid = !solid.defined();
-  _gw.update(*pcoord, w, gamma, phydro->options->grav()->grav1());
-  auto mask =
-      solid.defined() ? solid.to(w.options()).contiguous() : _gw.mask0();
+  auto grav1 = phydro->options->grav() ? phydro->options->grav()->grav1() : 0.;
+  _gw.update(*pcoord, w, gamma, grav1, eb != nullptr);
 
   auto area = _gw.area();
   auto volume = _gw.volume();
   int nc1 = w.size(-1);
 
   //// -------- Solve block-tridiagonal matrix --------- ////
+  auto eg = eb && grav1 != 0. ? phydro->pmb->eb_gravity() : nullptr;
+  auto face_lo = _gw.face_lo(), face_hi = _gw.face_hi();
+  if (eg) {
+    // Share the explicit face-to-fluid-centroid work; VIC averages two traces.
+    face_lo = (-.5 / grav1 * eg->work_low[0]).unsqueeze(0).contiguous();
+    face_hi = (.5 / grav1 * eg->work_high[0]).unsqueeze(0).contiguous();
+  }
   // one config for the solve iterators; Woodbury appends its z0, z1
   auto vic_config = [&]() {
     at::TensorIteratorConfig cfg;
@@ -383,9 +398,8 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
         .add_input(_b)
         .add_input(_c)
         .add_input(_delta)
-        .add_owned_input(mask.unsqueeze(0).index(interior))
-        .add_owned_input(_gw.face_lo().index(interior))
-        .add_owned_input(_gw.face_hi().index(interior))
+        .add_owned_input(face_lo.index(interior))
+        .add_owned_input(face_hi.index(interior))
         .add_owned_input(per_column(status_in));  // written per column
     return cfg;
   };
@@ -394,7 +408,7 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
   // Linearize the FULL gravity: du always carries it (body force + rho_grav
   // sum to grav1); scaling by non_hydrostatic() drops the gravity coupling
   // and destabilizes the solve at dt >> dt_acoustic whenever nh < 1.
-  auto grav1 = phydro->options->grav()->grav1();
+
   // the energy row books the metric-weighted face work, always (V3 I-8: no
   // kVicFaceWork switch; with grav1 = 0 its rows add zeros)
 
@@ -407,15 +421,15 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
   // tridiagonal part in the blocks and the two wall third points by Woodbury
   // (below), coupled to the solved minus the explicit density change; the
   // post-solve term books the rest, so the total stays g1 sigma^2 s[du - du0].
-  bool radial_exact = phydro->radial_exact_work();
+  bool radial_exact = !eg && phydro->radial_exact_work();
   auto in3 =
       phydro->pmb->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
   int nx1 = pcoord->options->nx1();
-  torch::Tensor rx_lo, rx_mid, rx_hi, rx_t0, rx_t1, rx_fluid, rx_mass0;
+  torch::Tensor rx_lo, rx_mid, rx_hi, rx_t0, rx_t1, rx_mass0;
   // the full corrected-PE operator: tridiagonal part plus the two wall
   // third points of the exact 3-point slope (no lumping)
   auto rx_tri = [&](torch::Tensor const& q) {  // q: [nx3, nx2, nx1]
-    return _gw.apply_rows(q, no_solid ? torch::Tensor() : rx_fluid, nx1);
+    return _gw.apply_rows(q, nx1);
   };
   auto couple_radial_exact = [&]() {
     if (!radial_exact || nx1 < 3) return;
@@ -435,22 +449,15 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
     rx_hi = _gw.k_hi();
     rx_t0 = _gw.k_t0();
     rx_t1 = _gw.k_t1();
-    if (!no_solid) rx_fluid = (mask.index(in3) == 0).to(w.options());
     // row IPR, column 0 (the total mass) of each cell's blocks; Eigen stores
     // them column-major
     int nx2 = pcoord->options->nx2(), nx3 = pcoord->options->nx3();
     auto entry = [&](torch::Tensor const& t) {
       return t.view({nx3, nx2, nx1, m, m}).select(-2, 0).select(-1, m - 1);
     };
-    if (no_solid) {  // 1 * x == x
-      entry(_a).sub_(dt.divide(rx_mid));
-      entry(_b).sub_(dt.divide(rx_lo));
-      entry(_c).sub_(dt.divide(rx_hi));
-    } else {
-      entry(_a).sub_(dt.divide(rx_fluid * rx_mid));
-      entry(_b).sub_(dt.divide(rx_fluid * rx_lo));
-      entry(_c).sub_(dt.divide(rx_fluid * rx_hi));
-    }
+    entry(_a).sub_(dt.divide(rx_mid));
+    entry(_b).sub_(dt.divide(rx_lo));
+    entry(_c).sub_(dt.divide(rx_hi));
     rx_mass0 = _du0[IDN].index(in3).clone();
     if (du.size(0) > ICY)
       rx_mass0 += _du0.narrow(0, ICY, du.size(0) - ICY).sum(0).index(in3);
@@ -478,6 +485,54 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
     return prm;
   };
   at::native::vic_stage(du.device().type(), iter, stage(VicStage::assemble, 0));
+  torch::Tensor grad, wall_vector, explicit_tangent, lower_pressure, wall_rate;
+  int m = options->size();
+  auto cellshape = std::vector<int64_t>{
+      pcoord->options->nx3(), pcoord->options->nx2(), pcoord->options->nx1()};
+  auto vectors = [&](torch::Tensor t) {
+    auto shape = cellshape;
+    shape.push_back(m);
+    return t.view(shape).movedim(-1, 0);
+  };
+  if (eb) {
+    auto wall = phydro->eb_wall_state().to(w.options());
+    auto area = eb->wall_area_vector.to(w.options());
+    auto norm = area.square().sum(0).sqrt();
+    auto normal = area / torch::where(norm > 0., norm, 1.);
+    auto gw = phydro->peos->compute("W->A", {wall});
+    grad = wall_pressure_gradient(wall, w, normal, gw, gamma,
+                                  phydro->priemann->kind == RiemannKind::hllc)
+               .index(interior);
+    auto vol = volume.index(in3);
+    wall_vector = area.index(interior);
+    auto av = wall_vector / torch::where(vol > 0., vol, 1.);
+    if (m == 3) {
+      // Eliminate the two transverse wall impulses from the local pressure
+      // equation: dm_t = v_t drho + q_t - dt (A_t/V) dp_wall.
+      grad = grad /
+             (1. + dt * (grad.narrow(0, IVY, 2) * av.narrow(0, 1, 2)).sum(0));
+    }
+    auto shape = cellshape;
+    shape.insert(shape.end(), {m, m});
+    auto matrix =
+        _a.view(shape);  // Eigen columns are contiguous blocks of rows.
+    auto tangential_v = w.narrow(0, IVY, 2).index(interior);
+    auto dr = du[IDN].index(in3).clone();
+    if (du.size(0) > ICY)
+      dr += du.narrow(0, ICY, du.size(0) - ICY).index(interior).sum(0);
+    explicit_tangent = du.narrow(0, IVY, 2).index(interior) - tangential_v * dr;
+    for (int row = 1; row < (m == 5 ? 4 : 2); ++row) {
+      for (int col = 0; col < m; ++col) {
+        auto gp = grad[m == 3 && col == 2 ? IPR : col];
+        if (m == 3 && col == 0)
+          gp = gp + (grad.narrow(0, IVY, 2) * tangential_v).sum(0);
+        matrix.select(-2, col).select(-1, row).add_(av[row - 1] * gp);
+      }
+      if (m == 3)
+        vectors(_delta)[row].add_(
+            av[row - 1] * (grad.narrow(0, IVY, 2) * explicit_tangent).sum(0));
+    }
+  }
   couple_radial_exact();
   // Woodbury: the wall third points (E row of cells 0 and n-1, mass column of
   // cells 2 and n-3) are a rank-2 update U V^T of the block-tridiagonal T:
@@ -491,25 +546,44 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
     // each column (V3 I-5), with its wall coefficients one value per column
     int nx2 = pcoord->options->nx2(), nx3 = pcoord->options->nx3();
     auto z0 = torch::empty_like(_delta), z1 = torch::empty_like(_delta);
-    auto one = torch::ones({}, w.options());
-    auto it =
-        vic_config()
-            .add_input(z0)
-            .add_input(z1)
-            .add_owned_input(per_column(rx_t0.expand({nx3, nx2})))
-            .add_owned_input(per_column(rx_t1.expand({nx3, nx2})))
-            .add_owned_input(per_column(no_solid ? one.expand({nx3, nx2})
-                                                 : rx_fluid.select(-1, 0)))
-            .add_owned_input(per_column(no_solid
-                                            ? one.expand({nx3, nx2})
-                                            : rx_fluid.select(-1, nx1 - 1)))
-            .build();
+    auto it = vic_config()
+                  .add_input(z0)
+                  .add_input(z1)
+                  .add_owned_input(per_column(rx_t0.expand({nx3, nx2})))
+                  .add_owned_input(per_column(rx_t1.expand({nx3, nx2})))
+                  .build();
     at::native::vic_stage(du.device().type(), it,
                           stage(VicStage::solve, 0, /*woodbury=*/true));
   }
 
+  if (eb) {
+    auto raw = vectors(_delta);
+    auto delta =
+        m == 5 ? raw
+               : torch::cat({raw.narrow(0, 0, 2),
+                             explicit_tangent +
+                                 w.narrow(0, IVY, 2).index(interior) * raw[0],
+                             raw.narrow(0, 2, 1)});
+    // Pressure flux *increment* through the facet. The explicit solver
+    // already posted the wall flux of the current state.
+    wall_rate = wall_vector * (grad * delta).sum(0);
+    if (m == 3) {
+      auto vol = volume.index(in3);
+      delta.narrow(0, IVY, 2).sub_(dt * wall_rate.narrow(0, 1, 2) /
+                                   torch::where(vol > 0., vol, 1.));
+    }
+    lower_pressure = reflecting_lower_pressure_increment(
+        w.index(interior).select(-1, 0), gamma.index(in3).select(-1, 0),
+        delta.select(-1, 0));
+  }
   at::native::vic_stage(du.device().type(), iter,
                         stage(VicStage::redistribute, 0));
+
+  if (eb && m == 3) {
+    auto vol = volume.index(in3);
+    du.narrow(0, IVY, 2).index(interior).sub_(dt * wall_rate.narrow(0, 1, 2) /
+                                              torch::where(vol > 0., vol, 1.));
+  }
 
   // V3 I-4: the face transfers go to the register. A face i of total(1) is
   // the face below cell i, as MASS(IVX+dir, i); the posts are M_f / (A_f dt)
@@ -520,8 +594,9 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
   bool partial = options->matrix() == VicMatrix::partial;
   torch::Tensor kdt, ptan;
   if (post) {
-    kdt = post_dt *
-          pcoord->face_area1().narrow(-1, 0, nc1).to(_mass_corr.options());
+    kdt = pcoord->face_area1().narrow(-1, 0, nc1).to(_mass_corr.options()) *
+          post_dt;
+    if (eb) kdt = torch::where(kdt > 0., kdt, 1.);
     // partial matrix: the donor-cell tangential transfers of
     // vic_tangential_momentum_column, q w_t(donor), in the local frame
     if (partial) {
@@ -548,8 +623,9 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
         reg->kept(1, "vic.mass_total")[IDN].to(_mass_corr.options()) * kdt;
     energy_solved = du[IPR].clone();  // vic.cell: without the remainder
   }
-  book_remainder_(du, w.size(0), mask, no_solid, radial_exact, grav1, rx_mass0,
-                  rx_fluid, nx1, moved_total);
+  if (!eb || grav1 != 0.)
+    book_remainder_(du, w.size(0), radial_exact, grav1, rx_mass0, nx1,
+                    moved_total);
 
   _corr.copy_(du);
   _corr.sub_(_du0);
@@ -561,7 +637,8 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
   auto bad = [&](torch::Tensor const& t) {
     return torch::isfinite(t.index(interior)).logical_not().any(0).any(-1);
   };
-  auto result_bad = bad(du) | bad(_mass_corr) | bad(_corr);
+  // _corr = du - _du0 in one dtype: a nonfinite du makes _corr nonfinite
+  auto result_bad = bad(_mass_corr) | bad(_corr);
   status_in.copy_(torch::where(
       result_bad,
       (status_in.to(torch::kInt32) | kVicResultNonfinite).to(w.options()),
@@ -617,18 +694,70 @@ torch::Tensor ImplicitHydroImpl::forward_masked(
     _status.bitwise_or_(sbits);
     _stage_failed.copy_(failed);
   }
-  if (post)
-    post_(*reg, du, drop3, kdt, ptan, energy_solved, volume, kept_before);
+  if (post) {
+    torch::Tensor eb_flux;
+    if (eb) {
+      // Recover the face-integrated transfers from the solved momentum and
+      // energy balances. Each run begins with zero flux at a closed aperture.
+      auto ok_col = (~drop)
+                        .slice(0, pcoord->kl(), pcoord->ku() + 1)
+                        .slice(1, pcoord->jl(), pcoord->ju() + 1);
+      wall_rate = torch::where(ok_col.unsqueeze(-1), wall_rate, 0.);
+      for (int d = 0; d < 3; ++d)
+        if (reg->total(d + 1).defined())
+          reg->post_wall_pressure(
+              d + 1, wall_rate[d].sum() * (dt.value() / post_dt.value()));
+      auto change = _corr.narrow(0, IVX, 4).index(interior).clone();
+      change[3].add_(phydro->peos->internal_energy_offset(_corr).index(in3));
+      auto transfer = -change * volume.index(in3);
+      transfer.narrow(0, 0, 3).sub_(dt * wall_rate);
+      if (eg) {
+        // Remove body sources when inferring the flux from the cell increment.
+        auto vol = volume.index(in3);
+        auto delta_rho =
+            torch::where(ok_col.unsqueeze(-1), vectors(_delta)[0], 0.);
+        transfer[0].add_(dt * delta_rho * grav1 * vol);
+        auto z = eb->cell_centroid[0].index(in3);
+        int is = pcoord->il(), ie = pcoord->iu() + 1;
+        auto moved = moved_total.slice(0, pcoord->kl(), pcoord->ku() + 1)
+                         .slice(1, pcoord->jl(), pcoord->ju() + 1);
+        auto lo = grav1 * (z - pcoord->x1f.slice(0, is, ie));
+        auto hi = grav1 * (pcoord->x1f.slice(0, is + 1, ie + 1) - z);
+        transfer[3].add_(lo * moved.slice(-1, is, ie) +
+                         hi * moved.slice(-1, is + 1, ie + 1));
+      }
+      auto face = area.slice(0, pcoord->kl(), pcoord->ku() + 1)
+                      .slice(1, pcoord->jl(), pcoord->ju() + 1)
+                      .narrow(-1, pcoord->il(), nx1 + 1);
+      auto base = torch::zeros_like(transfer.select(-1, 0));
+      base[0].copy_(torch::where(ok_col, lower_pressure, 0.) *
+                    face.select(-1, 0) * dt);
+      auto prefix = torch::cat(
+          {base.unsqueeze(-1), base.unsqueeze(-1) + transfer.cumsum(-1)}, -1);
+      auto fi = torch::arange(nx1 + 1, face.options().dtype(torch::kLong));
+      auto closed = face == 0.;
+      auto last = std::get<0>(torch::cummax(torch::where(closed, fi, -1), -1));
+      auto anchor =
+          prefix.gather(-1, last.clamp_min(0).unsqueeze(0).expand_as(prefix));
+      prefix = torch::where(last >= 0, prefix - anchor, prefix);
+      eb_flux = torch::zeros_like(du.narrow(0, IVX, 4));
+      auto flux = prefix / torch::where(face > 0., face * post_dt, 1.);
+      eb_flux.slice(1, pcoord->kl(), pcoord->ku() + 1)
+          .slice(2, pcoord->jl(), pcoord->ju() + 1)
+          .narrow(-1, pcoord->il(), nx1 + 1)
+          .copy_(flux);
+    }
+    post_(*reg, du, drop3, kdt, ptan, energy_solved, volume, kept_before,
+          eb_flux);
+  }
   return _corr;
 }
 
-void ImplicitHydroImpl::post_(FluxRegister& reg, torch::Tensor const& du,
-                              torch::Tensor const& drop,
-                              torch::Tensor const& kdt,
-                              torch::Tensor const& ptan,
-                              torch::Tensor const& energy_solved,
-                              torch::Tensor const& volume,
-                              torch::Tensor const& kept_before) {
+void ImplicitHydroImpl::post_(
+    FluxRegister& reg, torch::Tensor const& du, torch::Tensor const& drop,
+    torch::Tensor const& kdt, torch::Tensor const& ptan,
+    torch::Tensor const& energy_solved, torch::Tensor const& volume,
+    torch::Tensor const& kept_before, torch::Tensor const& eb_flux) {
   auto pcoord = phydro->pmb->pcoord;
   int is = pcoord->il(), ie = pcoord->iu() + 1;
   int ny = du.size(0) - ICY;
@@ -651,7 +780,18 @@ void ImplicitHydroImpl::post_(FluxRegister& reg, torch::Tensor const& du,
     auto q = torch::zeros_like(_mass_corr.narrow(0, ICY, ny));
     if (ie - is > 1) {
       auto s = (_mass_corr.narrow(0, ICY, ny) * volume).slice(-1, is, ie - 1);
-      q.slice(-1, is + 1, ie) = -s.cumsum(-1);
+      auto prefix = -s.cumsum(-1);
+      if (eb_flux.defined()) {
+        // Each closed aperture starts a fresh mass balance for each species.
+        auto closed = pcoord->face_area1().slice(-1, is + 1, ie).eq(0.);
+        auto i =
+            torch::arange(ie - is - 1, closed.options().dtype(torch::kLong));
+        auto last = std::get<0>(torch::cummax(torch::where(closed, i, -1), -1));
+        auto base =
+            prefix.gather(-1, last.clamp_min(0).unsqueeze(0).expand_as(prefix));
+        prefix = torch::where(last >= 0, prefix - base, prefix);
+      }
+      q.slice(-1, is + 1, ie).copy_(prefix);
     }
     std::vector<int> rows(ny);
     for (int n = 0; n < ny; ++n) rows[n] = ICY + n;
@@ -659,7 +799,11 @@ void ImplicitHydroImpl::post_(FluxRegister& reg, torch::Tensor const& du,
   }
   // tangential momenta, in the explicit x1 flux's global components
   torch::Tensor pt;
-  if (ptan.defined()) {  // partial matrix: donor transfers, local frame
+  if (eb_flux.defined()) {
+    pt = eb_flux.narrow(0, 1, 2) * kdt;
+    reg.add(1, "vic.normal_energy", {IVX, IPR},
+            torch::stack({eb_flux[0], eb_flux[3]}));
+  } else if (ptan.defined()) {  // partial matrix: donor transfers, local frame
     auto tmp = torch::zeros_like(du);
     tmp.narrow(0, IVY, 2).copy_(ok(ptan));
     pcoord->flux2global1_(tmp);
@@ -687,7 +831,8 @@ void ImplicitHydroImpl::post_(FluxRegister& reg, torch::Tensor const& du,
   cell[IVX] = du[IVX] - _du0[IVX];
   cell[IPR] = ok(energy_solved - _du0[IPR]);
   if (!ptan.defined()) cell.narrow(0, IVY, 2) = _corr.narrow(0, IVY, 2);
-  reg.cell_amount("vic.cell", in(cell * volume), w2, AmountKind::cell_source);
+  if (!eb_flux.defined())
+    reg.cell_amount("vic.cell", in(cell * volume), w2, AmountKind::cell_source);
   // V div(moved - requested) of the total mass, on row IDN
   auto d = _mass_corr[IVZ] - _mass_corr[IVX];
   auto clamped = torch::zeros({nvar}, du.options());
@@ -710,10 +855,10 @@ std::shared_ptr<ImplicitHydroImpl> ImplicitHydroImpl::create(
   return p->register_module(name, ImplicitHydro(opts, p));
 }
 
-void ImplicitHydroImpl::book_remainder_(
-    torch::Tensor du, int wsize, torch::Tensor const& mask, bool no_solid,
-    bool radial_exact, double grav1, torch::Tensor const& rx_mass0,
-    torch::Tensor const& rx_fluid, int nx1, torch::Tensor const& moved_total) {
+void ImplicitHydroImpl::book_remainder_(torch::Tensor du, int wsize,
+                                        bool radial_exact, double grav1,
+                                        torch::Tensor const& rx_mass0, int nx1,
+                                        torch::Tensor const& moved_total) {
   auto pcoord = phydro->pmb->pcoord;
   // du[IPR] is a scalar row: the frame de-projection before this call
   // (flux2global1_) leaves it as it was, so the order of the two terms below
@@ -726,6 +871,8 @@ void ImplicitHydroImpl::book_remainder_(
     auto in3 =
         phydro->pmb->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
     auto volume = _gw.volume().index(in3);  // cached
+    auto eb = phydro->pmb->eb_geometry();
+    if (eb) volume = torch::where(volume > 0., volume, 1.);
     auto requested = _mass_corr[IVX];
     auto moved = moved_total - requested;
     auto projected =
@@ -740,20 +887,22 @@ void ImplicitHydroImpl::book_remainder_(
     auto explicit_mass = _du0[IDN].clone();
     if (wsize > ICY) explicit_mass += _du0.narrow(0, ICY, wsize - ICY).sum(0);
     auto phi = _gw.phi();  // cached grid-only potentials
+    if (eb) phi = phydro->pmb->eb_gravity()->phi.index(in3);
     auto projection_work =
         phi * (raw_mass - explicit_mass.index(in3) - projected);
     auto dp_lo = _gw.dp_lo();
     auto dp_hi = _gw.dp_hi();
+    if (eb) {
+      auto z = eb->cell_centroid[0].slice(-1, is, ie);
+      dp_lo = -grav1 * (pcoord->x1f.slice(0, is, ie) - z);
+      dp_hi = -grav1 * (pcoord->x1f.slice(0, is + 1, ie + 1) - z);
+    }
     auto clamp_work = -(dp_hi * moved.slice(-1, is + 1, ie + 1) -
                         dp_lo * moved.slice(-1, is, ie))
                            .slice(-2, pcoord->jl(), pcoord->ju() + 1)
                            .slice(-3, pcoord->kl(), pcoord->ku() + 1) /
                       volume;
-    if (no_solid)  // where(true, x, 0) == x
-      du[IPR].index(in3).add_(projection_work + clamp_work);
-    else
-      du[IPR].index(in3).add_(
-          torch::where(mask.index(in3) == 0, projection_work + clamp_work, 0.));
+    du[IPR].index(in3).add_(projection_work + clamp_work);
   }
 
   // the matrix books the face form for the
@@ -779,15 +928,9 @@ void ImplicitHydroImpl::book_remainder_(
       auto raw = _delta.view({nx3, nx2, nx1, options->size()}).select(-1, 0);
       work.slice(-2, pcoord->jl(), pcoord->ju() + 1)
           .slice(-3, pcoord->kl(), pcoord->ku() + 1)
-          .sub_(_gw.apply_rows(raw - rx_mass0,
-                               no_solid ? torch::Tensor() : rx_fluid, nx1));
+          .sub_(_gw.apply_rows(raw - rx_mass0, nx1));
     }
-    // solid cells get none: their slope stencil reads fluid neighbours
-    if (no_solid)
-      du[IPR].slice(-1, is, ie) += work;
-    else
-      du[IPR].slice(-1, is, ie) +=
-          torch::where(mask.slice(-1, is, ie) == 0, work, 0.);
+    du[IPR].slice(-1, is, ie) += work;
   }
 }
 

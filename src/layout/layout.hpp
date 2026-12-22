@@ -64,16 +64,27 @@ struct LayoutOptionsImpl {
 
   LayoutOptionsImpl();
 
+ private:
+  // For two groups of three whole faces, exchanging 2 and 3 makes each
+  // group meet at a cube vertex. The same swap maps process-major slots
+  // to global block ranks and back. Physical face IDs never change.
+  int placement_rank(int rank) const {
+    if (!groups_adjacent_faces()) return rank;
+    return rank == 2 ? 3 : rank == 3 ? 2 : rank;
+  }
+
+ public:
   int owner_process_rank(int block_rank) const {
-    return block_rank / std::max(1, blocks_per_process());
+    return placement_rank(block_rank) / std::max(1, blocks_per_process());
   }
 
   int local_block_index(int block_rank) const {
-    return block_rank % std::max(1, blocks_per_process());
+    return placement_rank(block_rank) % std::max(1, blocks_per_process());
   }
 
   int global_block_rank(int proc_rank, int local_block) const {
-    return proc_rank * std::max(1, blocks_per_process()) + local_block;
+    return placement_rank(proc_rank * std::max(1, blocks_per_process()) +
+                          local_block);
   }
 
   int process_root_rank() const { return owner_process_rank(root_rank()); }
@@ -91,6 +102,16 @@ struct LayoutOptionsImpl {
 
   //! whether this is the six-panel cubed-sphere layout
   bool is_cubed_sphere() const { return type() == "cubed-sphere"; }
+
+  bool whole_panels() const {
+    return px() == 1 && py() == 1 && pz() == 1 && is_cubed_sphere();
+  }
+
+  //! Each process owns three mutually adjacent faces on a two-way split.
+  bool groups_adjacent_faces() const {
+    return process_world_size() == 2 && blocks_per_process() == 3 &&
+           whole_panels();
+  }
 
   //! periodicity in X
   ADD_ARG(bool, periodic_x) = false;
@@ -212,6 +233,11 @@ class LayoutImpl {
   }
   bool has_process_group() const {
     return comm != nullptr && comm->initialized();
+  }
+
+  // An unsplit panel has no x1 relay or intra-panel halo dependency.
+  bool has_distributed_panels() const {
+    return has_process_group() && options->whole_panels();
   }
 
   virtual ~LayoutImpl();

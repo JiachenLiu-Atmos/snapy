@@ -4,6 +4,40 @@
 
 enable_testing()
 
+add_executable(test_acoustic_filter test_acoustic_filter.cpp)
+target_include_directories(test_acoustic_filter PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})
+foreach(case jacobian conservation cloud_edge tracer_pair cosine panel_regions)
+  add_test(NAME test_acoustic_filter_${case} COMMAND test_acoustic_filter --case ${case})
+endforeach()
+# The mesh executable defaults to the partition comparison.
+setup_test(test_acoustic_mesh)
+set(acoustic_mesh_tests test_acoustic_mesh.${buildl})
+foreach(case conservation seam bypass_3d horizontal_vic)
+  add_test(NAME test_acoustic_mesh_${case}.${buildl}
+    COMMAND test_acoustic_mesh.${buildl} --case ${case})
+  list(APPEND acoustic_mesh_tests test_acoustic_mesh_${case}.${buildl})
+endforeach()
+foreach(case partition seam)
+  add_test(NAME test_acoustic_mesh_mp_${case}.${buildl}
+    COMMAND torchrun --standalone --no-python --nproc-per-node=2
+      $<TARGET_FILE:test_acoustic_mesh.${buildl}> --case ${case})
+  list(APPEND acoustic_mesh_tests test_acoustic_mesh_mp_${case}.${buildl})
+endforeach()
+set_tests_properties(${acoustic_mesh_tests}
+  PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
+  ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
+
+# The filter increment itself, not just the state it is added to, must be
+# bitwise equal on one rank and two ranks. One rank repeats its own run.
+setup_test(test_acoustic_filter_increment)
+add_test(NAME test_acoustic_filter_increment_mp.${buildl}
+  COMMAND torchrun --standalone --no-python --nproc-per-node=2
+    $<TARGET_FILE:test_acoustic_filter_increment.${buildl}>)
+set_tests_properties(test_acoustic_filter_increment.${buildl}
+  test_acoustic_filter_increment_mp.${buildl}
+  PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
+  ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
+
 setup_test(test_eos)
 # shallow water: the primitive limiter has no pressure or species row
 setup_test(test_shallow_water_limiter)
@@ -15,6 +49,10 @@ setup_test(test_eos_io_core)
 setup_test(test_aneos_metric)
 setup_test(test_split_reference)
 setup_test(test_precision_policy)
+# lane 2: the fused CUDA RK stage is pyharp bitwise in FP64, the delta form in FP32
+setup_test(test_rk_stage_dtypes)
+# lane 2: the eager FP32 delta combine without the fused kernel (CPU)
+setup_test(test_rk_stage_eager)
 # moist-mixture W->T returns a tensor the next call does not overwrite
 setup_test(test_moist_mixture_temp_alias)
 setup_test(test_fp32_typed_constants)
@@ -49,12 +87,32 @@ setup_test(test_backward_substitution)
 setup_test(test_lu_failure)
 setup_test(test_redo_causes)
 setup_test(test_scalar)
-setup_test(test_rectify)
-setup_test(test_flip_zero_count)
+setup_test(test_eb_geometry)
+setup_test(test_weighted_srd)
+setup_test(test_eb_transport)
+setup_test(test_eb_sphere_transport)
+setup_test(test_eb_sphere_rotation)
+add_test(NAME test_eb_sphere_decomp
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_eb_sphere_decomp.py
+                 $<TARGET_FILE:test_eb_sphere_transport.${buildl}>)
+set_tests_properties(test_eb_sphere_transport.${buildl} test_eb_sphere_decomp
+                     test_eb_sphere_rotation.${buildl}
+                     PROPERTIES LABELS "weighted-srd;cubed-sphere" TIMEOUT 150)
+setup_test(test_eb_vic)
+set_tests_properties(test_eb_vic.${buildl} PROPERTIES LABELS "weighted-srd;implicit")
+set_tests_properties(test_eb_geometry.${buildl} test_weighted_srd.${buildl}
+                     test_eb_transport.${buildl} PROPERTIES LABELS "weighted-srd")
 setup_test(test_cubed_sphere_exchange)
 setup_test(test_coordinate)
 # cubed-sphere seams
 setup_test(test_cubed_sphere_seams)
+setup_test(test_eb_sphere_slope)
+setup_test(test_eb_sphere_limiter)
+setup_test(test_eb_sphere_cfl_warning)
+set_tests_properties(test_eb_sphere_slope.${buildl}
+                     test_eb_sphere_limiter.${buildl}
+                     test_eb_sphere_cfl_warning.${buildl}
+                     PROPERTIES LABELS "weighted-srd;cubed-sphere" TIMEOUT 150)
 # the one panel rotation (V3 S step (1))
 setup_test(test_panel_rotation)
 setup_test(test_cp5_nghost)
@@ -119,6 +177,7 @@ set_tests_properties(test_yamlcpp_cstdint_patch PROPERTIES
 )
 
 setup_test(test_sedimentation_guards)
+setup_test(test_sedimentation_cutcell)
 setup_test(test_balance_column)
 setup_test(test_hydro_ref_x1)
 setup_test(test_uranus_cycle1_abort)
@@ -202,6 +261,35 @@ add_test(NAME test_budget_cuda.${buildl} COMMAND test_budget.${buildl})
 set_tests_properties(test_budget_cuda.${buildl} PROPERTIES
   ENVIRONMENT "SNAP_BUDGET_CUDA=1" SKIP_REGULAR_EXPRESSION "no CUDA")
 setup_test(test_user_output)
+# lane 1: one stream per output entry per process, and the key rules
+setup_test(test_output_stream)
+# lane 5 (adios2 output, CANOE-113): the SST engine, one test per promise, with
+# a C++ reader in a child process; and the device Put ordering guarded on a
+# CUDA build. The whole binary (setup_test) keeps its own label, so `-L adios2`
+# runs each case once, through the per-case entries below
+if(ADIOS2)
+  setup_test(test_adios2_sst)
+  set_tests_properties(test_adios2_sst.${buildl} PROPERTIES
+    LABELS "sst-all" TIMEOUT 600)
+  # one ctest per promise, so the CI summary shows each and none may skip; the
+  # device case exists only on a CUDA build (it would skip elsewhere)
+  set(sst_cases
+      writes_and_closes_without_a_reader
+      a_rendezvous_reader_from_engine_params_gets_every_step_bitwise
+      a_late_reader_joins_at_the_next_step_and_follows
+      a_slow_reader_drops_steps_and_never_stalls_the_writer
+      the_writer_finishes_when_the_reader_is_killed)
+  if(CUDAToolkit_FOUND)
+    list(APPEND sst_cases
+         a_device_field_from_a_torch_stream_reaches_the_store_bitwise)
+  endif()
+  foreach(case ${sst_cases})
+    add_test(NAME test_adios2_sst_${case}.${buildl}
+      COMMAND test_adios2_sst.${buildl} --gtest_filter=Adios2Sst.${case})
+    set_tests_properties(test_adios2_sst_${case}.${buildl} PROPERTIES
+      LABELS "adios2;output;sst" TIMEOUT 300)
+  endforeach()
+endif()
 setup_test(test_process_group)
 setup_test(test_diffusion)
 setup_test(test_diffusion_cubed_sphere)
@@ -238,6 +326,11 @@ setup_test(test_parentless_cloud)
 setup_test(test_fix_vapor_volume)
 setup_test(test_fix_vapor_deficit)
 setup_test(test_check_redo_vapor_deficit)
+# dynamics.perturbation: the static reference column (CANOE-77)
+setup_test(test_reference_column)
+# dynamics.perturbation lane 3: species departures, phase write-back, Gate 1
+setup_test(test_perturbation_moist)
+set_tests_properties(test_perturbation_moist.${buildl} PROPERTIES LABELS "hydro;perturbation")
 setup_test(test_flux_register)
 # V3 S4: the post-implicit apply after a source's post
 setup_test(test_prescribed_after_sources)
@@ -319,6 +412,7 @@ if(UCX_FOUND)  # the same two ranks on Gloo, which Linux (UCX) would not reach
 endif()
 
 if(UCX_FOUND)
+  setup_parallel_test(test_ucx_progress_default 2)
   add_test(
     NAME test_exchange_ucx
     COMMAND torchrun
@@ -366,6 +460,56 @@ set_tests_properties(test_radiating_boundary_python PROPERTIES
 )
 set_property(GLOBAL APPEND PROPERTY SNAPY_PYTHON_TESTS test_radiating_boundary_python)
 
+# lane 5 (adios2 output): the six-panel BP5 layout and the per-rank index files,
+# driven through the shallow_splash example and read back with the adios2
+# Python bindings (skips without ADIOS2, the example binary or the bindings)
+if(ADIOS2 AND BUILD_EXAMPLES)
+  add_test(
+    NAME test_adios2_faces_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_faces_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_faces_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;cubed-sphere"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+  # one stream per process holding several blocks (straka, two processes, two
+  # blocks each): both streams commit every step and the assembled field equals
+  # the combined netcdf file (skips without NETCDF, torchrun or the adios2 /
+  # netCDF4 bindings)
+  add_test(
+    NAME test_adios2_uneven_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_uneven_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_uneven_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+  # a slice that spans blocks (straka, four blocks in x2, two processes, an
+  # x2_slice with planes in three of them): every plane is written once at
+  # its place in the requested list, the missed block writes nothing, and the
+  # assembled field and x2 equal the combined netcdf (same skips)
+  add_test(
+    NAME test_adios2_slice_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_slice_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_slice_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+endif()
+
 # Every python ctest that imports snapy goes through this, so it is enrolled for
 # SNAPY_TEST_PYTHONPATH below; the raw add_test ones drive a built binary and import none.
 function(snapy_add_python_test name)
@@ -387,6 +531,16 @@ function(snapy_add_python_test name)
   set_property(GLOBAL APPEND PROPERTY SNAPY_PYTHON_TESTS ${name}_python)
 endfunction()
 
+snapy_add_python_test(test_eb_advection TIMEOUT 180 LABELS "python;weighted-srd")
+snapy_add_python_test(test_eb_moist TIMEOUT 120 LABELS "python;weighted-srd")
+snapy_add_python_test(test_eb_gravity TIMEOUT 120 LABELS "python;weighted-srd")
+# embedded gravity with ideal-moist and moist-mixture (zero vapor, moist rest, wall pressure)
+snapy_add_python_test(test_eb_moist_gravity TIMEOUT 300 LABELS "python;weighted-srd")
+snapy_add_python_test(test_eb_sedimentation TIMEOUT 300 LABELS "python;weighted-srd")
+snapy_add_python_test(test_eb_distributed TIMEOUT 120 LABELS "python;weighted-srd")
+# #405: flux-covariance with embedded gravity, paired with the corrected-PE
+# gravity work (install, pairing, conservation, seams)
+snapy_add_python_test(test_eb_flux_covariance TIMEOUT 600 LABELS "python;weighted-srd")
 snapy_add_python_test(test_mesh_exchange LABELS "python;exchange")
 snapy_add_python_test(test_cubed_sphere_vertical_velocity_exchange
                       LABELS "python;exchange;cubed-sphere;diagnostic")
@@ -490,6 +644,8 @@ snapy_add_python_test(test_outflow_stale_ghosts TIMEOUT 120
 snapy_add_python_test(test_tracer_dry_convention TIMEOUT 120 LABELS "python;scalar;implicit;forcing")
 snapy_add_python_test(test_mps_matches_cpu TIMEOUT 300 LABELS "python;mps")
 set_tests_properties(test_mps_matches_cpu_python PROPERTIES SKIP_RETURN_CODE 125)
+snapy_add_python_test(test_cpu_vic_dtype SCRIPT test_mps_matches_cpu.py
+  ARGS --cpu-vic TIMEOUT 120 LABELS "python;hydro;implicit")
 snapy_add_python_test(test_eos_species_registry TIMEOUT 120 LABELS "python;eos")
 snapy_add_python_test(test_stage_forcing_dry_tracer TIMEOUT 60 LABELS "python;forcing;scalar")
 snapy_add_python_test(test_forcing_species_clip TIMEOUT 120 LABELS "python;forcing;positivity")
@@ -538,6 +694,8 @@ snapy_add_python_test(test_graph_builtin_forcing TIMEOUT 900 LABELS "python;hydr
 snapy_add_python_test(test_graph_radial_dt TIMEOUT 300 LABELS "python;hydro;forcing")
 # the shipped dry Straka (ideal-gas, lmars; 1 and 2 blocks; no forcing) captures
 snapy_add_python_test(test_graph_capture_lifts TIMEOUT 600 LABELS "python;hydro")
+# the EOS limiter on a dry state and on ideal-moist species rows captures
+snapy_add_python_test(test_graph_eos_limiter_dry TIMEOUT 900 LABELS "python;hydro;eos")
 # integration.execution defaults to cuda-graph on a CUDA device, eager on CPU
 snapy_add_python_test(test_default_execution TIMEOUT 600 LABELS "python;hydro")
 set_tests_properties(test_default_execution_python PROPERTIES SKIP_RETURN_CODE 125)
@@ -546,6 +704,9 @@ snapy_add_python_test(test_graph_outflow_refused TIMEOUT 300 LABELS "python;hydr
 snapy_add_python_test(test_sk3_capture_moist TIMEOUT 600 LABELS "python;hydro;eos;fp32-science")
 # V3 C4: an implicit scheme captures; one capture per stage serves every dt
 snapy_add_python_test(test_graph_implicit_dt TIMEOUT 900 LABELS "python;hydro;implicit")
+# rk3s4 in the capture allow-list: four stages capture and replay at every dt,
+# strict, bitwise against eager, with the vertical implicit correction on
+snapy_add_python_test(test_graph_rk3s4_strict TIMEOUT 900 LABELS "python;hydro;implicit")
 # V3 C: the chemistry slot as an eager segment beside captured ones, and the
 # vertical implicit correction (with its predicated FP64 retry) under graph
 snapy_add_python_test(test_graph_chemistry_slot TIMEOUT 600 LABELS "python;hydro;eos")
@@ -574,7 +735,9 @@ set_tests_properties(
   test_graph_pool_recapture_python test_graph_user_forcing_python
   test_cubed_sphere_capture_python test_mesh_capture_moist_python
   test_graph_builtin_forcing_python test_graph_radial_dt_python test_graph_capture_lifts_python test_graph_outflow_refused_python
+  test_graph_eos_limiter_dry_python
   test_sk3_capture_moist_python test_graph_implicit_dt_python
+  test_graph_rk3s4_strict_python
   test_graph_chemistry_slot_python test_graph_mesh_chemistry_python
   test_graph_implicit_python test_graph_stretched_x1_python
   test_graph_positivity_meters_match_eager_python
@@ -592,9 +755,40 @@ snapy_add_python_test(test_fp32_compute_1000 SCRIPT test_fp32_compute.py
   ARGS --steps 1000 TIMEOUT 600 LABELS "python;hydro;fp32-acceptance")
 snapy_add_python_test(test_fp32_jupiter TIMEOUT 600 LABELS "python;hydro;fp32-acceptance")
 snapy_add_python_test(test_perturbation_flux_split TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
+# lane 2: an FP32 perturbation step performs no dtype conversion (CUDA probe)
+# lane 5: the key-on JW06 C24 state starts as balanced as the key-off one (t = 0 radial tendency)
+snapy_add_python_test(test_pert_jw06_balance TIMEOUT 600 LABELS "python;hydro;perturbation;lane5")
+snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
+# the probe needs a CUDA build and a visible device; without one it ends with
+# tests/cuda_build.py's SKIP_RETURN_CODE, which ctest then reports as skipped
+set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
+# lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
+snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
+snapy_add_python_test(test_perturbation_kinetics TIMEOUT 300 LABELS "python;hydro;perturbation;eos")
+# a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
+# each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
+snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240
+                      LABELS "python;mesh;perturbation;fp32-dynamics")
+# lane 2: at t = 0 the FP32 stored departures are within 1 ulp32 of the departure (CPU, and CUDA when built)
+snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro;perturbation;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
+foreach(case rest pulse coupled vic_precision)
+  snapy_add_python_test(test_acoustic_sphere_${case} SCRIPT test_acoustic_sphere.py
+    ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation")
+endforeach()
+snapy_add_python_test(test_acoustic_sphere_graph SCRIPT test_acoustic_sphere.py
+  ARGS --case graph TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
+set_tests_properties(test_acoustic_sphere_graph_python PROPERTIES SKIP_RETURN_CODE 125)
+snapy_add_python_test(test_pert_tracer_walls SCRIPT test_acoustic_coupling.py
+  ARGS --case tracer_walls TIMEOUT 120 LABELS "python;scalar;perturbation")
+snapy_add_python_test(test_acoustic_coupling TIMEOUT 300 LABELS "python;hydro;perturbation")
+# lane 5 (#436): the perturbation form on the cubed sphere, one case per promise
+foreach(case admission reference rest seam x1face cache gravity_work total_sources graph)
+  snapy_add_python_test(test_pert_sphere_${case} SCRIPT test_pert_sphere.py
+    ARGS --case ${case} TIMEOUT 900 LABELS "python;hydro;perturbation;lane5")
+endforeach()
 snapy_add_python_test(test_conversion_order TIMEOUT 600 LABELS "python;hydro")
 # conversion-order 4: fourth order in the two cells at a 1.5x x1 width jump
 snapy_add_python_test(test_conversion_width_jump TIMEOUT 300 LABELS "python;hydro")
@@ -837,6 +1031,27 @@ if (NOT APPLE)
       TIMEOUT 600
       LABELS "restart;examples"
     )
+
+    # a failed netCDF-C call in the netcdf writer stops the run (#429): a
+    # preloaded library makes one call fail (RTLD_NEXT, Linux only)
+    if(NETCDF)
+      add_library(netcdf_fault_inject MODULE netcdf_fault_inject.c)
+      target_link_libraries(netcdf_fault_inject PRIVATE ${CMAKE_DL_LIBS})
+      add_test(
+        NAME test_netcdf_return_codes
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_netcdf_return_codes.py
+                --build-dir ${CMAKE_BINARY_DIR}
+                --build-type release
+                --inject $<TARGET_FILE:netcdf_fault_inject>
+      )
+      set_tests_properties(test_netcdf_return_codes PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+        TIMEOUT 300
+        SKIP_RETURN_CODE 125
+        LABELS "output;examples"
+      )
+    endif()
 
     # a failed combine on the root rank stops every rank (two ranks, gloo)
     add_test(

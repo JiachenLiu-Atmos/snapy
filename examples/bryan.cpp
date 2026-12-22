@@ -1,4 +1,5 @@
 // C/C++
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -20,6 +21,8 @@
 #include <snap/snap.h>
 
 #include <snap/hydro/balance_column.hpp>
+#include <snap/hydro/hydro.hpp>
+#include <snap/hydro/reference_column.hpp>
 #include <snap/mesh/mesh.hpp>
 
 using namespace snap;
@@ -327,6 +330,33 @@ void initialize_block(MeshBlock block, Variables& vars,
     }
   }
 
+  // dynamics.perturbation: the bubble-free environment is the static
+  // reference column (CANOE-77), T and mass fractions at the cell centres
+  // and p0 at the ground; the builder makes it hydrostatic and equilibrates
+  // it once. The stored departures are then the bubble.
+  if (block->phydro->options->perturbation()) {
+    int j = pcoord->jl(), k = pcoord->kl(), n = iu - il + 1;
+    auto rc = std::make_shared<ReferenceColumnOptionsImpl>();
+    rc->pressure = Ps;
+    auto z = pcoord->x1v.narrow(0, il, n).cpu();
+    auto T = temp_state[k][j].narrow(0, il, n).cpu();
+    auto Y =
+        thermo_x
+            ->compute(
+                "X->Y",
+                std::vector<torch::Tensor>{xfrac_state[k][j].narrow(0, il, n)})
+            .cpu();
+    for (int i = 0; i < n; ++i) {
+      rc->height.push_back(z[i].item<double>());
+      rc->temperature.push_back(T[i].item<double>());
+    }
+    for (int s = 0; s < ny; ++s) {
+      auto& col = rc->mass_fractions[species[s + 1]];
+      for (int i = 0; i < n; ++i) col.push_back(Y[s][i].item<double>());
+    }
+    block->phydro->options->refcol() = rc;
+  }
+
   auto x2 = pcoord->x2v.view({1, nc2}).expand({nc3, nc2});
   double Rd = kintera::constants::Rgas / thermo_x->mu[0].item<double>();
 
@@ -411,8 +441,12 @@ int main(int argc, char** argv) {
   mesh->make_outputs(vars, current_time);
 
   int cycle = mesh->blocks.front()->cycle;
+  auto const tlim = mesh->blocks.front()->pintg->options->tlim();
+  bool const exact_stop = config["problem"]["exact-stop"].as<bool>(false);
   while (!mesh->blocks.front()->pintg->stop(cycle, current_time)) {
     auto dt = mesh->max_time_step(vars);
+    if (exact_stop && tlim > current_time)
+      dt = std::min(dt, tlim - current_time);
     mesh->print_cycle_info(vars, current_time, dt);
 
     for (int stage = 0; stage < mesh->blocks.front()->pintg->stages.size();
