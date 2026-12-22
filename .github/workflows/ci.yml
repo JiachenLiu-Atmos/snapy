@@ -121,7 +121,7 @@ jobs:
           else
             cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 3 \
                   --target test_eos.release test_plm.release test_gloo_one_tensor.release \
-                           test_acoustic_mesh.release
+                           test_acoustic_mesh.release test_acoustic_filter_increment.release
           fi
 
       - name: Install the project
@@ -137,7 +137,7 @@ jobs:
           else
             # Exercise the distributed sphere and VIC precision paths before
             # merging. The CPU VIC check also runs on hosts without MPS.
-            native='(eos|plm|gloo_one_tensor|acoustic_mesh_mp_(partition|seam))\.release'
+            native='(eos|plm|gloo_one_tensor|acoustic_mesh_mp_(partition|seam)|acoustic_filter_increment_mp)\.release'
             python_tests='(python_import_path|mps_matches_cpu|cpu_vic_dtype|perturbation_kinetics)_python'
             ctest --output-on-failure -R "^test_(${native}|${python_tests})$"
           fi
