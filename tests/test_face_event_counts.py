@@ -9,7 +9,8 @@ is the same either way, bit for bit.
 
 The deck is test_fp32_face_floor_counts's (the anomaly-storage column, hllc,
 perturbation-flux) with the pressure floor raised to 5e4 Pa, so the floors
-fire; FP64 and FP32, two rk3 steps, on the CPU and on CUDA when present. The
+fire; FP64 and FP32, two rk3 steps, on the CPU and on CUDA when snapy is
+built with it (cuda_build.build_has_cuda: a visible GPU alone is not). The
 off arm also dispatches fewer operators than the on arm (the count masks).
 """
 import sys
@@ -17,6 +18,7 @@ import sys
 import torch
 from snapy import kIV1
 
+from cuda_build import build_has_cuda
 from test_anomaly_storage import initial_state
 from test_fp32_face_floor_counts import block
 
@@ -71,7 +73,7 @@ def check(precision, device):
 
 def main():
     torch.set_num_threads(1)
-    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    devices = ["cpu"] + (["cuda"] if build_has_cuda() else [])
     failures = []
     for device in devices:
         for precision in ("float64", "float32"):

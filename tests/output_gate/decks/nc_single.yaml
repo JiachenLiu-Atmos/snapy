@@ -1,0 +1,47 @@
+geometry:
+  type: cartesian
+  bounds: {x1min: -10., x1max: 10., x2min: -5., x2max: 5.}
+  cells: {nx1: 32, nx2: 16, nx3: 1, nghost: 3}
+
+distribute:
+  layout: slab
+  nb2: 1
+  nb3: 1
+  blocks_per_process: 1
+  verbose: false
+
+dynamics:
+  equation-of-state:
+    type: shallow-water
+
+  reconstruct:
+    vertical: {type: weno5, scale: false, shock: false}
+    horizontal: {type: weno5, scale: false, shock: false}
+
+  riemann-solver:
+    type: shallow-roe
+    dir: xy
+
+boundary-condition:
+  external:
+    x1-inner: periodic
+    x1-outer: periodic
+    x2-inner: periodic
+    x2-outer: periodic
+
+integration:
+  type: rk3
+  cfl: 0.9
+  nlim: 6
+  tlim: 100.
+  ncycle_out: 1000
+
+outputs:
+  - type: netcdf
+    variables: [prim]
+    dt: 0.05
+
+problem:
+  phi: 10.
+  uphi: 10.
+  dphi: 2.0

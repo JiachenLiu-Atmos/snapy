@@ -284,11 +284,18 @@ left as they are.
 
 ### RiemannSolverImpl::forward_perturbations
 
-hllc only. Pressure rows are perturbations about one shared face
-background. Returns perturbation normal-momentum flux and contact
-pressure; energy flux includes the total pressure. Other primitive rows
-retain their normal meanings. This is separate from the total-state
-forward contract.
+HLLC and LMARS take pressure departures about one shared face background.
+Other primitive rows retain their normal meanings. The face pressure and
+normal momentum flux exclude the background pressure. FP32 LMARS computes
+the pressure jump directly from the departures and the acoustic impedance
+from total states. FP64 LMARS solves on totals and subtracts the background
+afterward.
+
+The energy flux includes total pressure unless the dry Cartesian FP32
+energy split is active. In that case the kernel writes the residual energy
+flux and the transport speed `u_eff` of the reference enthalpy. LMARS uses
+its face velocity `ubar` for this speed. Hydro adds the divergence of the
+reference flux computed in FP64.
 
 central, if defined: riemann.central as in forward. Its mass rows read
 only the density, normal velocity and species rows, which are totals
@@ -296,12 +303,14 @@ here too, so it is the total-state central.
 
 ### call_riemann (riemann.hpp)
 
-One stub for the face-function kinds (hllc, lmars, roe, shallow-roe). The
-iterator's operands are the flux, the face pressure (not shallow-roe), wl,
-wr, then e and gamma (hllc, lmars, roe), c (hllc, roe) and the face
-background p0 (hllc's perturbation entry). inv_mu_ratio_m1, cv_ratio_m1 and
-u0 are roe's ideal-moist tables, undefined otherwise; they are arguments so
-that OnHost copies them for MPS.
+The iterator writes the flux, face pressure (except for shallow-roe),
+optional central flux and, when applicable, the FP64 `u_eff` row or Roe's
+LLF flag. Inputs start with `wl` and `wr`. HLLC, LMARS and Roe then take
+`e` and `gamma`. HLLC and Roe also take `c`. FP32 LMARS on perturbations
+uses HLLC's layout with energy per volume and `c`, while LMARS on total
+states takes specific energy. Both HLLC and FP32 LMARS append `p0` when
+solving on pressure departures. Roe's ideal-moist tables `inv_mu_ratio_m1`,
+`cv_ratio_m1` and `u0` are separate arguments so OnHost copies them for MPS.
 
 ## src/recon/reconstruct.hpp
 

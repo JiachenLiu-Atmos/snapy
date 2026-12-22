@@ -97,11 +97,11 @@ void bind_mesh(py::module& m) {
       .ADD_OPTION(std::string, snap::MeshBlockOptionsImpl, output_dir)
       .ADD_OPTION(std::vector<snap::OutputOptions>, snap::MeshBlockOptionsImpl,
                   outputs)
+      .ADD_OPTION(int, snap::MeshBlockOptionsImpl, output_queue_depth)
       .ADD_OPTION(harp::IntegratorOptions, snap::MeshBlockOptionsImpl, intg)
       .ADD_OPTION(snap::CoordinateOptions, snap::MeshBlockOptionsImpl, coord)
       .ADD_OPTION(snap::HydroOptions, snap::MeshBlockOptionsImpl, hydro)
       .ADD_OPTION(snap::ScalarOptions, snap::MeshBlockOptionsImpl, scalar)
-      .ADD_OPTION(snap::InternalBoundaryOptions, snap::MeshBlockOptionsImpl, ib)
       .def("bfuncs", (std::vector<bcfunc_t> const& (
                          snap::MeshBlockOptionsImpl::*)() const) &
                          snap::MeshBlockOptionsImpl::bfuncs)
@@ -214,6 +214,7 @@ reaction options, copied) to run after the last stage of every step.)doc")
           py::arg("offset"), py::arg("exterior") = true,
           py::arg("extend_x1") = 0, py::arg("extend_x2") = 0,
           py::arg("extend_x3") = 0)
+      .def("set_embedded_boundary", &snap::MeshBlockImpl::set_embedded_boundary)
       .def(
           "initialize",
           [](snap::MeshBlockImpl& self, snap::Variables& vars) {
@@ -345,7 +346,11 @@ without its closure (the flux-form Coriolis torque only).)doc")
       .def(
           "initialize",
           [](snap::MeshImpl& self, snap::MeshVariables& vars) {
-            self.initialize(vars);
+            {  // the block workers may drop Python-owned tensors (an FP32
+               // store replaces hydro_w): they need the GIL this thread holds
+              py::gil_scoped_release release;
+              self.initialize(vars);
+            }
             return std::make_pair(vars, 0.);
           },
           py::arg("vars"))

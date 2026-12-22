@@ -9,10 +9,13 @@
 #include <snap/snap.h>
 
 #include <snap/coord/x1_centroid.hpp>
+#include <snap/eb/geometry.hpp>
 #include <snap/layout/exchange.hpp>
 #include <snap/mesh/meshblock.hpp>
+#include <snap/sedimentation/sed_hydro_dispatch.hpp>
 #include <snap/utils/log.hpp>
 
+#include "../eos/ideal_moist.hpp"
 #include "gravity_work_radial.hpp"
 #include "hydro.hpp"
 #include "hydro_dispatch.hpp"
@@ -36,8 +39,11 @@ void HydroImpl::reset() {
   // conserve-axial-momentum: lane A's consumer makes the mode's refusals
   paam = std::make_shared<AxialMomentum>(this);
   TORCH_CHECK(!fp32() || (options->eos()->type() == "ideal-moist" &&
-                          options->riemann()->type() == "hllc"),
-              "dynamics/precision float32 requires ideal-moist and HLLC");
+                          (options->riemann()->type() == "hllc" ||
+                           (options->perturbation() &&
+                            options->riemann()->type() == "lmars"))),
+              "dynamics/precision float32 requires ideal-moist and HLLC "
+              "or LMARS with dynamics/perturbation");
 
   //// ---- (1) set up equation-of-state model ---- ////
   peos = EquationOfStateImpl::create(options->eos(), this);
@@ -117,12 +123,54 @@ void HydroImpl::reset() {
     }
   }
 
+  if (options->perturbation()) {
+    std::string const why = "dynamics: perturbation is refused: ";
+    TORCH_CHECK(options->refcol(), why,
+                "it needs a reference column (CANOE-77), set as "
+                "dynamics/reference-column (pressure plus temperature or "
+                "potential-temperature against height) or passed by the "
+                "problem setup; it is never sampled from the initial state");
+    TORCH_CHECK(
+        !options->anomaly() && !options->perturbation_flux(), why,
+        "it replaces dynamics/anomaly and perturbation-flux; unset them");
+    auto const& eos = options->eos()->type();
+    auto const& rs = options->riemann()->type();
+    TORCH_CHECK(eos == "ideal-gas" || eos == "ideal-moist", why,
+                "it needs the ideal-gas or ideal-moist equation of state");
+    TORCH_CHECK(rs == "lmars" || rs == "hllc", why,
+                "it needs the lmars or hllc riemann solver");
+    TORCH_CHECK(options->conversion_order() == 2, why,
+                "conversion-order 4 is not covered");
+    auto const geom = pmb->pcoord ? pmb->pcoord->options->type() : "cartesian";
+    TORCH_CHECK(geom == "cartesian" || geom == "gnomonic-equiangle", why,
+                "it covers Cartesian grids and the gnomonic-equiangle cubed "
+                "sphere only, got '",
+                geom, "'");
+    if (geom == "gnomonic-equiangle") {  // lane 5 (#436, #419 L5.5)
+      TORCH_CHECK(pmb->options->layout()->is_cubed_sphere(), why,
+                  "gnomonic-equiangle needs the cubed-sphere layout, got '",
+                  pmb->options->layout()->type(), "'");
+      TORCH_CHECK(pmb->pcoord->options->nx1() > 1, why,
+                  "every block needs nx1 > 1 on the sphere (the radial "
+                  "face-pressure form), got nx1 = 1 in this block");
+      TORCH_CHECK(options->conserve_axial_momentum() == "off", why,
+                  "conserve-axial-momentum ",
+                  options->conserve_axial_momentum(),
+                  " is not covered on the sphere (#400, CANOE-84); set off");
+    }
+    TORCH_CHECK(
+        options->grav() && options->grav()->grav1() < 0. &&
+            options->grav()->grav2() == 0. && options->grav()->grav3() == 0.,
+        why, "it needs gravity along -x1 only (const-gravity grav1 < 0)");
+  }
+
   //// ---- (5b) anomaly storage (fp32 roadmap, Step 1) ---- ////
-  if (options->anomaly()) {
-    TORCH_CHECK(options->eos()->type() == "ideal-moist",
-                "dynamics: anomaly is implemented for the ideal-moist "
-                "equation of state only, got '",
-                options->eos()->type(), "'; unset it (or SNAP_ANOMALY)");
+  if (anomaly()) {
+    TORCH_CHECK(
+        options->perturbation() || options->eos()->type() == "ideal-moist",
+        "dynamics: anomaly is implemented for the ideal-moist "
+        "equation of state only, got '",
+        options->eos()->type(), "'; unset it (or SNAP_ANOMALY)");
     TORCH_CHECK(
         !pmb->pcoord || pmb->pcoord->options->type() == "cartesian" ||
             pmb->pcoord->options->type() == "gnomonic-equiangle",
@@ -190,7 +238,7 @@ void HydroImpl::reset() {
   req.minima = {"ef.pos_min"};
   // V3 I-5: lane I's cause (R.rst 4.5), the only one flagged here; the EOS
   // causes reach check_redo through the EOS status, not the register
-  req.retry = {"implicit.column"};
+  req.retry = {"implicit.column", "eb.inadmissible"};
   // conserve-axial-momentum exact: A's riemann.central on the x2/x3 faces
   // (R-2), kept until the next stage
   paam->request(req);
@@ -216,8 +264,10 @@ void HydroImpl::reset() {
   // R-4's coordinate reset: replace and apply_prescribed (S step (4)) book
   // with the face areas A_f; kFlux is float32 under precision float32, else
   // float64, as before
-  freg.reset(pmb->pcoord.get(), PrecisionPolicy(options->precision()), nvar,
-             req);
+  freg.reset(pmb->pcoord.get(),
+             PrecisionPolicy(options->precision(), torch::kCPU, "auto",
+                             options->perturbation()),
+             nvar, req);
   _flux1 = register_buffer("F1", freg.totals()[0]);
   _flux2 = register_buffer("F2", freg.totals()[1]);
   _flux3 = register_buffer("F3", freg.totals()[2]);
@@ -231,11 +281,35 @@ void HydroImpl::reset() {
     register_buffer(name, part);
   }
   _face_pressure1 = register_buffer(
-      "P1", nc1 > 1 ? torch::zeros({nc3, nc2, nc1}, torch::kFloat64)
+      "P1", nc1 > 1 ? torch::zeros({nc3, nc2, nc1}, fp32_perturbation()
+                                                        ? torch::kFloat32
+                                                        : torch::kFloat64)
                     : torch::Tensor());
 
   _div = register_buffer("D",
                          torch::zeros({nvar, nc3, nc2, nc1}, torch::kFloat64));
+
+  // lane 2 (b), CANOE-136: the energy split on the dry FP32 split path
+  // (energy_split()); U1/U2/U3 are the kernels' u_eff rows, FP64
+  auto* moist = dynamic_cast<IdealMoistImpl*>(peos.get());
+  auto layout = pmb->options->layout();
+  _energy_split = fp32_perturbation() && moist && nvar == ICY &&
+                  (priemann->kind == RiemannKind::hllc ||
+                   priemann->kind == RiemannKind::lmars) &&
+                  !(layout && layout->is_cubed_sphere());
+  _ueff1 = _ueff2 = _ueff3 = torch::Tensor();
+  _eref_factor = 0.;
+  if (_energy_split) {
+    double g = moist->gammad_(moist->pthermo->options->cref_R()[0]);
+    _eref_factor = g / (g - 1.);
+    auto face = [&](int n) {
+      return n > 1 ? torch::zeros({nc3, nc2, nc1}, torch::kFloat64)
+                   : torch::Tensor();
+    };
+    _ueff1 = register_buffer("U1", face(nc1));
+    _ueff2 = register_buffer("U2", face(nc2));
+    _ueff3 = register_buffer("U3", face(nc3));
+  }
 
   // the positivity meters live in the block's EfStatus; the buffers are the
   // same tensors, so they keep their names and move with Module::to
@@ -310,13 +384,15 @@ std::pair<int, int> HydroImpl::x1_neighbors() const {
   return Exchange(pmb).x1_neighbors();
 }
 
-double HydroImpl::max_time_step(torch::Tensor w, torch::Tensor solid) const {
+double HydroImpl::max_time_step(torch::Tensor w) const {
   auto sub3 = pmb->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
 
   auto cs = peos->sound_speed(w);
 
-  if (solid.defined()) {
-    cs = torch::where(solid, 1.e-8, cs);
+  if (auto eb = pmb->eb_geometry()) {
+    auto covered = eb->volume_fraction.eq(0).to(w.device());
+    w = torch::where(covered.unsqueeze(0), 0., w);
+    cs = torch::where(covered, 0., cs);
   }
 
   auto dt_min = torch::tensor({1.e9, 1.e9, 1.e9},
@@ -356,9 +432,15 @@ double HydroImpl::max_time_step(torch::Tensor w, torch::Tensor solid) const {
         auto hi = w[iv].slice(2, 1, n1);
         auto prod = (lo.abs() * hi.abs()).clamp_min(1.e-30);
         auto dts = scale * csf * width.slice(2, 0, n1 - 1) / prod;
-        return torch::where((hi - lo).abs() >= csf, dts, 1.e9)
-            .index(sub3)
-            .min();
+        auto shear = (hi - lo).abs() >= csf;
+        if (auto eb = pmb->eb_geometry()) {
+          // A closed aperture transports no shear. Two covered neighbors
+          // would otherwise give csf == dts == 0 and stop the time step.
+          auto open =
+              eb->face_fraction[0].narrow(-1, 1, n1 - 1).to(w.device()) > 0.;
+          shear.logical_and_(open);
+        }
+        return torch::where(shear, dts, 1.e9).index(sub3).min();
       };
       if (cs.size(1) > 1) {
         dt_min[0] = torch::minimum(
@@ -390,7 +472,24 @@ double HydroImpl::max_time_step(torch::Tensor w, torch::Tensor solid) const {
   }
 
   double dt = dt_min.min().item<double>();
-  dt = std::min(dt, sources.max_time_step({w}));
+  double source_dt = sources.max_time_step({w});
+  if (options->acoustic_filter()) {
+    // The block later multiplies by the requested acoustic CFL. Do not
+    // spend that increase on explicit diffusion or particle transport.
+    double cfl = pmb->pintg->options->cfl();
+    double base = cs.size(0) > 1 && cs.size(1) > 1 ? .7 : .9;
+    if (psed && psed->settles()) {
+      auto speed = w[IVX].abs() + settling_speed_bound(*psed.ptr(), w);
+      auto crossing = pmb->pcoord->center_width1() / speed;
+      double settling_dt = crossing.index(sub3).min().item<double>();
+      // Zero speed gives +infinity and leaves the step unrestricted.
+      TORCH_CHECK(settling_dt > 0.,
+                  "invalid particle crossing time for acoustic-filter");
+      source_dt = std::min(source_dt, settling_dt);
+    }
+    if (cfl > base) source_dt *= base / cfl;
+  }
+  dt = std::min(dt, source_dt);
   return dt;
 }
 
@@ -410,9 +509,7 @@ void HydroImpl::prepare_implicit(torch::Tensor const& w) {
 
 torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
                                                     torch::Tensor const& w,
-                                                    StepDt dt,
-                                                    Variables const& other,
-                                                    StepDt post_dt) {
+                                                    StepDt dt, StepDt post_dt) {
   if (!picorr) return torch::Tensor();
   // V3 I-4: the solve posts its face transfers into total(1), which the hydro
   // rewrites each stage, its flux on or off
@@ -423,15 +520,6 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
                   pmb->options->is_physical_boundary(0, 0, 1),
               "[Hydro] implicit scheme requires nb1 = 1 (no x1 decomposition): "
               "the vertical solve has no cross-rank coupling.");
-
-  torch::Tensor wi;
-  if (other.count("solid")) {
-    wi = torch::where(other.at("solid").unsqueeze(0).expand_as(w),
-                      other.at("fill_solid_hydro_w"), w);
-    du.masked_fill_(other.at("solid").unsqueeze(0).expand_as(du), 0.0);
-  } else {
-    wi = w;
-  }
 
   auto destination = du;
   auto const& row = pmb->policy.row(Quantity::kImplicit);
@@ -446,16 +534,16 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   du[IPR].sub_(peos->internal_energy_offset(du));
   torch::Tensor rhs_roundoff;
   auto rhs64 = solve_float ? du.clone() : torch::Tensor();
-  auto wi64 = wi.to(row.storage);
   if (solve_float) {
     auto narrow_rhs = du.to(torch::kFloat32);
     rhs_roundoff = du - narrow_rhs;
     du = narrow_rhs;
-    wi = wi.to(torch::kFloat32);
   }
-  auto solid = other.count("solid") ? other.at("solid") : torch::Tensor();
-  auto correction = picorr->forward_masked(du, wi, peos->adiabatic_index(wi),
-                                           dt, solid, &freg, post_dt);
+  // A wide solve can receive an FP32 perturbation stage. Conversely,
+  // block.to(float32) can narrow a block with the default FP64 policy.
+  auto wi = w.to(du.scalar_type());
+  auto correction = picorr->forward_stage(du, wi, peos->adiabatic_index(wi), dt,
+                                          &freg, post_dt);
   // V3 I-6: the predicated FP64 stage, always run with the FP32 solve and
   // its fallback: only the columns whose FP32 solve failed are solved again,
   // from rhs64 and wi64, and no host read decides it; the other columns keep
@@ -463,8 +551,9 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   torch::Tensor retry;
   if (solve_float && options->icorr()->fallback_fp64()) {
     retry = picorr->stage_failed();
-    picorr->forward_masked(rhs64, wi64, peos->adiabatic_index(wi64), dt, solid,
-                           &freg, post_dt, retry);
+    auto wi64 = w.to(rhs64.scalar_type());
+    picorr->forward_stage(rhs64, wi64, peos->adiabatic_index(wi64), dt, &freg,
+                          post_dt, retry);
     correction = picorr->merge_fp64(retry);
     picorr->count_fp64_columns(retry);
     freg.monitor().count("implicit.fp64_columns", retry);
@@ -581,11 +670,24 @@ void HydroImpl::set_reference(torch::Tensor const& u_full) {
   if (torch::equal(species, species_col.expand_as(species)))
     species = species_col;
   pref->set("species0", species);
+  store_reference_rows();
+}
+
+void HydroImpl::store_reference_rows() {
+  // u0 and species0 collapse to a column independently: cat them on their
+  // common horizontal shape
+  auto s = species_ref();
+  if (!s.defined() || s.size(0) == 0) return;
+  auto r = u_ref()[0].unsqueeze(0);
+  int64_t n3 = std::max(r.size(1), s.size(1)),
+          n2 = std::max(r.size(2), s.size(2));
+  pref->set("rows0", torch::cat({r.expand({1, n3, n2, r.size(3)}),
+                                 s.expand({s.size(0), n3, n2, s.size(3)})}));
 }
 
 torch::Tensor HydroImpl::u_ref_like(torch::Tensor const& u) const {
   TORCH_CHECK(has_reference(), "Hydro: no anomaly reference");
-  auto r = u_ref();
+  auto r = fp32_perturbation() ? uref_cast_.get(u_ref(), u) : u_ref();
   TORCH_CHECK(u.dim() == 4 && u.size(0) > IPR && u.size(1) >= r.size(1) &&
                   (r.size(1) == 1 || u.size(1) == r.size(1)) &&
                   (r.size(2) == 1 || u.size(2) == r.size(2)) &&
@@ -604,6 +706,8 @@ void HydroImpl::add_reference_(torch::Tensor u) const {
   auto r = u_ref_like(u);
   u[IDN].add_(r[0]);
   u[IPR].add_(r[1]);
+  if (species_departures(u))
+    u.narrow(0, ICY, u.size(0) - ICY).add_(species_ref_as(u));
 }
 
 void HydroImpl::sub_reference_(torch::Tensor u) const {
@@ -611,14 +715,35 @@ void HydroImpl::sub_reference_(torch::Tensor u) const {
   auto r = u_ref_like(u);
   u[IDN].sub_(r[0]);
   u[IPR].sub_(r[1]);
+  if (species_departures(u))
+    u.narrow(0, ICY, u.size(0) - ICY).sub_(species_ref_as(u));
+}
+
+bool HydroImpl::species_departures(torch::Tensor const& u) const {
+  // dynamics.perturbation (lane 3): rows ICY.. are rho_i - rho_i,h too
+  if (!options->perturbation() || !has_reference() || u.size(0) <= ICY)
+    return false;
+  TORCH_CHECK(
+      species_ref().defined() && species_ref().size(0) == u.size(0) - ICY,
+      "dynamics: perturbation needs the reference species rows "
+      "(hydro_ref_species); this reference has none");
+  return true;
+}
+
+torch::Tensor HydroImpl::species_total(torch::Tensor const& u) const {
+  int ny = u.size(0) - ICY;
+  if (!species_departures(u)) return u.narrow(0, ICY, ny);
+  // in the state's dtype, the reference cast once (FP64 state: exact FP64)
+  return u.narrow(0, ICY, ny) + species_ref_as(u);
 }
 
 torch::Tensor HydroImpl::total_u(torch::Tensor const& u) const {
   if (!has_reference()) return u;
   // Promote BEFORE adding the background: casting the rounded total back to
   // double cannot recover the small increment retained by anomaly storage.
-  auto t =
-      u.scalar_type() == torch::kFloat32 ? u.to(torch::kFloat64) : u.clone();
+  auto t = u.scalar_type() == torch::kFloat32 && !fp32_perturbation()
+               ? u.to(torch::kFloat64)
+               : u.clone();
   add_reference_(t);
   return t;
 }

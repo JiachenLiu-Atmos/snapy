@@ -4,7 +4,6 @@ Stub file for snapy.hydro module
 
 from typing import Callable, Dict, List, Optional, Tuple, overload
 import torch
-from .boundary import InternalBoundaryOptions
 from .coordinate import CoordinateOptions
 from .eos import EquationOfStateOptions
 from .forcing import ConstGravityOptions, CoriolisOptions, DiffusionOptions
@@ -88,8 +87,10 @@ class HydroOptions:
         """The O(dx1^2) x1 covariance term of the x2/x3 face fluxes (#289). A
         scheme choice: every block of a run must make the same one, or the
         shared faces stop being single-valued; blocks built from one deck
-        do. Off restores the plain face product. Deck key `dynamics/flux-
-        covariance`."""
+        do. Off restores the plain face product. With embedded gravity
+        (explicit x1 only) it also books the corrected-PE gravity work, its
+        O(dx1^2) partner (#405); off, embedded gravity books neither. Deck
+        key `dynamics/flux-covariance`."""
         ...
 
     @overload
@@ -107,6 +108,17 @@ class HydroOptions:
     def x1_mass_covariance(self, value: bool) -> "HydroOptions": ...
 
     @overload
+    def acoustic_filter(self) -> bool:
+        """Apply a conservative acoustic correction to ideal-moist RK3
+        increments in the state precision (FP32 or FP64). With vertical
+        implicit correction the filter acts horizontally. Deck key
+        `dynamics/acoustic-filter`."""
+        ...
+
+    @overload
+    def acoustic_filter(self, value: bool) -> "HydroOptions": ...
+
+    @overload
     def perturbation_flux(self) -> bool:
         """Split pressure into a reference and perturbation in the face flux
         and apply the reference gradient separately. With false the flux
@@ -116,6 +128,29 @@ class HydroOptions:
 
     @overload
     def perturbation_flux(self, value: bool) -> "HydroOptions": ...
+
+    @overload
+    def level_set_velocity(self) -> bool:
+        """Reconstruct vertical velocity at open faces next to a shallow 2-D
+        height field using the stationary level-set condition. For Cartesian
+        embedded gravity (ideal-gas, ideal-moist or moist-mixture) on
+        uniform horizontal spacing. Deck key `dynamics/level-set-velocity`."""
+        ...
+
+    @overload
+    def level_set_velocity(self, value: bool) -> "HydroOptions": ...
+
+    @overload
+    def eb_background_temperature(self) -> float:
+        """Temperature [K] of the dry isothermal hydrostatic background that
+        Cartesian embedded gravity balances (with reference-state Pref at
+        the bottom of the domain). 0 uses reference-state Tref, so dry decks
+        are unchanged; moist decks whose Tref is the thermodynamic reference
+        (0) set it here. Deck key `dynamics/eb-background-temperature`."""
+        ...
+
+    @overload
+    def eb_background_temperature(self, value: float) -> "HydroOptions": ...
 
     @overload
     def face_event_counts(self) -> bool:

@@ -11,6 +11,8 @@
 #include <vector>
 
 // snap
+#include <kintera/species.hpp>
+#include <kintera/thermo/thermo.hpp>
 #include <snap/chemistry/chemistry_source.hpp>
 #include <snap/coord/coord_utils.hpp>
 #include <snap/coord/gnomonic_equiangle.hpp>
@@ -37,28 +39,43 @@ namespace snap {
 // so each caller passes that device (a coordinate may hold no tensor)
 void MeshBlockImpl::_reset_policy(torch::Device device) {
   auto const &icorr = phydro->options->icorr();
-  policy = PrecisionPolicy(phydro->options->precision(), device,
-                           icorr ? icorr->precision() : "auto");
+  auto implicit = icorr ? icorr->precision() : "auto";
+  // The spherical column solve requires the wide metric and state. Keep
+  // the prognostic departures in FP32 and respect explicit precision choices.
+  if (icorr && implicit == "auto" && phydro->fp32_perturbation() &&
+      pcoord->options->type() == "gnomonic-equiangle")
+    implicit = "float64";
+  policy = PrecisionPolicy(phydro->options->precision(), device, implicit,
+                           phydro->options->perturbation());
 }
 
 void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,
                        bool non_blocking) {
-  if (policy.fp32())
+  if (policy.owns_dtypes())
     torch::nn::Module::to(device, non_blocking);
   else
     torch::nn::Module::to(device, dtype, non_blocking);
+  if (pcoord) pcoord->build_grid_constants();  // on the new device/dtype
+  if (phydro && phydro->picorr) phydro->picorr->build_grid_constants();
+  _reinstall_embedded_boundary();
   _state.reallocate();  // like the moved u0 and s0
   _reset_policy(device);
   if (_executor) _executor->invalidate(_executor_index);
 }
 void MeshBlockImpl::to(torch::Dtype dtype, bool non_blocking) {
-  if (policy.fp32()) return;
+  if (policy.owns_dtypes()) return;
   torch::nn::Module::to(dtype, non_blocking);
+  if (pcoord) pcoord->build_grid_constants();  // on the new device/dtype
+  if (phydro && phydro->picorr) phydro->picorr->build_grid_constants();
+  _reinstall_embedded_boundary();
   _state.reallocate();
   if (_executor) _executor->invalidate(_executor_index);
 }
 void MeshBlockImpl::to(torch::Device device, bool non_blocking) {
   torch::nn::Module::to(device, non_blocking);
+  if (pcoord) pcoord->build_grid_constants();  // on the new device/dtype
+  if (phydro && phydro->picorr) phydro->picorr->build_grid_constants();
+  _reinstall_embedded_boundary();
   _state.reallocate();
   _reset_policy(device);
   if (_executor) _executor->invalidate(_executor_index);
@@ -158,23 +175,8 @@ void MeshBlockImpl::reset() {
   //// --------- (3) set up output --------- ////
   for (auto const &out_op : options->outputs()) {
     out_op->check_domain(*options->coord());
-
-    if (out_op->file_type() == "restart") {
-      output_types.push_back(std::make_shared<RestartOutput>(out_op));
-    } else if (out_op->file_type() == "netcdf") {
-      output_types.push_back(std::make_shared<GriddedWriter>(out_op));
-    } else if (out_op->file_type() == "budget") {
-      output_types.push_back(std::make_shared<BudgetOutput>(out_op));
-    } else if (out_op->file_type() == "pnetcdf") {
-#ifdef PNETCDFOUTPUT
-      output_types.push_back(std::make_shared<GriddedWriter>(out_op));
-#else
-      throw std::runtime_error("Output type 'pnetcdf' requires PNETCDF=ON.");
-#endif
-    } else {
-      throw std::runtime_error("Output type '" + out_op->file_type() +
-                               "' is not implemented.");
-    }
+    // the writer of this entry's type, and that type's key rules
+    output_types.push_back(make_output_type(out_op));
   }
 
   //// -------- (4) set up integrator -------- ////
@@ -203,7 +205,9 @@ void MeshBlockImpl::reset() {
         ", got ", co->nghost());
 
   //// ------ (8) set up internal boundary ---- ////
-  pib = InternalBoundaryImpl::create(options->ib(), this);
+  _eb.reset();
+  _eb_regular.reset();
+  _eb_update.reset();
 
   // dimensions
   int nc1 = options->coord()->nc1();
@@ -304,7 +308,9 @@ double MeshBlockImpl::initialize(Variables &vars, char const *restart_file) {
 }
 
 void MeshBlockImpl::initialize_local(Variables &vars) {
-  torch::Tensor hydro_w, scalar_r, solid;
+  TORCH_CHECK(!vars.count("solid"),
+              "solid was retired; use set_embedded_boundary");
+  torch::Tensor hydro_w, scalar_r;
 
   //// ------------ (2) Check hydro primitive ------------ ////
   int64_t nc3 = options->coord()->nc3();
@@ -313,7 +319,13 @@ void MeshBlockImpl::initialize_local(Variables &vars) {
 
   TORCH_CHECK(vars.count("hydro_w"),
               "initialize: hydro_w is required for hydro model.");
-  if (policy.fp32())
+  // The FP32 perturbation mode keeps the initial primitives in FP64 until
+  // the stored departures are formed (finalize_initialization): casting the
+  // totals first would round every cell's departure at the ulp of the total
+  // (8e-3 Pa, 4e-5 K at 1e5 Pa, 300 K), a seed the flow then amplifies.
+  // Conversely, user-supplied FP32 totals must be promoted before W->U
+  // for FP64 perturbations so that the first step matches its RK backups.
+  if (policy.owns_dtypes() && !policy.fp32_perturbation())
     vars["hydro_w"] = policy.cast(Quantity::kPrimitive, vars.at("hydro_w"));
   hydro_w = vars.at("hydro_w");
 
@@ -325,10 +337,21 @@ void MeshBlockImpl::initialize_local(Variables &vars) {
 
   if (pscalar->nvar() > 0) {
     TORCH_CHECK(vars.count("scalar_r"), "initialize: scalar_r is required");
+    if (phydro->options->perturbation() && !policy.fp32())
+      vars["scalar_r"] =
+          policy.cast(Quantity::kScalarState, vars.at("scalar_r"));
     scalar_r = vars.at("scalar_r");
     TORCH_CHECK(scalar_r.sizes() ==
                     std::vector<int64_t>({pscalar->nvar(), nc3, nc2, nc1}),
                 "initialize: scalar_r has incorrect shape");
+  }
+  // The dense EOS and face solvers require admissible storage in solid
+  // cells. Their primitive state is a resting dry gas at reference conditions.
+  if (_eb) {
+    auto covered = _eb->flags.eq(2);
+    hydro_w.copy_(
+        torch::where(covered, _eb_neutral_w.to(hydro_w.options()), hydro_w));
+    if (scalar_r.defined()) scalar_r.masked_fill_(covered, 0.);
   }
   // Capture before any physical face fill, independently of mutable inputs.
   if (has_radiating_boundary()) {
@@ -342,6 +365,9 @@ void MeshBlockImpl::initialize_under_mesh(Variables &vars) {
   initialize_local(vars);
   exchange_state(vars, "hydro_w", kPrimitive, "scalar_r");
   finalize_initialization(vars);
+  // Initial redistribution can also change the neighbouring block's donor
+  // cells after the primitive ghost exchange. Publish the conserved result.
+  if (_eb) exchange_ghost_zones(vars);
 }
 
 void MeshBlockImpl::build_hydro_reference(Variables &vars) {
@@ -350,6 +376,10 @@ void MeshBlockImpl::build_hydro_reference(Variables &vars) {
   // fills (reflect, periodic, exchange copies) BC(ref + u') = BC(ref) + BC(u')
   TORCH_CHECK(!phydro->has_reference(),
               "build_hydro_reference: the reference already exists");
+  if (phydro->options->perturbation()) {
+    build_reference_column(vars.at("hydro_w"));
+    return;
+  }
   auto w_ref = vars.at("hydro_w").clone();
   w_ref.narrow(0, IVX, 3).zero_();
   auto u_ref = phydro->peos->compute("W->U", {w_ref});
@@ -368,15 +398,106 @@ void MeshBlockImpl::build_hydro_reference(Variables &vars) {
   }
 }
 
+void MeshBlockImpl::build_reference_column(torch::Tensor const &hydro_w) {
+  // CANOE-77: the whole global x1 column in FP64, the same arithmetic on
+  // every block, then this block's slice; ghosts stay hydrostatic
+  auto const &co = pcoord->options;
+  auto peos = phydro->peos;
+  for (int f : {0, 1})  // the parity of rho', p' is for reflecting walls
+    TORCH_CHECK(!phydro->is_x1_wall(f) || is_reflecting(options->bfuncs()[f]),
+                "dynamics: perturbation is refused: the x1 ",
+                f ? "outer" : "inner",
+                " boundary must be a reflecting wall, periodic or an exchange");
+  int nvar = peos->nvar(), ny = nvar - ICY;
+  auto f64 = torch::TensorOptions().dtype(torch::kFloat64);
+  auto probe = torch::zeros({nvar, 1, 1, 1}, f64);
+  probe[IDN].fill_(1.), probe[IPR].fill_(1.);
+  double gamma = peos->adiabatic_index(probe).item<double>();
+  auto inv_rf = [&](std::vector<double> const &y) {
+    for (int n = 0; n < ny; ++n) probe[ICY + n].fill_(y[n]);
+    return peos->compute("W->T", {probe}).item<double>();
+  };
+  std::vector<std::string> names;
+  for (int n = 0; n < ny; ++n)
+    names.push_back(kintera::species_names.at(n + 1));
+  auto col = snap::build_reference_column(
+      phydro->options->refcol(), co->global_x1f(), co->x1f_ghosts(),
+      phydro->options->grav()->grav1(), inv_rf, (gamma - 1.) / gamma, names);
+  // CANOE-79: a column with reacting species is equilibrated once by
+  // kintera's solve, in FP64 before the slice and cast, at fixed rho and
+  // e = W->I (the IPR row of W->U at rest); p and T follow from (rho, e, y)
+  auto const &th = phydro->options->eos()->thermo();
+  int n = col.rho_c.size(0);
+  if (ny > 0 && th && th->reactions().size() > 0) {
+    // the solve runs where the EOS and kintera live (the block's device)
+    for (auto *t :
+         {&col.rho_c, &col.pres_c, &col.temp_c, &col.yfrac, &col.pres_f})
+      *t = t->to(hydro_w.device());
+    auto w = torch::zeros({nvar, 1, 1, n}, f64.device(hydro_w.device()));
+    auto energy = [&](torch::Tensor const &p) {
+      w[IDN].copy_(col.rho_c.view({1, 1, n}));
+      w[IPR].copy_(p.view({1, 1, n}));
+      w.narrow(0, ICY, ny).copy_(col.yfrac.view({ny, 1, 1, n}));
+      return peos->compute("W->I", {w}).view({n}).clone();
+    };
+    auto rows = [&] {
+      return torch::cat({(col.rho_c * (1. - col.yfrac.sum(0))).unsqueeze(0),
+                         col.rho_c * col.yfrac});
+    };
+    auto e = energy(col.pres_c);
+    auto eq = thermo()->equilibrate_reference(rows(), e);
+    col.yfrac = eq.narrow(0, 1, ny) / col.rho_c;  // the builder's rho kept
+    auto e0 = energy(torch::zeros_like(e));       // W->I is linear in p
+    col.pres_c = (e - e0) / (energy(torch::ones_like(e)) - e0);
+    e = energy(col.pres_c);
+    col.temp_c = peos->compute("W->T", {w}).view({n}).clone();
+    // the setup refusal: the stored column's own increment, kintera's bound
+    auto inc = thermo()->equilibrate_reference(rows(), e) - rows();
+    double rel = (inc.abs().amax(0) / col.rho_c).max().item<double>();
+    TORCH_CHECK(rel <= kintera::ThermoYImpl::kReferenceIncrementBound,
+                "dynamics: perturbation is refused: the reference column is "
+                "not equilibrated: its own adjustment moves a species row by ",
+                rel, " of the cell density, above kintera's bound ",
+                kintera::ThermoYImpl::kReferenceIncrementBound);
+  }
+  // CANOE-82 A1: how far the stored p_c is from the mean of its faces (the
+  // centre's point value: O(dz^2) of the column's curvature)
+  auto mean = 0.5 * (col.pres_f.narrow(0, 0, n) + col.pres_f.narrow(0, 1, n));
+  SINFO(MeshBlock)
+      << "reference column: max |p_c - face mean| / p_c = "
+      << ((col.pres_c - mean).abs() / col.pres_c).max().item<double>() << "\n";
+  auto [cells, faces] = column_slice(col, *co);
+  phydro->pref->set("column_faces", faces.to(hydro_w.device()));
+  phydro->pref->set("column_cells", cells.to(hydro_w.device()));
+  // u0 = W->U of the column at rest, on the block's full shape
+  auto c = phydro->column_cells().to(hydro_w.device());
+  auto w_ref =
+      torch::zeros_like(hydro_w, hydro_w.options().dtype(torch::kFloat64));
+  for (int row : {(int)IDN, (int)IPR})
+    w_ref[row] = c[row == IDN ? 0 : 1].view({1, 1, -1});
+  for (int n = 0; n < ny; ++n) w_ref[ICY + n] = c[3 + n].view({1, 1, -1});
+  phydro->set_reference(peos->compute("W->U", {w_ref}));
+  prime_reference_increment();
+}
+
+void MeshBlockImpl::prime_reference_increment() {
+  auto const &th = phydro->options->eos()->thermo();
+  if (!th || th->reactions().empty() || !phydro->species_ref().defined() ||
+      phydro->species_ref().size(0) == 0)
+    return;
+  // the views a stage passes: reference_for's, on the interior (lane 3)
+  auto const &c = pcoord->options;
+  auto [rho_b, e_b] = phydro->reference_for({c->nc3(), c->nc2(), c->nc1()});
+  auto rho = rho_b.index(part({0, 0, 0}, PartOptions().exterior(false)));
+  auto e = e_b.index(part({0, 0, 0}, PartOptions().exterior(false).ndim(3)));
+  thermo()->forward_increments(rho, e, torch::zeros_like(rho),
+                               torch::zeros_like(e), /*warm_start=*/false);
+}
+
 void MeshBlockImpl::finalize_initialization(Variables &vars) {
   auto hydro_w = vars.at("hydro_w");
   auto scalar_r =
       vars.count("scalar_r") ? vars.at("scalar_r") : torch::Tensor();
-  auto solid = vars.count("solid") ? vars.at("solid") : torch::Tensor();
-  int64_t nc3 = options->coord()->nc3();
-  int64_t nc2 = options->coord()->nc2();
-  int64_t nc1 = options->coord()->nc1();
-
   //// ------ (7) Computer hydro and scalar conserved -------- ////
 
   vars["hydro_u"] = phydro->peos->compute("W->U", {hydro_w});
@@ -394,26 +515,22 @@ void MeshBlockImpl::finalize_initialization(Variables &vars) {
     if (vars.count("scalar_s"))
       vars["scalar_s"] =
           policy.store(Quantity::kScalarState, vars.at("scalar_s"));
+    // the departures are stored; the primitives now take their dtype
+    if (policy.fp32_perturbation()) {
+      vars["hydro_w"] = policy.cast(Quantity::kPrimitive, vars.at("hydro_w"));
+      hydro_w = vars.at("hydro_w");
+    }
   }
 
-  //// ------------- (8) Fill solid boundaries -------------- ////
-  if (vars.count("solid")) {
-    solid = vars.at("solid");
-    TORCH_CHECK(solid.sizes() == std::vector<int64_t>({nc3, nc2, nc1}),
-                "initialize: solid has incorrect shape.", " Expected [", nc3,
-                ", ", nc2, ", ", nc1, "] but got ", solid.sizes());
-    vars["fill_solid_hydro_w"] =
-        torch::where(solid.unsqueeze(0).expand_as(hydro_w), hydro_w, 0.);
-    vars["fill_solid_hydro_w"].narrow(0, IVX, 3).zero_();
-    pib->mark_prim_solid_(hydro_w, solid);
-
-    vars["fill_solid_hydro_u"] =
-        torch::where(solid.unsqueeze(0).expand_as(vars.at("hydro_u")),
-                     vars.at("hydro_u"), 0.);
-    vars["fill_solid_hydro_u"].narrow(0, IVX, 3).zero_();
-  } else {
-    vars["fill_solid_hydro_w"] = hydro_w;
-    vars["fill_solid_hydro_u"] = vars.at("hydro_u");
+  if (_eb) {
+    auto u = vars.at("hydro_u");
+    auto scalar =
+        vars.count("scalar_s") ? vars.at("scalar_s") : torch::Tensor();
+    auto bad = redistribute(u, scalar);
+    TORCH_CHECK(!bad.item<bool>(),
+                "inadmissible initial embedded-boundary neighborhood state");
+    phydro->peos->forward(u, hydro_w);
+    if (scalar.defined()) set_scalar_primitive(vars, scalar, u, *phydro);
   }
 
   apply_boundaries(
@@ -530,12 +647,20 @@ void MeshBlockImpl::prepare_thermo(torch::Device device, torch::Dtype dtype,
           .index(sub3)
           .sizes()
           .vec();
+  if (_eb) interior = {1, 1, _eb_fluid_indices.numel()};
   // the EOS computes in the state's dtype; the adjustment takes total_u(),
   // FP64 for an FP32 anomaly state (HydroImpl::total_u). The module's own
   // table is the adjustment's (prepare), so no call inside a capture swaps
   // it (alloc_epoch(m) stays put, K.rst 3.3); the state's table only has to
   // exist in kintera's store before the capture (tables_for)
-  auto totals = dtype == torch::kFloat32 && phydro->has_reference()
+  // (dynamics.perturbation: the phase step's solve is FP64 whatever the state,
+  // CANOE-79 option A, lane 3)
+  auto const &th = phydro->options->eos()->thermo();
+  bool phase64 =
+      phydro->options->perturbation() && th && !th->reactions().empty();
+  auto totals = (dtype == torch::kFloat32 && phydro->has_reference() &&
+                 !phydro->options->perturbation()) ||
+                        phase64
                     ? torch::kFloat64
                     : dtype;
   if (totals != dtype)

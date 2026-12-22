@@ -148,6 +148,7 @@ class RegisterMonitor {
   //! fold of the stages ended so far, written by amounts()
   torch::Tensor _rate, _post;
   mutable torch::Tensor _step_amount;
+  bool _wide = true;
   //! the stage's reduced counts in fixed device storage: one int64 buffer
   //! behind a leading zero element, one segment per post in the stage's order.
   //! CUDA face masks use a subtotal per thread block in that segment
@@ -170,6 +171,9 @@ class RegisterMonitor {
   std::vector<double> _w1;     // per stage, recorded at end_stage
   std::vector<StepDt> _w2dt;   // per stage, recorded at end_stage
   void place_amounts(torch::Device device);
+  //! amounts in the wide dtype (default) or in float32 (the register books
+  //! in its own dtype under the FP32 perturbation mode)
+  void set_wide(bool wide) { _wide = wide; }
   void grow_slots_(int nstage);
   void zero_attempt_();  // the device slots and pending masks, not the stages
   torch::Tensor fold_() const;
@@ -243,6 +247,12 @@ class FluxRegister {
   void set_wall_batch(std::shared_ptr<WallBatch> batch) {
     _wall_batch = std::move(batch);
   }
+  //! the dtype this register books amounts in for a tensor like t: wide,
+  //! or t's own under the FP32 perturbation mode (a pusher into the wall
+  //! batch uses it, so the batch keeps one buffer dtype)
+  torch::Dtype booking_dtype(torch::Tensor const& t) const {
+    return book_dtype(t);
+  }
   //! allocate T_d for the active directions (dims 1, 2, 3 are x1, x2, x3),
   //! shape {nvar, nc3, nc2, nc1}, dtype kFlux, zero; mark the step fields of
   //! req.step_field
@@ -313,6 +323,12 @@ class FluxRegister {
     return _kept[dim - 1];
   }
   //! S: mask bool [nvar, faces...] and value [nvar, faces...], held as given
+  //! zero one face field (shaped like total(dim) without the row axis, any
+  //! dtype) on the faces where `row` is prescribed: the wall planes whose
+  //! free rows exclude it, or the mask's row. Lane 2 (b): the energy split's
+  //! u_eff takes the energy row's prescription, so the reference share of
+  //! the energy flux vanishes on a prescribed face as the booked row does
+  void prescribe_face_row(int dim, torch::Tensor const& face, int row) const;
   void set_prescribed(int dim, torch::Tensor const& mask,
                       torch::Tensor const& value);
   //! V3 E: S's prescription without a solid. The face planes `planes`
@@ -355,6 +371,9 @@ class FluxRegister {
   void post_split(int dim, std::string const& name, torch::Tensor const& flux,
                   double weight, StepDt dt);
 
+  void post_wall_pressure(int dim, torch::Tensor const& rate);
+  torch::Tensor wall_impulse() const { return _wall_impulse; }
+
   torch::Tensor split_rec(int dim) const { return _rec.at(dim - 1); }
   torch::Tensor split_direct(int dim) const { return _direct.at(dim - 1); }
 
@@ -387,6 +406,10 @@ class FluxRegister {
   //! device, laid out like the written faces and flattened: the wall planes'
   //! and the whole field's, each built once
   std::array<torch::Tensor, 3> _pwtflat, _oarea;
+  //! the booking dtype: wide, or the register's own under the FP32
+  //! perturbation mode (lane 2: no conversion inside a stage)
+  bool _book_wide = true;
+  torch::Dtype book_dtype(torch::Tensor const& t) const;
   std::shared_ptr<WallBatch> _wall_batch;
   std::array<bool, 3> _pwall_set = {false, false, false};
   std::array<bool, 3> _written = {false, false, false};
@@ -396,6 +419,7 @@ class FluxRegister {
   //! before) per row booked as name, through the wall batch when one is set,
   //! else now. before: the written faces' values, gathered by the caller
   //! (undefined: gathered here)
+  torch::Tensor _wall_rate, _wall_impulse;
   void overwrite_(int dim, std::string const& name, torch::Tensor const& after,
                   torch::Tensor const& faces = torch::Tensor(),
                   torch::Tensor const& before = torch::Tensor());

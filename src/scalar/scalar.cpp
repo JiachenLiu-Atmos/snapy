@@ -1,9 +1,11 @@
 // C/C++
 #include <numeric>
+#include <optional>
 
 // snap
 #include <snap/hydro/flux_positivity.hpp>
 #include <snap/hydro/hydro.hpp>
+#include <snap/hydro/sweep.hpp>
 #include <snap/layout/layout.hpp>
 #include <snap/layout/seam_register.hpp>
 #include <snap/mesh/meshblock.hpp>
@@ -71,7 +73,8 @@ void ScalarImpl::reset() {
   _flux2 = register_buffer("F2", freg.totals()[1]);
   _flux3 = register_buffer("F3", freg.totals()[2]);
   _div = register_buffer(
-      "D", torch::zeros({nvar(), nc3, nc2, nc1}, torch::kFloat64));
+      "D", torch::zeros({nvar(), nc3, nc2, nc1},
+                        pmb->policy.storage(Quantity::kScalarState)));
   // the census is a slot of the block's EfStatus, registered as this buffer
   register_buffer("positivity_hits",
                   pmb->pefs->bind(EfStatus::kScalarPosHits,
@@ -97,11 +100,22 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
   auto face_u = ph->fp32() ? pmb->policy.cast(Quantity::kFlux, u) : u;
   auto face_rho = rho.to(face_u.scalar_type());
   // r = q_face / rho_face; q / rho of cell averages is second order (S177)
+  std::optional<CutCellReconstruction> cut;
+  if (auto eb = pmb->eb_geometry())
+    cut.emplace(
+        *eb, face_u / face_rho,
+        std::max(precon1->pinterp1->stencils(), precon->pinterp1->stencils()) /
+                2 +
+            1,
+        std::array<torch::Tensor, 3>{pmb->pcoord->dx1f, pmb->pcoord->dx2f,
+                                     pmb->pcoord->dx3f},
+        eb->panel >= 0 ? pmb : nullptr);
   auto face_r = [&](int dim) {
     auto recon = dim == DIM1 ? precon1 : precon;
     auto rf = recon->forward(face_rho, dim), r = face_u / face_rho;
-    return torch::where(rf > 0., recon->forward(face_u, dim) / rf,
-                        torch::stack({r.roll(1, dim), r}));
+    auto lr = torch::where(rf > 0., recon->forward(face_u, dim) / rf,
+                           torch::stack({r.roll(1, dim), r}));
+    return cut ? cut->faces(lr, dim, recon->pinterp1->stencils() / 2 + 1) : lr;
   };
   // the fluxes, by direction, and the hydro dry-mass rows they ride on: the
   // hydro register's mass.dry.limited@d, row IDN of its total as limit ends
@@ -115,16 +129,20 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
     return hreg.kept(d, "mass.dry.limited")[IDN];
   };
   torch::Tensor rlr[3], mass[3] = {row(1), row(2), row(3)};
-  if (_flux1.defined()) {
+  auto vertical_flux = [&]() {
+    if (!_flux1.defined()) return;
     rlr[0] = face_r(DIM1);
     _flux1.copy_(priemann->forward(rlr[0][ILT], rlr[0][IRT], DIM1, mass[0]));
-  }
+  };
 
   // cubed sphere: DIRECTION-SUFFIXED keys, as the hydro's, resolve the L/R
   // roles across a panel edge (an un-suffixed key swapped them at flip_flag)
-  bool cubed = pmb->get_layout()->options->is_cubed_sphere();
+  auto layout = pmb->get_layout();
+  bool const cubed = layout->options->is_cubed_sphere();
+  bool const overlap = cubed && layout->has_process_group();
+  if (!overlap) vertical_flux();
   Variables send[3];
-  std::vector<CommWorkPtr> works[3];
+  std::vector<CommWorkPtr> works;
   SyncOptions so;
   so.cross_panel_only(true).interpolate(false).type(kScalar);
   for (int d : {1, 2}) {
@@ -135,12 +153,17 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
     send[d]["scalar_wr:-"] = rlr[d][IRT];
     pmb->begin_exchange(send[d], so.dim(3 - d));
   }
+  // Each axis has its own face shape. Post the packed sides together and
+  // wait once at the first finalize. The independent x1 solve only reads
+  // cell averages and the already limited dry mass flux.
+  if (cubed && (_flux2.defined() || _flux3.defined())) {
+    int dim = !_flux2.defined() ? DIM3 : !_flux3.defined() ? DIM2 : 0;
+    pmb->launch_exchange(so.dim(dim), works);
+  }
+  if (overlap) vertical_flux();
   for (int d : {1, 2})
     if (cubed && flux[d]->defined())
-      pmb->launch_exchange(so.dim(3 - d), works[d]);
-  for (int d : {1, 2})
-    if (cubed && flux[d]->defined())
-      pmb->finalize_exchange(send[d], so.dim(3 - d), works[d]);
+      pmb->finalize_exchange(send[d], so.dim(3 - d), works);
 
   // flux-covariance (#289): a scalar rides on the mass flux without its dry
   // row (R4) and adds its own tracer row (HydroImpl::scalar_flux_covariance)
@@ -161,12 +184,7 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
                    dcov);
   }
 
-  // S step (4), boundary.prescribed on this register too (S.rst rev 2.5
-  // section 4: every register instance): every tracer row is 0 on the wall
-  // and solid faces, as the hydro's species rows are
-  supply_prescribed(freg, pmb,
-                    other.count("solid") ? other.at("solid") : torch::Tensor(),
-                    {});
+  supply_prescribed(freg, pmb, {});
   for (int d = 0; d < 3; ++d)
     if (flux[d]->defined()) freg.apply_prescribed(d + 1);
 
@@ -209,7 +227,11 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
 
   put(_div, pcoord->divergence(_flux1, _flux2, _flux3));
   auto ds = torch::zeros_like(_div);
-  ds.index(cells) = -dt * _div.index(cells);
+  auto dcells = ds.index(cells);  // the product in place, no temporary
+  if (_div.requires_grad() || _div._fw_grad(0).defined() || dt.on_device())
+    dcells.copy_(-dt * _div.index(cells));
+  else
+    at::mul_out(dcells, _div.index(cells), -dt.value());
   return ds;
 }
 

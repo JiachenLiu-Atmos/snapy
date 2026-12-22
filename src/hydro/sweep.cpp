@@ -6,6 +6,9 @@
 #include <limits>
 
 // snap
+#include <snap/eb/geometry.hpp>
+#include <snap/eb/sphere_reconstruction.hpp>
+#include <snap/eb/sphere_transport.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/mesh/meshblock.hpp>
 #include <snap/recon/conversion.hpp>
@@ -13,6 +16,191 @@
 #include "hydro.hpp"
 
 namespace snap {
+
+// The position and least-squares coefficients are fixed by the fluid
+// polyhedra. Store only fluid cells whose reconstructed states can replace a
+// regular face stencil. For a closed face the neighbour index is the cell
+// itself, which also excludes that neighbour from the local extrema.
+//
+// The fit measures centroid offsets in units of the cell widths. On a
+// stretched grid (dx2 = 16 dx1, say) the fluid centroid of an x1 neighbour
+// can sit a small fraction of dx2 away along x2. Weighted by the physical
+// distance, that neighbour would then set the x2 slope by itself, and the
+// slope extrapolated across the cell to an open x2 face made a mode of the
+// cells beside a mirror face grow from round-off. On a uniform grid the
+// scaling leaves the fit unchanged.
+struct CutCellStencil {
+  torch::Tensor cells, positions;
+  std::vector<torch::Tensor> neighbours, coefficients;
+  std::vector<torch::Tensor> face_offsets;
+  int width;
+  std::shared_ptr<SphereStencil> sphere;
+  explicit CutCellStencil(int w) : width(w) {}
+
+  CutCellStencil(EBGeometry const& g, torch::Tensor const& state, int w,
+                 std::array<torch::Tensor, 3> const& cell_width)
+      : width(w) {
+    auto irregular = g.flags.ne(0);
+    auto affected = irregular.clone();
+    for (int axis = 0; axis < 3; ++axis) {
+      if (irregular.size(axis) == 1) continue;
+      for (int shift = -w - 1; shift <= w + 1; ++shift)
+        affected.logical_or_(irregular.roll(shift, axis));
+    }
+    cells = (affected & g.volume_fraction.gt(0.)).flatten().nonzero().flatten();
+    auto x = g.cell_centroid.flatten(1);
+    positions = x.index_select(1, cells);
+    auto ids = torch::arange(irregular.numel(), cells.options())
+                   .reshape(irregular.sizes());
+    // [3, cells]: the width of each stored cell along x1, x2, x3
+    auto h = torch::ones_like(positions);
+    for (int d = 0; d < 3; ++d) {
+      int axis = 2 - d;
+      if (irregular.size(axis) == 1 || !cell_width[d].defined()) continue;
+      TORCH_CHECK(cell_width[d].numel() == irregular.size(axis),
+                  "cut-cell widths do not match the geometry along x", d + 1);
+      std::vector<int64_t> shape(3, 1);
+      shape[axis] = -1;
+      h[d] = cell_width[d]
+                 .to(x.options())
+                 .view(shape)
+                 .expand(irregular.sizes())
+                 .reshape(-1)
+                 .index_select(0, cells);
+    }
+    auto matrix = torch::zeros({cells.numel(), 3, 3}, x.options());
+    auto add_face = [&](torch::Tensor const& centroid,
+                        torch::Tensor const& active) {
+      auto dx = centroid.flatten(1).index_select(1, cells) - positions;
+      auto mask = active.flatten().index_select(0, cells);
+      face_offsets.push_back(torch::where(mask, dx, 0.).to(state.options()));
+    };
+    for (int d = 0; d < 3; ++d) {
+      int axis = 2 - d, n = irregular.size(axis);
+      if (n == 1) continue;
+      for (int step : {-1, 1}) {
+        auto open = g.face_fraction[d].narrow(axis, step > 0, n) > 0.;
+        add_face(g.face_centroid[d].narrow(axis + 1, step > 0, n), open);
+        open.select(axis, step > 0 ? n - 1 : 0).fill_(false);
+        auto neighbour = torch::where(open, ids.roll(-step, axis), ids)
+                             .flatten()
+                             .index_select(0, cells);
+        auto dx = ((x.index_select(1, neighbour) - positions) / h).t();
+        auto dist2 = dx.square().sum(1, true);
+        auto weighted = dx / torch::where(dist2 > 0., dist2, 1.);
+        matrix.add_(weighted.unsqueeze(-1) * dx.unsqueeze(-2));
+        coefficients.push_back(weighted.unsqueeze(-1));
+        neighbours.push_back(neighbour);
+      }
+    }
+    add_face(g.wall_centroid, g.flags.eq(1));
+    // A missing direction (including a degenerate axis) has zero slope.
+    auto inverse = torch::linalg_pinv(matrix, 1.e-12, true);
+    // Back from slopes per cell width to slopes per unit length.
+    for (auto& c : coefficients)
+      c = (torch::matmul(inverse, c).squeeze(-1).t() / h).to(state.options());
+  }
+};
+
+CutCellReconstruction::CutCellReconstruction(
+    EBGeometry const& geometry, torch::Tensor const& state, int width,
+    std::array<torch::Tensor, 3> const& cell_width, MeshBlockImpl const* sphere,
+    bool velocity)
+    : _geometry(geometry), _state(state) {
+  if (sphere) {
+    auto& cached = geometry.reconstruction_stencil;
+    if (!cached || !cached->sphere || cached->width < width) {
+      cached = std::make_shared<CutCellStencil>(width);
+      cached->sphere =
+          std::make_shared<SphereStencil>(*sphere, geometry, width);
+    }
+    _stencil = cached;
+    _mapped = std::make_shared<SphereReconstruction>(*cached->sphere, state,
+                                                     velocity);
+    return;
+  }
+  auto& cached = geometry.reconstruction_stencil;
+  // EBGeometry::to and set_embedded_boundary install fresh geometry objects.
+  if (!cached || cached->width < width ||
+      cached->cells.device() != state.device() ||
+      (!cached->coefficients.empty() &&
+       cached->coefficients.front().scalar_type() != state.scalar_type()))
+    cached =
+        std::make_shared<CutCellStencil>(geometry, state, width, cell_width);
+  _stencil = cached;
+  auto flat = _state.flatten(1);
+  _packed = flat.index_select(1, cached->cells);
+  _lower = _upper = _packed;
+  _gradient =
+      torch::zeros({state.size(0), 3, cached->cells.numel()}, state.options());
+  for (size_t i = 0; i < cached->neighbours.size(); ++i) {
+    auto neighbour = flat.index_select(1, cached->neighbours[i]);
+    _lower = torch::minimum(_lower, neighbour);
+    _upper = torch::maximum(_upper, neighbour);
+    _gradient.add_((neighbour - _packed).unsqueeze(1) *
+                   cached->coefficients[i]);
+  }
+  // Limit the gradient once per cell and component (Barth-Jespersen).
+  // Clipping faces separately lets an outgoing face export high-pressure
+  // gas even when the donor is at a local pressure minimum.
+  auto rise = torch::zeros_like(_packed), fall = torch::zeros_like(_packed);
+  for (auto const& dx : cached->face_offsets) {
+    auto delta = (_gradient * dx).sum(1);
+    rise = torch::maximum(rise, delta);
+    fall = torch::maximum(fall, -delta);
+  }
+  auto limit = [](torch::Tensor const& peak, torch::Tensor const& room) {
+    auto exceeds = peak > room;
+    return torch::where(exceeds, room / torch::where(exceeds, peak, 1.), 1.);
+  };
+  auto factor = torch::minimum(limit(rise, _upper - _packed),
+                               limit(fall, _packed - _lower));
+  _gradient.mul_(factor.unsqueeze(1));
+}
+
+torch::Tensor CutCellReconstruction::evaluate(
+    torch::Tensor const& points) const {
+  auto const& ids = _stencil->cells;
+  auto dx = (points.flatten(1).index_select(1, ids) - _stencil->positions)
+                .to(_state.options());
+  auto value = torch::clamp(_packed + (_gradient * dx).sum(1), _lower, _upper);
+  auto out = _state.contiguous().clone();
+  out.flatten(1).index_copy_(1, ids, value);
+  return out;
+}
+
+torch::Tensor CutCellReconstruction::faces(torch::Tensor const& regular,
+                                           int dim, int width) const {
+  if (_mapped) return _mapped->faces(regular, dim);
+  int d = 3 - dim, n = _state.size(dim);
+  auto const& centroid = _geometry.face_centroid[d];
+  auto left = evaluate(centroid.narrow(dim, 1, n)).roll(1, dim);
+  auto right = evaluate(centroid.narrow(dim, 0, n));
+  return torch::where(irregular_faces(dim, width), torch::stack({left, right}),
+                      regular);
+}
+
+torch::Tensor CutCellReconstruction::irregular_faces(int dim, int width) const {
+  int d = 3 - dim, n = _state.size(dim);
+  auto irregular = _geometry.flags.ne(0);
+  auto use = _geometry.face_fraction[d].narrow(dim - 1, 0, n).ne(1.);
+  // The stencil for both sides spans the face, donor cells i-1 and i.
+  for (int offset = 1 - width; offset <= width; ++offset)
+    use.logical_or_(irregular.roll(offset, dim - 1));
+  return use;
+}
+
+torch::Tensor CutCellReconstruction::wall_gradient(
+    int row, const torch::Tensor& cells) const {
+  // Every active Cartesian wall cell belongs to the sorted reconstruction
+  // stencil.
+  return _gradient[row].index_select(
+      1, torch::searchsorted(_stencil->cells, cells));
+}
+
+torch::Tensor CutCellReconstruction::wall_state() const {
+  return _mapped ? _mapped->wall() : evaluate(_geometry.wall_centroid);
+}
 
 // the static face gauge: the mean pressure0 of the two cells beside each face
 // along `axis` (the first face repeats the first cell)
@@ -47,6 +235,17 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   auto& monitor = hydro.flux_register().monitor();
   auto recon = dim == DIM1 ? hydro.precon1 : hydro.precon23;
   // conversion order 4: x2/x3 faces read density-weighted u and q (#289)
+  if (hydro.options->perturbation() && perturb) {
+    // static column (CANOE-77): rho', u, p' along the sweep; the row's
+    // reference is the face background, its density the face total
+    auto wp = w.clone();
+    wp[IDN] = perturb->density_delta, wp[IPR] = perturb->pressure_delta;
+    auto lr = recon->forward(wp, dim, /*floor=*/false);
+    auto c = hydro.column_cells_as(w);
+    lr.select(1, IDN) += c[0].view({1, 1, -1});
+    background = c[1].view({1, 1, -1}).expand_as(w[IPR]).contiguous();
+    return lr;
+  }
   auto const* conv = dim == DIM1 ? nullptr : hydro.conversion4();
   auto const& in = conv ? conv->horizontal_input(w) : w;
   if (!hydro.fp32() || !perturb) {
@@ -122,11 +321,21 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
                    torch::Tensor flux, torch::Tensor face_pressure,
                    torch::Tensor& background,
                    IdealMoistPerturbations const* perturb,
-                   torch::Tensor central) {
+                   torch::Tensor central, torch::Tensor u_eff,
+                   torch::Tensor face_departure) {
   // the solve's events (C5): hllc's clamped contact pressure, roe's LLF
   auto post_events = [&] {
     post_riemann_events(*hydro.priemann, hydro.flux_register().monitor());
   };
+  if (auto g = hydro.pmb->eb_geometry(); g && g->panel >= 0) {
+    TORCH_CHECK(!u_eff.defined(),
+                "the energy split is not on the cubed-sphere panel path");
+    sphere_riemann(hydro, lr, dim, flux, face_pressure, central);
+    post_events();
+    return;
+  }
+  TORCH_CHECK(!u_eff.defined() || perturb,
+              "the energy split is a split-path solve");
   if (!perturb) {
     hydro.priemann->forward(lr[ILT], lr[IRT], dim, flux, face_pressure,
                             central);
@@ -153,30 +362,30 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
   }
   if (hydro.fp32()) lr = lr.to(torch::kFloat32);
   hydro.priemann->forward_perturbations(lr[ILT], lr[IRT], dim, flux, background,
-                                        face_pressure, central);
+                                        face_pressure, central, u_eff);
   post_events();
-  // Public face pressure and all implicit/energy consumers keep TOTALS.
+  // Public face pressure and all implicit/energy consumers keep TOTALS; the
+  // sphere's radial metric reads the departure itself (lane 5, L5.3)
+  if (face_departure.defined()) face_departure.copy_(face_pressure);
   if (face_pressure.defined() && face_pressure.numel())
     face_pressure += background;
 }
 
 void solve_faces(HydroImpl& hydro, FaceDir const& dir,
-                 torch::Tensor const& faces, Variables const& other,
+                 torch::Tensor const& faces,
                  IdealMoistPerturbations const* perturb,
                  torch::Tensor& background, bool central,
                  FaceHook const& before_solve) {
-  auto pmb = hydro.pmb;
-  bool has_solid = other.count("solid");
-  auto wlr =
-      has_solid ? pmb->pib->forward(faces, dir.dim, other.at("solid")) : faces;
+  auto wlr = faces;
   if (dir.disabled) return;
   if (before_solve) before_solve(wlr, dir.dim);
   int d = 4 - dir.dim;
   auto& reg = hydro.flux_register();
   // riemann.central@d, kept for A until the next stage (R-2, C5)
-  riemann_solve(
-      hydro, wlr, dir.dim, reg.slot(d, "riemann"), torch::Tensor(), background,
-      perturb, central ? reg.part_slot(d, "riemann.central") : torch::Tensor());
+  riemann_solve(hydro, wlr, dir.dim, reg.slot(d, "riemann"), torch::Tensor(),
+                background, perturb,
+                central ? reg.part_slot(d, "riemann.central") : torch::Tensor(),
+                hydro.energy_split() ? hydro.u_eff(dir.dim) : torch::Tensor());
   reg.post_slot(d, "riemann");
 }
 

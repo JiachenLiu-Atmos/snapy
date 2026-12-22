@@ -150,6 +150,48 @@ class CoordinateImpl {
 
   //! data
   torch::Tensor cosine_cell_kj, cosine_face2_kj, cosine_face3_kj;
+  //! the grid masters below in `like`'s dtype and device, converted once
+  //! and reused until the master changes (the FP32 stage of lane 2 reads
+  //! these; with a matching dtype the master itself is returned)
+  torch::Tensor x1f_as(torch::Tensor const& like) const {
+    return x1f_cast_.get(x1f, like);
+  }
+  torch::Tensor x1v_as(torch::Tensor const& like) const {
+    return x1v_cast_.get(x1v, like);
+  }
+  torch::Tensor dx1f_as(torch::Tensor const& like) const {
+    return dx1f_cast_.get(dx1f, like);
+  }
+  torch::Tensor dx1v_as(torch::Tensor const& like) const {
+    return dx1v_cast_.get(dx1v, like);
+  }
+  torch::Tensor dx2f_as(torch::Tensor const& like) const {
+    return dx2f_cast_.get(dx2f, like);
+  }
+  torch::Tensor dx3f_as(torch::Tensor const& like) const {
+    return dx3f_cast_.get(dx3f, like);
+  }
+  torch::Tensor face_area1_as(torch::Tensor const& like) const {
+    return area1_cast_.get(face_area1(), like);
+  }
+  torch::Tensor face_area2_as(torch::Tensor const& like) const {
+    return area2_cast_.get(face_area2(), like);
+  }
+  torch::Tensor face_area3_as(torch::Tensor const& like) const {
+    return area3_cast_.get(face_area3(), like);
+  }
+  torch::Tensor face_moment2_x1_as(torch::Tensor const& like) const {
+    // face_moment2_x1() builds a new tensor per call; one master per grid
+    // so the conversion below happens once
+    auto m = cached_geometry_(_fm2_cache, [&] { return face_moment2_x1(); });
+    return fm2_cast_.get(m, like);
+  }
+  torch::Tensor cell_volume_as(torch::Tensor const& like) const {
+    return volume_cast_.get(cell_volume(), like);
+  }
+  torch::Tensor cosine_cell_kj_as(torch::Tensor const& like) const {
+    return cos_cast_.get(cosine_cell_kj, like);
+  }
   //! the exact sines of the same angles (ones for orthogonal types)
   torch::Tensor sine_cell_kj, sine_face2_kj, sine_face3_kj;
 
@@ -213,6 +255,12 @@ class CoordinateImpl {
   std::array<torch::Tensor, 3> zero_cosines_() const;
 
   //! module methods
+  //! rebuild the grid-fixed buffers (reset(), and MeshBlock::to after a move).
+  //! Contract: the grid, and so every constant built from it, is fixed for the
+  //! block's lifetime; it changes only through reset() (new buffers) or a move.
+  //! Buffers built only in reset() are FP64 there; a later dtype conversion
+  //! converts those cached values, it does not recompute them.
+  virtual void build_grid_constants() {}
   virtual torch::Tensor center_width1() const;
   virtual torch::Tensor center_width1(int is, int ie) const {
     return center_width1().slice(2, is, ie);
@@ -379,6 +427,14 @@ class CoordinateImpl {
   torch::Tensor divergence(torch::Tensor flux1, torch::Tensor flux2,
                            torch::Tensor flux3) const;
 
+  //! the divergence into dtype
+  torch::Tensor divergence_(torch::Tensor flux1, torch::Tensor flux2,
+                            torch::Tensor flux3, torch::Dtype dtype) const;
+  //! divergence in the fluxes' own dtype, whatever the precision policy:
+  //! lane 2 (b)'s FP64 reference energy flux
+  torch::Tensor wide_divergence(torch::Tensor flux1, torch::Tensor flux2,
+                                torch::Tensor flux3) const;
+
   //! divergence's x1 term before the division by the cell volume:
   //! A_{i+1} F_{i+1} - A_i F_i over the interior cells (last axis), with the
   //! caller's face areas `area1`. Mixed-precision divergence and gravity
@@ -401,18 +457,23 @@ class CoordinateImpl {
 
  protected:
   mutable TensorCastCache area1_cast_, area2_cast_, area3_cast_, volume_cast_;
+  torch::Tensor x1_moment2_, x1_shift_;  // radial grids: x1 constants, reset()
+  mutable TensorCastCache x1f_cast_, x1v_cast_, dx1f_cast_, dx1v_cast_,
+      dx2f_cast_, dx3f_cast_, cos_cast_, fm2_cast_;
 
   //! one cached face_area1/2/3() or cell_volume() and its grid inputs
   struct GeomCache {
-    torch::Tensor value, dx1, dx2, dx3;
+    torch::Tensor value, dx1, dx2, dx3, fraction;
     c10::Device device = c10::kCPU;
     c10::ScalarType dtype = c10::kDouble;
-    int64_t v1 = -1, v2 = -1, v3 = -1, vv = -1;
+    int64_t v1 = -1, v2 = -1, v3 = -1, vv = -1, vf = -1;
   };
-  mutable GeomCache _area1_cache, _area2_cache, _area3_cache, _vol_cache;
+  mutable GeomCache _area1_cache, _area2_cache, _area3_cache, _vol_cache,
+      _fm2_cache;
   //! the cached value of `build()`, rebuilt when dx1f/dx2f/dx3f change
-  torch::Tensor cached_geometry_(
-      GeomCache& c, std::function<torch::Tensor()> const& build) const;
+  torch::Tensor cached_geometry_(GeomCache& c,
+                                 std::function<torch::Tensor()> const& build,
+                                 torch::Tensor const& fraction = {}) const;
 };
 using Coordinate = std::shared_ptr<CoordinateImpl>;
 

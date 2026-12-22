@@ -106,39 +106,25 @@ Figure 2: Ownership stack
 Core Data Model
 ---------------
 
-Each process owns ``blocks_per_process`` local blocks. The layout options encode
-two coordinate systems:
+Each process owns ``blocks_per_process`` local blocks.
+The ``process_rank`` identifies the owner in the process group.
+The ``block_rank`` identifies a block in the global partition. They
+coincide when each process owns one block.
 
-* process coordinates: which process owns a region of the global partition
-* local-block coordinates: which block inside that process owns a local shard
-
-.. note::
-
-   One restriction applies to the x1 axis. The x1 reference relay and the x1
-   seam exchange address block ranks as process ranks, which are equal only at
-   one block per process. A run that both splits x1 across processes
-   (``nb1 > 1``) and owns more than one block per process is therefore refused
-   at setup with "the x1 reference relay addresses block ranks as process
-   ranks: one block per process only". Split x1 across processes, or use
-   multiple blocks per process on x2/x3, but not both at once.
-
-This leads to two useful rank mappings:
-
-* ``process_rank``: rank in the distributed process group
-* ``block_rank``: logical rank in the full partitioned mesh
-
-The logical block rank is what topology calculations operate on. The process
-rank is what remote communication uses. The bridge between them is the layout's
-mapping helpers:
+The layout uses three C++ helpers to map between the global block
+rank, the process rank and the local index.
 
 * ``owner_process_rank(block_rank)``
 * ``local_block_index(block_rank)``
 * ``global_block_rank(process_rank, local_block)``
 
-These mappings let a single transport API cover both local and remote
-neighbors. A caller can ask for the neighbor of a logical block, then decide
-whether the transport is a same-process copy or a remote process-group
-operation.
+Each process normally owns consecutive block ranks. A cubed sphere
+with six whole faces on two processes automatically assigns faces
+0, 1, 3 to process 0 and 2, 4, 5 to process 1. Each process then owns
+a group of three mutually adjacent faces. The placement changes the
+mapping between local indices and global ranks while preserving every
+global face ID. Use the mapping helpers for both horizontal and vertical
+exchanges, including the x1 reference relay on grids with split columns.
 
 Execution Model
 ---------------
@@ -233,8 +219,13 @@ Flowchart 2: Exchange decision tree
           | finalize deserialize |
           +----------------------+
 
-This API keeps the simple caller path intact as well: ``exchange(vars, opts)``
-remains a wrapper that performs begin, launch, and finalize in sequence.
+The wrapper ``exchange(vars, opts)`` runs the three phases in sequence.
+Hydro and passive tracers share each state exchange, both at primitive
+initialization and when refreshing the conserved state. Their buffers,
+data types and tags stay distinct. On a subdivided cubed sphere, the
+first exchange fills the within-panel ghosts. The second uses those
+ghosts when packing the wider strips needed for interpolation across
+panel seams.
 
 Local And Remote Paths
 ----------------------
@@ -246,10 +237,10 @@ deserialization rules apply to both transport modes.
 Local path
 ~~~~~~~~~~
 
-For local neighbors, the layout registers each participating block in a
-per-process rendezvous table keyed by exchange configuration. Once all local
-participants for that exchange are present, the leader performs direct buffer
-copies between the matching send and receive buffers.
+The layout registers each participating block in a per-process table
+keyed by exchange configuration. Once all local blocks arrive, each CPU
+worker copies its incoming buffers. On a GPU, the last worker schedules
+all matching copies on its stream and signals completion to its peers.
 
 This avoids two problems:
 
@@ -259,35 +250,32 @@ This avoids two problems:
 Remote path
 ~~~~~~~~~~~
 
-For remote neighbors, the layout launches process-group operations. The layout
-already knows the sender/receiver offsets, buffer shapes, and topology remap
-rules, so it is the right layer to decide ordering.
+For each block the layout posts the sends and receives for all remote
+sides of an exchange before waiting. UCX can coalesce these requests,
+sharing a CUDA stream synchronization. Gloo uses individual requests.
+One-way transfers retain separate sender and receiver roles. The
+per-process lock protects submission and is released before computing
+independent work or waiting for completion.
 
-The design rule is simple: local and remote paths must produce the same receive
-buffers for the same logical exchange.
+The schedule applies to FP32 and FP64 on all layouts, independently of
+acoustic filtering. For example, when a column spans several blocks,
+the solver can reconstruct horizontal faces while the blocks exchange
+fluxes at their shared vertical faces.
 
-Cubed-Sphere LR-State Exchange
-------------------------------
+Cubed-Sphere Face Exchange
+--------------------------
 
-The cubed-sphere case adds another requirement: reconstructed LR interface
-states in ``DIM2`` and ``DIM3`` cannot be treated as completely independent
-one-shot exchanges. The face remap is topology-sensitive and the staged order
-must be preserved.
+An x2 side can meet a neighbor's x3 side. For both hydro and passive
+tracer fluxes, each block performs the following steps.
 
-The current design keeps that staged order but still routes it through the
-block-owned exchange interface:
-
-1. Hydro reconstructs LR state tensors
-2. ``MeshBlock`` begins the ``DIM2`` and ``DIM3`` exchanges
-3. ``Layout`` launches local and remote work using topology-aware remap rules
-4. ``MeshBlock`` finalizes in the required order
-5. Hydro continues with flux evaluation
-
-That preserves the correct ownership:
-
-* Hydro owns reconstruction math
-* ``MeshBlock`` owns exchange lifecycle
-* ``Layout`` owns cubed-sphere remap and transport
+1. Reconstruct the horizontal left and right states. Pack each direction
+   separately so it uses the correct face coordinates and edge ordering.
+2. Launch one exchange for all active horizontal sides. On distributed
+   meshes, compute the independent vertical flux while remote work is
+   outstanding.
+3. Wait once, unpack each direction into its face states, then evaluate
+   horizontal fluxes. Tracers follow the same remapping as hydro without
+   the velocity or momentum rotation.
 
 Correctness Invariants
 ----------------------

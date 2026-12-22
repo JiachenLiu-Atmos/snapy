@@ -1,4 +1,5 @@
 // C/C++
+#include <algorithm>
 #include <string>
 
 // yaml
@@ -83,11 +84,21 @@ void initialize_block(MeshBlock block, Variables& vars,
       {nvar, nc3, nc2, nc1},
       torch::TensorOptions().dtype(torch::kFloat64).device(device));
 
-  auto L = torch::sqrt(((x2v - xc) / xr).square() + ((x1v - zc) / zr).square());
   auto temp = Ts - grav * x1v / cp;
 
   w[IPR] = p0 * torch::pow(temp / Ts, cp / Rd);
-  temp += torch::where(L <= 1, dT * (torch::cos(L * M_PI) + 1.) / 2., 0);
+  if (config["problem"]["robert"].as<bool>(false)) {
+    // The archived Robert warm bubble (ef23e22a, examples/robert.py).
+    // dT is a potential-temperature increment. xr is the radius of the
+    // constant core and zr the Gaussian decay length beyond the core.
+    auto r = torch::sqrt((x2v - xc).square() + (x1v - zc).square());
+    auto tail = (r - xr).clamp_min(0.) / zr;
+    temp += dT * (temp / Ts) * torch::exp(-tail.square());
+  } else {
+    auto L =
+        torch::sqrt(((x2v - xc) / xr).square() + ((x1v - zc) / zr).square());
+    temp += torch::where(L <= 1, dT * (torch::cos(L * M_PI) + 1.) / 2., 0);
+  }
   w[IDN] = w[IPR] / (Rd * temp);
 
   vars["hydro_w"] = w;
@@ -139,8 +150,12 @@ int main(int argc, char** argv) {
   mesh->make_outputs(vars, current_time);
 
   int cycle = mesh->blocks.front()->cycle;
+  auto const tlim = mesh->blocks.front()->pintg->options->tlim();
+  bool const exact_stop = config["problem"]["exact-stop"].as<bool>(false);
   while (!mesh->blocks.front()->pintg->stop(cycle, current_time)) {
     auto dt = mesh->max_time_step(vars);
+    if (exact_stop && tlim > current_time)
+      dt = std::min(dt, tlim - current_time);
     mesh->print_cycle_info(vars, current_time, dt);
 
     for (int stage = 0; stage < mesh->blocks.front()->pintg->stages.size();

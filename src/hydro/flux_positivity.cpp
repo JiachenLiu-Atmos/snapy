@@ -6,6 +6,7 @@
 // snap
 #include <snap/snap.h>
 
+#include <snap/eb/geometry.hpp>
 #include <snap/mesh/meshblock.hpp>
 
 #include "flux_positivity.hpp"
@@ -55,9 +56,10 @@ torch::Tensor flux_positivity_theta(torch::Tensor const& u,
     int dim = 3 - d;
     auto [lo, hi] = faces(pcoord, dim);
     int nf = hi - lo + 2;  // faces lo..hi+1
-    auto area = d == 0   ? pcoord->face_area1(lo, lo + nf)
-                : d == 1 ? pcoord->face_area2(lo, lo + nf)
-                         : pcoord->face_area3(lo, lo + nf);
+    // the areas in u's dtype (the FP64 masters themselves on an FP64 state)
+    auto area = d == 0   ? pcoord->face_area1_as(u).slice(2, lo, lo + nf)
+                : d == 1 ? pcoord->face_area2_as(u).slice(1, lo, lo + nf)
+                         : pcoord->face_area3_as(u).slice(0, lo, lo + nf);
     auto af = area * flux[d]->slice(dim, lo, lo + nf);
     out.slice(dim, lo, hi + 1) +=
         af.slice(dim, 1, nf).relu() + af.slice(dim, 0, nf - 1).neg().relu();
@@ -65,7 +67,7 @@ torch::Tensor flux_positivity_theta(torch::Tensor const& u,
 
   // 1 where nothing drains, ghosts included; stop 4096 ulp short of zero
   double margin = kPositivityRoundoffUlp * machine_epsilon(u.scalar_type());
-  auto avail = u.relu() * pcoord->cell_volume() * (1. - margin);
+  auto avail = u.relu() * pcoord->cell_volume_as(u) * (1. - margin);
   auto drain = dt.mul_into(out);
   if (drain_out) *drain_out = drain;
   // finfo(dtype).tiny: 1e-300 was 0 in float32 (only where() discards it)
@@ -191,7 +193,25 @@ torch::Tensor PositivityLimiter::theta(PositivityInputs const& in,
   // where the dry air drains too, drain as far as the poorer neighbour repays
   auto td = flux_positivity_theta(in.rho_dry, in.mass[0], in.mass[1],
                                   in.mass[2], pc, in.dt);
-  auto phi = flux_positivity_share(in.u / in.rho_dry);
+  auto q = in.u / in.rho_dry;
+  torch::Tensor phi;
+  if (auto eb = pmb_->eb_geometry()) {
+    // Only fluid neighbours with an open shared face can replenish a donor.
+    // A covered placeholder has no mixing ratio and must not suppress the
+    // relaxation for a tracer proportional to the dry mass.
+    auto low = q;
+    for (int d = 0; d < 3; ++d) {
+      int axis = 3 - d, n = q.size(axis);
+      if (n == 1) continue;
+      for (int step : {-1, 1}) {
+        auto open = eb->face_fraction[d].narrow(axis - 1, step > 0, n).gt(0.);
+        low = torch::where(open, torch::minimum(low, q.roll(-step, axis)), low);
+      }
+    }
+    phi = torch::where(q > 0., (low / q).clamp(0., 1.), 0.);
+  } else {
+    phi = flux_positivity_share(q);
+  }
   // nothing refills settling mass: a cell it drains keeps the plain theta
   if (in.fsed1.defined()) {
     auto out = in.fsed1.clamp_min(0.).roll(-1, 3) + (-in.fsed1).clamp_min(0.);
@@ -208,11 +228,16 @@ void PositivityLimiter::census_(PositivityInputs const& in,
     status_->slot(hits_) += (theta.index(cells) < 1.).sum();
     return;
   }
-  auto wide = PrecisionPolicy::wide(theta.device());
+  // the counters are wide; the FP32 perturbation form reduces in its stored
+  // dtype and adds the 0-d results (no FP64 field inside a stage, lane 3)
+  auto wide = pmb_->phydro->fp32_perturbation()
+                  ? theta.scalar_type()
+                  : PrecisionPolicy::wide(theta.device());
   auto ti = theta.index(cells).to(wide);
   status_->slot(hits_) += (ti < 1.).sum();
   // severe: theta < 0.9 and withheld mass above round-off of the gas (#256)
-  auto cell_mass = (in.rho_dry[0] + in.u.sum(0)) * pmb_->pcoord->cell_volume();
+  auto cell_mass =
+      (in.rho_dry[0] + in.u.sum(0)) * pmb_->pcoord->cell_volume_as(in.u);
   auto withheld = ((1. - theta) * drain).index(cells).to(wide);
   auto above = withheld > positivity_roundoff(in.u.scalar_type()) *
                               cell_mass.unsqueeze(0).index(cells).to(wide);
@@ -245,7 +270,9 @@ void PositivityLimiter::post_(FluxRegister& reg, PositivityInputs const& in,
     if (d == 1 && hits_ == EfStatus::kPosHits) {
       // the flux theta removes (>= 0 while the ghost theta is in [0,1])
       auto cells = pmb_->part({0, 0, 0}, PartOptions().exterior(false));
-      auto wide = PrecisionPolicy::wide(theta.device());
+      auto wide = pmb_->phydro->fp32_perturbation()
+                      ? f.scalar_type()
+                      : PrecisionPolicy::wide(theta.device());
       auto pre = f.abs();
       auto cut = pre - (f * factor).to(f.scalar_type()).abs();
       status_->slot(EfStatus::kLimFlux) += pre.index(cells).to(wide).sum();

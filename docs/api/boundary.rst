@@ -20,23 +20,141 @@ BoundaryFuncOptions
       :return: Direction index
       :rtype: int
 
-InternalBoundaryOptions
-~~~~~~~~~~~~~~~~~~~~~~~
+EmbeddedBoundaryGeometry
+~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. class:: InternalBoundaryOptions
+Install stationary Cartesian obstacles before initialization. Supply a level
+set at all block vertices, including ghost vertices. Positive values denote
+fluid. Tensor spatial axes are (x3, x2, x1). For a two-dimensional obstacle,
+extrude the level set through both vertices of the inactive axis.
 
-   Internal boundary configuration options.
+.. code-block:: python
 
-   .. staticmethod:: from_yaml(filename: str, verbose: bool = False) -> InternalBoundaryOptions
+   z, y, x = (block.buffer("coord." + name) for name in ("x3f", "x2f", "x1f"))
+   zz, yy, xx = torch.meshgrid(z, y, x, indexing="ij")
+   phi = xx.square() + yy.square() - radius**2
+   geometry = snapy.EmbeddedBoundaryGeometry.from_level_set(phi, x, y, z)
+   block.set_embedded_boundary(geometry)
 
-      Load InternalBoundaryOptions from a YAML file.
+For Cartesian terrain beneath a height graph, use
+``from_height_field(height, x1f, x2f, x3f)``. Here x1 is vertical and
+``height[k, j]`` is the elevation at horizontal vertex ``(x2f[j], x3f[k])``.
+With vertical gravity, the solver reconstructs the pressure perturbation
+at the wall from two fluid-volume averages and the normal momentum equation.
+It uses the total density and pressure, so it also holds where the
+composition of a moist atmosphere varies along the wall.
+The wall acceleration includes the local terrain curvature and horizontal
+wind. Where the upper fluid stencil is unavailable or the reconstructed
+state is inadmissible, the solver uses its limited wall reconstruction.
+Restart files preserve the height graph.
 
-      :param filename: Path to YAML file
-      :type filename: str
-      :param verbose: Enable verbose output
-      :type verbose: bool, optional
-      :return: InternalBoundaryOptions loaded from file
-      :rtype: InternalBoundaryOptions
+For smooth two-dimensional ridges, the Agnesi example sets
+``level-set-velocity: true`` under ``dynamics`` (default ``false``). This uses
+the stationary slip condition :math:`w-u H_x=0` at terrain height :math:`H(x)`.
+Two fluid-volume averages determine a quadratic in height above the terrain
+for :math:`w-u H_x`. Its face averages supply vertical velocity to the
+Riemann solver next to the wall. This option requires Cartesian embedded
+gravity, uniform x2 spacing with at least two ghost cells, and an
+x3-independent height field wholly inside the lowest x1 row. Every terrain
+vertex, including those in ghost columns, must lie below the row's top face.
+
+Alternatively, use ``from_metrics`` with the fluid volume fraction, fluid
+centroid, three staggered face fractions and centroids, outward wall area
+vector, wall centroid, and the three coordinate face arrays. Centroids are in
+physical coordinates. Vector components are ordered (x1, x2, x3). The flag
+values are 0 for regular, 1 for cut or wall-adjacent, and 2 for covered.
+
+On gnomonic-equiangle cubed-sphere blocks, construct the mapped geometry with
+``from_cubed_sphere_level_set(phi, x1f, x2f, x3f, panel)``. Supply radius in
+length units and the two angular face axes in radians. Panel IDs 0 through 5
+denote +X, +Y, -X, +Z, -Y, -Z respectively. Give the level set the same
+physical value on shared vertices, including edges joining different panels.
+The radius must stay positive and both angular coordinates must stay strictly
+between -pi/2 and pi/2 through the ghost faces.
+
+Mapped centroids and wall vectors use global Cartesian XYZ. The three
+``face_area_vector`` arrays store open vector areas pointing in the direction of
+increasing radius, first panel angle, or second panel angle. Each vector is
+the integral of the surface normal over the aperture. The scalar area is
+``background_face_area[d] * face_fraction[d]``. To supply mapped metrics
+directly, use ``from_cubed_sphere_metrics`` with these vector areas after
+``face_centroid``, and the panel ID after the three coordinate axes.
+
+Cubed-sphere transport evaluates the Riemann flux on each open face and the
+pressure force on each stationary wall in a common Cartesian frame. Weighted
+state redistribution uses fluid volumes and physical centroids across panel
+edges and cube corners, including for species and passive tracers. Enable
+flux in every direction with more than one global cell. A single radial
+layer retains pressure forces on both spherical surfaces. Set
+``conserve-axial-momentum: off``, ``flux-covariance: false``, and
+``x1-mass-covariance: false`` for mapped embedded boundaries.
+
+Each block's exchange and reconstruction caches span the entire six-panel
+mesh. Stage exchanges also gather fields over all owned cells into global
+tensors. For a panel with ``n`` cells on each angular axis and ``nr`` radial
+cells, each gathered field has ``6 * n * n * nr`` entries per component on
+each participating block. Account for this replicated memory and communication
+when choosing the resolution and number of blocks per process.
+
+Cartesian embedded boundaries also support vertical implicit correction with
+schemes 1 and 9, HLLC or LMARS wall pressure, and a single block through the
+resolved vertical direction with reflecting ends. See the column and wall
+settings in :doc:`../user_guide/configuration`. Mapped embedded boundaries
+require explicit transport. Both use total-state dynamics with the
+ideal-gas, ideal-moist, or moist-mixture EOS. Explicit transport and vertical
+implicit schemes 1 and 9 support experimental vertical gravity for Cartesian
+FP64 dynamics with any of these three EOS types and any number of vapor and
+condensate species, second-order conversion, and ``x1-mass-covariance``
+disabled. ``flux-covariance`` is supported with explicit transport: it adds
+the x2/x3 covariance, built from the normalized face states, together with
+its O(dx1^2) partner, the corrected-PE gravity work, the pair the regular
+path books (#405). Both are dropped where the x1 stencil reaches a cut or
+covered cell; with the key off, embedded gravity books neither. Gravity requires a resolved, nonperiodic vertical direction and
+zero passive scalars, and a mesh split along x2 or x3 needs at least two
+ghost layers (#422). A mesh split along x1 also needs at least two ghost
+layers (#421, #424); with one, ``set_embedded_boundary`` stops with
+"experimental embedded gravity on a mesh split along x1 needs at least two
+ghost layers: with one, cut cells on the seam make the blocks differ from one
+block (#421)". The well-balanced reference is a dry isothermal
+hydrostatic state with reference-state ``Pref`` at the bottom of the domain
+and the temperature ``eb-background-temperature`` under ``dynamics``. When
+that key is 0 (the default), ``reference-state`` ``Tref`` is used, so it must
+be set for moist decks whose ``Tref`` is the thermodynamic reference 0.
+The reconstruction reads density and pressure as ``q = w / sigma``, with
+``sigma`` the reference's height factor at each cell's fluid centroid. Across
+a reflecting x1 wall, normal to gravity, the ghosts continue ``q``: each takes
+the cubic through the fluid centroid heights of the four owned cells nearest
+the wall in its column, evaluated at the ghost's centroid height, so stretched
+x1 spacing and cut-cell centroids enter through those heights. The cubic is
+evaluated relative to the cell beside the wall, so a uniform ``q`` continues
+exactly and the dry isothermal reference stays at rest to round-off. Another
+hydrostatic column at rest between reflecting x1 walls is balanced to the
+reconstruction's truncation error, with no separate wall term: for states
+sampled at the centroids, its vertical acceleration falls at second order
+with the cell height. A column keeps mirrored ghosts where any of its four
+wall cells holds no fluid, where the continued density or pressure of any of
+its ghosts is not positive, or where the block has fewer than four x1 cells;
+walls parallel to gravity mirror ``q``. Velocity ghosts and wall fluxes are
+unchanged, so no mass crosses the wall. Faces next to cut cells take the
+cut-cell reconstruction, which does not read these ghosts.
+Vapor and condensates are departures from this reference: the potential
+energy, the gravitational work and the redistribution limiter use the total
+density (dry plus species), and a moist column at rest is balanced to
+truncation error. Cut-cell redistribution measures a moist state against the
+reference split by the stage-input vapor mass fractions, with the equation of
+state's energy of that moist state at the reference pressure. A vapor column
+at rest whose total density and pressure equal the reference's therefore
+stays at rest to round-off on cut cells. Condensates depart from zero, as
+before, so a column carrying condensate is not covered. Sedimentation runs on
+cut cells: the settling flux is sealed at closed faces, so the terrain surface
+keeps what settles in the lowest fluid cell of each column like the flat
+floor, covered cells never donate, and the settling mass flux enters the
+gravitational work with the other species mass fluxes.
+Embedded diffusive fluxes remain unsupported. Assign geometry to every block
+of a decomposed mesh, including blocks containing
+only fluid. Restarts store geometry and resume the accepted state. Input
+decks and checkpoints containing the former Boolean solid mask must be
+recreated with the geometry interface.
 
 External outflow and extrapolation
 ---------------------------------

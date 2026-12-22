@@ -8,6 +8,7 @@ This guide provides detailed information on using Snapy for atmospheric dynamics
 
    configuration
    simulation
+   acoustic_filter
    distributed
    mixed_parallel_strategy
    execution

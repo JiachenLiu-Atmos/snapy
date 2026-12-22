@@ -9,6 +9,7 @@ option(FULL_TESTS "Include additional reference and decomposition tests" OFF)
 option(BUILD_EXAMPLES "Build examples" OFF)
 option(CUDA "Enable CUDA support" OFF)
 option(NETCDF "Build with netcdf support" ON)
+option(ADIOS2 "Build with ADIOS2 output (BP5, SST)" OFF)
 if(APPLE)
   option(UCX "Build the UCX communication backend" OFF)
   option(PNETCDF "Build with pnetcdf support" OFF)
@@ -119,7 +120,12 @@ find_package(Harp REQUIRED)
 # into moist-mixture's fixed ivol/temp (EF-8)
 # >= 2.6.14: per-call log-SVP state (chengcli/kintera#160), so Mesh blocks run
 # chemistry concurrently
-find_package(Kintera 2.6.14 REQUIRED)
+# >= 2.7.0: ThermoY equilibrate_reference() and forward_increments(), used by
+# the static reference column of dynamics.perturbation (CANOE-79)
+# >= 2.7.4: the per-species eval_const_cv_pressure_delta (kintera #174), used
+# by IdealMoistImpl::perturbations for p' without the cancelling composition
+# products (CANOE-137)
+find_package(Kintera 2.7.4 REQUIRED)
 #include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/kintera.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/fmt.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/gtest.cmake)

@@ -6,6 +6,7 @@
 #include <torch/nn/modules/common.h>
 
 #include <array>
+#include <functional>
 #include <vector>
 
 // snap
@@ -15,6 +16,7 @@
 #include <snap/forcing/x1_momentum.hpp>
 #include <snap/hydro/flux_register.hpp>
 #include <snap/hydro/fp64_store.hpp>
+#include <snap/hydro/reference_column.hpp>
 #include <snap/implicit/implicit_hydro.hpp>
 #include <snap/layout/layout.hpp>
 #include <snap/recon/reconstruct.hpp>
@@ -22,6 +24,7 @@
 #include <snap/recon/x1_rows.hpp>
 #include <snap/riemann/riemann.hpp>
 #include <snap/sedimentation/sedimentation.hpp>
+#include <snap/utils/tensor_cast_cache.hpp>
 
 // arg
 #include <snap/add_arg.h>
@@ -69,6 +72,10 @@ struct HydroOptionsImpl {
 
   ADD_ARG(ImplicitOptions, icorr) = nullptr;
   ADD_ARG(SedHydroOptions, sed) = nullptr;
+
+  //! dynamics/reference-column, or an environment column a problem setup
+  //! sets here before the block is built (CANOE-77)
+  ADD_ARG(ReferenceColumnOptions, refcol) = nullptr;
 };
 
 using HydroOptions = std::shared_ptr<HydroOptionsImpl>;
@@ -119,8 +126,10 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
                      torch::nn::Module* p = nullptr);
   void reset() override;
 
-  double max_time_step(torch::Tensor hydro_w,
-                       torch::Tensor solid = torch::Tensor()) const;
+  double max_time_step(torch::Tensor hydro_w) const;
+
+  torch::Tensor const& eb_wall_state() const { return _eb_wall_state; }
+  torch::Tensor const& eb_transport_increment() const { return _eb_transport; }
 
   //! Advance the conserved variables by one time step.
   torch::Tensor forward(StepDt dt, torch::Tensor hydro_u,
@@ -170,6 +179,20 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
     return _cov_dry[dim == 2 ? 0 : 1];
   }
   torch::Tensor face_pressure1() const { return _face_pressure1; }
+  //! lane 2 (b), CANOE-136: the energy flux in perturbation form on the dry
+  //! FP32 split path (ideal-moist without species, HLLC or LMARS, outside the
+  //! cubed sphere): the register's energy row holds the residual flux of e' +
+  //! p' + K, the reference share (E_ref + p_ref) u_eff is formed in FP64 from
+  //! the column masters and its divergence folded into the energy row
+  //! (hydro_forward.cpp step 5)
+  bool energy_split() const { return _energy_split; }
+  //! the energy split's u_eff of the x<dim> faces (FP64 buffers U1/U2/U3)
+  torch::Tensor u_eff(int dim) const {
+    return dim == 3 ? _ueff1 : dim == 2 ? _ueff2 : _ueff3;
+  }
+  //! the divergence of the reference energy flux (E_ref + p_ref) u_eff, FP64,
+  //! (nc3, nc2, nc1); off[d]: a direction whose flux is disabled this stage
+  torch::Tensor energy_reference_divergence(bool const off[3]) const;
   torch::Tensor implicit_mass_correction() const;
   //! V3 C1: the implicit correction's scratch for the state `w` (hydro_w), in
   //! the dtypes its call uses: the solve's and, with the FP64 retry on, the
@@ -206,6 +229,10 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! Cartesian, a spherical-polar or a gnomonic-equiangle grid, grav1 != 0.
   //! E+P is then the conserved invariant: E+PE_d checks measure the wrong one
   bool radial_exact_work() const;
+  //! Conservative pressure correction after the hydro and tracer transfers.
+  void filter_acoustic_increment(torch::Tensor const& w, torch::Tensor& du,
+                                 Variables const& vars = {},
+                                 torch::Tensor ds = {});
   //! the x1 neighbour blocks {below, above} across a split, non-periodic x1
   //! column, -1 where there is none (as the W reference relay pairs them)
   std::pair<int, int> x1_neighbors() const;
@@ -227,7 +254,26 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
 
   //! anomaly storage is on for this block
   bool fp32() const { return options->precision() == "float32"; }
-  bool anomaly() const { return options->anomaly(); }
+  bool anomaly() const { return options->anomaly() || options->perturbation(); }
+  //! the static column of dynamics.perturbation, this block's x1 slice:
+  //! "column_cells" (3 + ny, nc1) rows rho, p, T, then the species mass
+  //! fractions; "column_faces" (nc1 + 1) the face pressures; needs pref
+  torch::Tensor column_cells() const { return pref->get("column_cells"); }
+  torch::Tensor column_faces() const { return pref->get("column_faces"); }
+  //! the FP64 masters in `like`'s dtype and device, converted once and
+  //! reused until the master changes (lane 2: the FP32 stage reads these)
+  torch::Tensor column_cells_as(torch::Tensor const& like) const {
+    return colc_cast_.get(column_cells(), like);
+  }
+  torch::Tensor column_faces_as(torch::Tensor const& like) const {
+    return colf_cast_.get(column_faces(), like);
+  }
+  torch::Tensor species_ref_as(torch::Tensor const& like) const {
+    auto s = species_ref();
+    return s.defined() ? species_cast_.get(s, like) : s;
+  }
+  //! the stored perturbation and its totals share one FP32 dtype
+  bool fp32_perturbation() const { return fp32() && options->perturbation(); }
   //! the reference has been built (anomaly on and initialization done)
   bool has_reference() const { return pref && pref->has("u0"); }
   //! rows {IDN, IPR} of the conserved reference (undefined if none)
@@ -240,6 +286,18 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
     auto r = pref ? pref->get("species0") : torch::Tensor();
     return r.defined() && r.dim() == 4 ? r : torch::Tensor();
   }
+  //! kintera's rho_ref: the reference's dry row then its species rows, FP64
+  //! (stored once by store_reference_rows, so every caller gets one storage)
+  torch::Tensor reference_rows() const { return pref->get("rows0"); }
+  void store_reference_rows();
+  //! kintera's (rho_ref, e_ref) for a block of shape `n` (n3, n2, n1): views
+  //! of the stored rows and energy, so every caller (the setup call, a
+  //! stage) passes the same data pointer, sizes and strides (kintera#170)
+  std::pair<torch::Tensor, torch::Tensor> reference_for(
+      torch::IntArrayRef n) const {
+    auto rho = reference_rows();
+    return {rho.expand({rho.size(0), n[0], n[1], n[2]}), u_ref()[1].expand(n)};
+  }
   //! `t` has the full block shape the reference covers (nvar, n3, n2, n1)
   bool is_full_block(torch::Tensor const& t) const {
     if (!has_reference() || t.dim() != 4 || t.size(0) <= IPR) return false;
@@ -248,7 +306,8 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
            (r.size(2) == 1 || t.size(2) == r.size(2)) && t.size(3) == r.size(3);
   }
   //! rows {IDN, IPR} of the reference expanded to the block shape of `u`
-  //! (nvar, n3, n2, n1), retaining FP64; checks that `u` is a full block
+  //! (nvar, n3, n2, n1), retaining FP64 (in `u`'s dtype, cast once, under
+  //! fp32_perturbation); checks that `u` is a full block
   torch::Tensor u_ref_like(torch::Tensor const& u) const;
   //! store the reference from a full-row conserved state `u_full`
   //! (velocities already zero). Keeps a broadcast column when `u_full` is
@@ -262,8 +321,15 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   torch::Tensor dry_density(torch::Tensor const& u) const {
     return has_reference() ? u[IDN] + u_ref_like(u)[0] : u[IDN];
   }
-  //! FP64 totals from the stored representation (new tensor; `u` if no ref)
+  //! FP64 totals from the stored representation (new tensor; `u` if no ref;
+  //! in the stored FP32 under fp32_perturbation)
   torch::Tensor total_u(torch::Tensor const& u) const;
+  //! the species rows of `u` are departures from species_ref() (true under
+  //! dynamics.perturbation once the reference exists)
+  bool species_departures(torch::Tensor const& u) const;
+  //! the species totals of a stored state, read only, in u's dtype (formed
+  //! in FP64); the rows themselves when they are totals
+  torch::Tensor species_total(torch::Tensor const& u) const;
 
  protected:
   void _revise_x1inner_lr(torch::Tensor const& wl, torch::Tensor const& wr);
@@ -274,14 +340,21 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
    * \param[in] wl,wr  reconstructed states at the face, BEFORE the Riemann
    *                   solver projects them into the face-local frame
    * \param[in] dim    the solver's direction tag: 2 for x2, 1 for x3
+   * \param[in] density_scale  undefined, or the factor that restores the
+   *                   density and pressure of wl/wr at each face (embedded
+   *                   gravity's face_sigma, #405): wl/wr are then the
+   *                   normalized face states, which set the enthalpy and
+   *                   velocity differences, and only the density weight is
+   *                   restored. Cartesian only.
    * \return           the flux increment, shaped like the flux; in Cartesian
    *                   only its nonzero rows on the x1-interior cells, stacked
    *                   (IPR, ICY.., IDN); undefined when the x1 axis is too
    *                   thin to difference
    */
-  torch::Tensor _flux_covariance(torch::Tensor const& wl,
-                                 torch::Tensor const& wr, int dim,
-                                 torch::Tensor const& mean_pressure) const;
+  torch::Tensor _flux_covariance(
+      torch::Tensor const& wl, torch::Tensor const& wr, int dim,
+      torch::Tensor const& mean_pressure,
+      torch::Tensor const& density_scale = torch::Tensor()) const;
 
   // Per-column hydrostatic references for the well-balanced x1
   // reconstruction (X1Reference over this block's x1 column), rebuilt from
@@ -290,7 +363,6 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! post_dt: the step's dt, for the solve's register posts (V3 I-4)
   torch::Tensor _apply_implicit_correction(torch::Tensor& du,
                                            torch::Tensor const& w, StepDt dt,
-                                           Variables const& other,
                                            StepDt post_dt = StepDt(0.));
 
  private:
@@ -308,6 +380,8 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   void _check_stretched_x1(torch::Tensor const& u) const;
   //! SNAP_X1_CENTROID_EXACT r^2 -> plain-mean stencils, built on first use
   mutable std::shared_ptr<X1PlainMeanStencils> x1pm_;
+  mutable TensorCastCache uref_cast_, species_cast_, colc_cast_, colf_cast_,
+      dsh_cast_;
   //! and its pressure-force stencils, for the hydrostatic correction
   mutable std::shared_ptr<X1PressureSourceStencils> x1src_;
   //! conversion order 4 (its x1 rows and wall ghosts), built on first use and
@@ -319,21 +393,35 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! x1f, so the key tensor cannot be freed and its address reused
   struct FaceMoment2 {
     torch::Tensor x1f, val;
-    int64_t ver = -1;
   };
   mutable FaceMoment2 _s2;
 
   FluxRegister freg;
+  torch::Tensor _eb_transport, _eb_wall_state;
   torch::Tensor _flux1, _flux2, _flux3, _face_pressure1, _div, _forcing_dry;
+  //! the energy split (energy_split()): u_eff per direction, gamma/(gamma-1)
+  torch::Tensor _ueff1, _ueff2, _ueff3;
+  bool _energy_split = false;
+  double _eref_factor = 0.;
   // Reusable stage scratch; not restart state. Recreated on shape/device
   // change.
   torch::Tensor _forcing_work;
   //! this stage's x2 [0] / x3 [1] face states the covariance was built from
   //! and the dry-mass row it added (undefined when the switch is off)
+  torch::Tensor _cov_regular[2];
   torch::Tensor _cov_wl[2], _cov_wr[2], _cov_dry[2];
 };
 
 TORCH_MODULE(Hydro);
+
+//! Test seam. When a test installs a sink here, the acoustic filter hands it
+//! (block, hydro increment, tracer increment) immediately before the increment
+//! is added to du. The tracer increment is undefined when the block carries no
+//! scalar. Nothing in the library installs a sink, so this costs one empty
+//! std::function check per call and changes no result.
+std::function<void(MeshBlockImpl const*, torch::Tensor const&,
+                   torch::Tensor const&)>&
+acoustic_filter_capture();
 
 /*void check_recon(torch::Tensor wlr, int nghost, int extend_x1, int extend_x2,
                  int extend_x3);

@@ -9,7 +9,7 @@ node_error: "HydroOptions: dynamics must be a map."
 args: bool verbose
 pyi: {file: python/snapy/hydro.pyi, cls: HydroOptions}
 extra_keys:
-  "": [equation-of-state, reconstruct, riemann-solver]
+  "": [equation-of-state, reconstruct, riemann-solver, reference-column]
 doc: >
   Scalar options of the hydrodynamics module under `dynamics:`. The keys
   equation-of-state, reconstruct and riemann-solver are read by their own
@@ -45,7 +45,9 @@ options:
       The O(dx1^2) x1 covariance term of the x2/x3 face fluxes (#289). A
       scheme choice: every block of a run must make the same one, or the
       shared faces stop being single-valued; blocks built from one deck do.
-      Off restores the plain face product.
+      Off restores the plain face product. With embedded gravity (explicit x1
+      only) it also books the corrected-PE gravity work, its O(dx1^2)
+      partner (#405); off, embedded gravity books neither.
   - name: x1_mass_covariance
     key: x1-mass-covariance
     type: bool
@@ -54,7 +56,37 @@ options:
       Subtract the x1 rho-w covariance dz^2/12 rho_1 w_1 / rho from the
       reconstructed cell velocity; needs at least 3 x1 cells per block. Same
       every-block rule as flux_covariance.
+  - name: acoustic_filter
+    key: acoustic-filter
+    type: bool
+    default: false
+    doc: "Apply a conservative acoustic correction to ideal-moist RK3 increments in the state precision (FP32 or FP64). With vertical implicit correction the filter acts horizontally."
+  - name: perturbation
+    key: perturbation
+    type: bool
+    default: false
+    python: false
+    doc: "Store hydro_u about the hydrostatic column of dynamics/reference-column (CANOE-77); refused without it. Its potential-temperature is the dry theta (dry kappa, reference-pressure); its mass-fractions are of the total density, as in the primitive rows."
   - {name: perturbation_flux, key: perturbation-flux, type: bool, default: false, doc: "Split pressure into a reference and perturbation in the face flux and apply the reference gradient separately. With false the flux carries total pressure, including in mixed precision."}
+  - name: level_set_velocity
+    key: level-set-velocity
+    type: bool
+    default: false
+    doc: >-
+      Reconstruct vertical velocity at open faces next to a shallow 2-D
+      height field using the stationary level-set condition. For Cartesian
+      embedded gravity (ideal-gas, ideal-moist or moist-mixture) on uniform
+      horizontal spacing.
+  - name: eb_background_temperature
+    key: eb-background-temperature
+    type: double
+    default: 0.
+    doc: >-
+      Temperature [K] of the dry isothermal hydrostatic background that
+      Cartesian embedded gravity balances (with reference-state Pref at the
+      bottom of the domain). 0 uses reference-state Tref, so dry decks are
+      unchanged; moist decks whose Tref is the thermodynamic reference (0)
+      set it here.
   - name: face_event_counts
     key: face-event-counts
     type: bool

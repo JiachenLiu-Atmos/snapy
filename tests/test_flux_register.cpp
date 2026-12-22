@@ -593,8 +593,7 @@ TEST(FluxRegister, wall_prescription_works_on_the_wall_planes_only) {
   reg.total(1)[IDN].select(2, il + 2).select(1, c->jl()).fill_(NAN);
   auto t0 = reg.total(1).clone();
   auto k0 = reg.kept(1, "riemann.central").clone();
-  supply_prescribed(reg, s.block.get(), torch::Tensor(),
-                    {IVX, IVX + 1, IVX + 2});
+  supply_prescribed(reg, s.block.get(), {IVX, IVX + 1, IVX + 2});
   reg.apply_prescribed(1);
   auto mask = torch::zeros_like(t0, torch::kBool);
   for (int r = 0; r < t0.size(0); ++r) {
@@ -637,7 +636,7 @@ TEST(FluxRegister, wall_prescription_books_in_float32_on_the_device) {
   auto c = block->pcoord;
   int il = c->il(), iw = c->iu() + 1;
   auto t0 = reg.total(1).clone();
-  supply_prescribed(reg, block.get(), torch::Tensor(), {IVX, IVX + 1, IVX + 2});
+  supply_prescribed(reg, block.get(), {IVX, IVX + 1, IVX + 2});
   reg.apply_prescribed(1);
   auto mask = torch::zeros_like(t0, torch::kBool);
   for (int r = 0; r < t0.size(0); ++r) {
@@ -701,21 +700,15 @@ TEST(FluxRegister, the_wall_batch_books_with_the_rebuilt_weights) {
       << "the batch booked with the weights of the first prescription";
 }
 
-// With a solid mask S hands R a full mask instead of the wall planes; the
-// x1 wall rows freed for a wall whose boundary prescribes a temperature
-// must be free on that path too: the energy row of the lower wall plane
-// keeps its flux while the upper wall's and every other row are prescribed.
-TEST(FluxRegister, the_solid_mask_frees_the_x1_wall_rows_too) {
+// A fixed-temperature wall keeps its energy row free.
+TEST(FluxRegister, the_x1_wall_can_free_its_energy_row) {
   Seam s;
   auto reg = s.make({}, 12);
   s.stage(reg);
   auto c = s.block->pcoord;
   int il = c->il(), iw = c->iu() + 1;
   auto t0 = reg.total(1).clone();
-  auto solid =
-      torch::zeros({c->options->nc3(), c->options->nc2(), c->options->nc1()},
-                   torch::kBool);  // no solid cell: the mask path
-  supply_prescribed(reg, s.block.get(), solid, {IVX, IVX + 1, IVX + 2},
+  supply_prescribed(reg, s.block.get(), {IVX, IVX + 1, IVX + 2},
                     {{std::vector<int>{IPR}, std::vector<int>{}}});
   reg.apply_prescribed(1);
   auto t = reg.total(1);
@@ -735,8 +728,7 @@ TEST(FluxRegister, reset_drops_the_wall_planes) {
   Seam s;
   auto reg = s.make({}, 10);
   s.stage(reg);
-  supply_prescribed(reg, s.block.get(), torch::Tensor(),
-                    {IVX, IVX + 1, IVX + 2});
+  supply_prescribed(reg, s.block.get(), {IVX, IVX + 1, IVX + 2});
   reg.reset(s.block->pcoord.get(), PrecisionPolicy("float64"), s.nvar, {});
   for (int d : {1, 2}) reg.total(d).copy_(torch::randn_like(reg.total(d)));
   s.stage(reg);
@@ -1144,7 +1136,8 @@ TEST(FluxRegister, hydro_declares_only_retry_causes_it_sets) {
        {"ef.floor_patch", "ef.nan", "ef.vapor_fail", "ef.heat_capacity"})
     EXPECT_THROW(mon.retry_index(name), c10::Error)
         << name << " has a retry slot but no setter";
-  EXPECT_EQ(mon.retry_flags.numel(), 1);
+  EXPECT_NO_THROW(mon.retry_index("eb.inadmissible"));
+  EXPECT_EQ(mon.retry_flags.numel(), 2);
 }
 
 // R-6 follow-up (R.rst 3.4, skeleton R:79-81): a radial post_split lands in
@@ -1221,4 +1214,26 @@ TEST(FluxRegister, split_posts_read_device_dt_bitwise) {
       }
     }
   }
+}
+
+TEST(FluxRegister, wall_pressure_is_an_outward_runge_kutta_boundary_transfer) {
+  Seam s;
+  RegisterRequest req;
+  auto reg = s.make(req, 31);
+  double expected = 0.;
+  reg.begin_step();
+  for (int stage = 0; stage < s.block->pintg->stages.size(); ++stage) {
+    auto const& weight = s.block->pintg->stages[stage];
+    reg.begin_stage(stage, weight);
+    for (int dim : {1, 2}) reg.total(dim).zero_();
+    double rate = 4. - stage;
+    reg.post_wall_pressure(2, torch::tensor(rate, torch::kFloat64));
+    reg.end_stage(0.25);
+    expected = weight.wght1() * expected + weight.wght2() * 0.25 * rate;
+    auto boundary = reg.wall_impulse();
+    EXPECT_DOUBLE_EQ(boundary[IVY].item<double>(), expected);
+    EXPECT_DOUBLE_EQ(boundary.sum().item<double>(), expected);
+  }
+  reg.rollback();
+  EXPECT_EQ(reg.wall_impulse().abs().max().item<double>(), 0.);
 }
