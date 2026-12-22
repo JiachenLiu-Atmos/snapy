@@ -70,6 +70,9 @@ def make_case(device, execution="eager", tracer=True):
                             "riemann-solver": {"type": "hllc"}})
     if tracer:
         cfg["scalar"] = {"nvar": 1, "names": ["tracer"]}
+        # R2-1: key-on tracers are FP64 by default; this probe keeps the FP32
+        # lane's promise through the opt-in
+        cfg["dynamics"]["tracer-precision"] = "float32"
     cfg["outputs"] = []
     cfg["integration"].update({"execution": execution,
                                "execution-strict": execution != "eager"})
