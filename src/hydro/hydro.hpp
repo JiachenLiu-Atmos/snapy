@@ -6,6 +6,7 @@
 #include <torch/nn/modules/common.h>
 
 #include <array>
+#include <functional>
 #include <vector>
 
 // snap
@@ -412,6 +413,15 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
 };
 
 TORCH_MODULE(Hydro);
+
+//! Test seam. When a test installs a sink here, the acoustic filter hands it
+//! (block, hydro increment, tracer increment) immediately before the increment
+//! is added to du. The tracer increment is undefined when the block carries no
+//! scalar. Nothing in the library installs a sink, so this costs one empty
+//! std::function check per call and changes no result.
+std::function<void(MeshBlockImpl const*, torch::Tensor const&,
+                   torch::Tensor const&)>&
+acoustic_filter_capture();
 
 /*void check_recon(torch::Tensor wlr, int nghost, int extend_x1, int extend_x2,
                  int extend_x3);
