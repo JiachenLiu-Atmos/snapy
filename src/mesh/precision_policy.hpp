@@ -61,6 +61,9 @@ class PrecisionPolicy {
   }
 
   bool fp32() const { return _fp32; }
+  //! A blanket Module::to(dtype) would narrow the FP64 reference and phase
+  //! tables even when the configured perturbation state itself is FP64.
+  bool owns_dtypes() const { return _fp32 || _perturbation; }
   //! the FP32 perturbation mode: state, backups, primitives, fluxes and the
   //! register's booking all in FP32 (the reference and grid masters FP64)
   bool fp32_perturbation() const { return _fp32 && _perturbation; }

@@ -633,6 +633,8 @@ snapy_add_python_test(test_outflow_stale_ghosts TIMEOUT 120
 snapy_add_python_test(test_tracer_dry_convention TIMEOUT 120 LABELS "python;scalar;implicit;forcing")
 snapy_add_python_test(test_mps_matches_cpu TIMEOUT 300 LABELS "python;mps")
 set_tests_properties(test_mps_matches_cpu_python PROPERTIES SKIP_RETURN_CODE 125)
+snapy_add_python_test(test_cpu_vic_dtype SCRIPT test_mps_matches_cpu.py
+  ARGS --cpu-vic TIMEOUT 120 LABELS "python;hydro;implicit")
 snapy_add_python_test(test_eos_species_registry TIMEOUT 120 LABELS "python;eos")
 snapy_add_python_test(test_stage_forcing_dry_tracer TIMEOUT 60 LABELS "python;forcing;scalar")
 snapy_add_python_test(test_forcing_species_clip TIMEOUT 120 LABELS "python;forcing;positivity")
@@ -751,6 +753,7 @@ snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro
 set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
 # lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
+snapy_add_python_test(test_perturbation_kinetics TIMEOUT 300 LABELS "python;hydro;perturbation;eos")
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
 # each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
 snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240

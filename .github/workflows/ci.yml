@@ -120,7 +120,8 @@ jobs:
             cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 3
           else
             cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 3 \
-                  --target test_eos.release test_plm.release test_gloo_one_tensor.release
+                  --target test_eos.release test_plm.release test_gloo_one_tensor.release \
+                           test_acoustic_mesh.release
           fi
 
       - name: Install the project
@@ -134,8 +135,11 @@ jobs:
           elif [[ "${{ github.event_name }}" != "pull_request" ]]; then
             ctest --output-on-failure -E '^(test_straka|test_shallow_xy|test_shallow_splash|test_shock_cpu|test_run_hydro_cpu|test_mesh_multi_block\.release)$'
           else
-            ctest --output-on-failure \
-                  -R '^(test_(eos|plm|gloo_one_tensor)\.release|test_python_import_path_python)$'
+            # Exercise the distributed sphere and VIC precision paths before
+            # merging. The CPU VIC check also runs on hosts without MPS.
+            native='(eos|plm|gloo_one_tensor|acoustic_mesh_mp_(partition|seam))\.release'
+            python_tests='(python_import_path|mps_matches_cpu|cpu_vic_dtype|perturbation_kinetics)_python'
+            ctest --output-on-failure -R "^test_(${native}|${python_tests})$"
           fi
 
   # lane 5 (output formats): one leg with the ADIOS2 option on, so the sink is
@@ -194,6 +198,10 @@ jobs:
                 --target straka.release shallow_splash.release test_adios2_sst.release
 
       - name: Run the adios2 tests
+        # SST readers are local child processes. Some hosted runners advertise
+        # RDMA verbs but fail to allocate an endpoint when the writer opens.
+        env:
+          FI_PROVIDER: tcp
         run: |
           cd ${{ github.workspace }}/build/tests
           ctest -L adios2 --no-tests=error --output-on-failure 2>&1 | tee adios2_ctest.log

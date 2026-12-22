@@ -13,6 +13,7 @@ The moist column stops before its last stage: the saturation adjustment there
 calls the thermodynamics library, which has no MPS kernel.
 
   python test_mps_matches_cpu.py
+  python test_mps_matches_cpu.py --cpu-vic
 """
 import copy
 import math
@@ -221,6 +222,21 @@ def refused(cfg, says):
 
 
 def main():
+    if sys.argv[1:] == ["--cpu-vic"]:
+        # The MPS comparison first runs a CPU block converted to FP32.
+        # Exercise that path even on runners without an Apple GPU.
+        torch.set_num_threads(1)
+        for scheme in (1, 9):
+            dry = with_(DRY, integration__implicit_scheme=scheme)
+            moist = with_(moist_cfg(), integration__implicit_scheme=scheme)
+            for dtype in (torch.float32, torch.float64):
+                bubble = evolve(dry, lambda b: bubble_ic(b, -15.0), "cpu", dtype, 5)
+                column = evolve(moist, lambda b: column_ic(b, moist), "cpu", dtype, 1,
+                                skip_last_stage=True)
+                for state in (bubble, column):
+                    assert all(v.isfinite().all() for v in state.values()), (scheme, dtype)
+                print(f"PASS CPU bubble and column VIC {scheme} {dtype}")
+        return 0
     if not torch.backends.mps.is_available():
         print("SKIP: MPS not available")
         return 125

@@ -51,7 +51,7 @@ void MeshBlockImpl::_reset_policy(torch::Device device) {
 
 void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,
                        bool non_blocking) {
-  if (policy.fp32())
+  if (policy.owns_dtypes())
     torch::nn::Module::to(device, non_blocking);
   else
     torch::nn::Module::to(device, dtype, non_blocking);
@@ -63,7 +63,7 @@ void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,
   if (_executor) _executor->invalidate(_executor_index);
 }
 void MeshBlockImpl::to(torch::Dtype dtype, bool non_blocking) {
-  if (policy.fp32()) return;
+  if (policy.owns_dtypes()) return;
   torch::nn::Module::to(dtype, non_blocking);
   if (pcoord) pcoord->build_grid_constants();  // on the new device/dtype
   if (phydro && phydro->picorr) phydro->picorr->build_grid_constants();
@@ -323,7 +323,9 @@ void MeshBlockImpl::initialize_local(Variables &vars) {
   // the stored departures are formed (finalize_initialization): casting the
   // totals first would round every cell's departure at the ulp of the total
   // (8e-3 Pa, 4e-5 K at 1e5 Pa, 300 K), a seed the flow then amplifies.
-  if (policy.fp32() && !policy.fp32_perturbation())
+  // Conversely, user-supplied FP32 totals must be promoted before W->U
+  // for FP64 perturbations so that the first step matches its RK backups.
+  if (policy.owns_dtypes() && !policy.fp32_perturbation())
     vars["hydro_w"] = policy.cast(Quantity::kPrimitive, vars.at("hydro_w"));
   hydro_w = vars.at("hydro_w");
 
@@ -335,6 +337,9 @@ void MeshBlockImpl::initialize_local(Variables &vars) {
 
   if (pscalar->nvar() > 0) {
     TORCH_CHECK(vars.count("scalar_r"), "initialize: scalar_r is required");
+    if (phydro->options->perturbation() && !policy.fp32())
+      vars["scalar_r"] =
+          policy.cast(Quantity::kScalarState, vars.at("scalar_r"));
     scalar_r = vars.at("scalar_r");
     TORCH_CHECK(scalar_r.sizes() ==
                     std::vector<int64_t>({pscalar->nvar(), nc3, nc2, nc1}),

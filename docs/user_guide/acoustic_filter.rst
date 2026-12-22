@@ -137,6 +137,45 @@ for a complete example with a nonuniform reference profile.
   at initialization. Advance the coupled state through ``Mesh`` or
   ``MeshBlock`` so that hydro and tracer transfers share an RK stage.
 
+Moist reactions and kinetics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The acoustic projection holds the species partition fixed during each
+stage. Saturation adjustment runs after the last RK3 update. For a deck
+that also specifies kinetic reactions, register them on the mesh before
+initialization. For example, with a configured ``deck`` path in Python,
+
+.. code-block:: python
+
+   import kintera
+   import snapy
+
+   mesh = snapy.Mesh(snapy.MeshOptions.from_yaml(deck))
+   mesh.set_chemistry(kintera.KineticsOptions.from_yaml(deck))
+
+The same call works on a single ``MeshBlock``. In C++ use
+``mesh->set_chemistry(*kintera::KineticsOptionsImpl::from_yaml(deck))``.
+Registering on the mesh sets up each block. Use eager execution for the
+complete step. Without registration the phase adjustment still runs,
+but the extra kinetic reactions do not.
+
+For perturbation runs, choose ``dynamics.precision`` in the input deck
+before constructing the block. A subsequent ``block.to(device, dtype)``
+moves the block to the device and preserves its configured precision.
+For example, to store departures in FP32, set ``precision: float32``.
+The reference column and the phase solver retain their FP64 tables.
+On total-state blocks that allow a blanket FP32 conversion, registered
+kinetics keeps separate FP64 tables for the mass-to-mole conversion.
+
+Kinetics runs once per step after saturation adjustment. It uses the
+refreshed total primitive state to compute temperature, pressure and mole
+fractions. This calculation and the implicit reaction solve use FP64
+for both FP32 and FP64 dynamics. Only the resulting species density
+increments are added to the stored state. The reference column stays
+fixed, so these increments apply directly to the species departures.
+Kinetics conserves the gas energy row. The changed composition affects
+the next temperature evaluation through the species energy offsets.
+
 From the conservative stage to a pressure increment
 ---------------------------------------------------
 
@@ -156,8 +195,9 @@ and source terms, including the balanced pressure force and gravity work,
 Here :math:`F_{if}` is outward and includes the usual face corrections.
 The filter reads the completed native increment after flux limiting,
 diffusion, sedimentation and any vertical implicit correction. With
-tracers it waits for the matching scalar increment. User stage forcings,
-RK combination and final saturation adjustment follow the filter.
+tracers it waits for the matching scalar increment. User stage forcings
+and RK combination follow the filter. The last stage then applies
+saturation adjustment and any registered kinetics.
 Each RK stage uses its own current primitive state.
 The stage's Euler candidate becomes :math:`U'_i+\delta U_i+\Delta U_i`,
 with the additional exchange :math:`\Delta U_i` defined below. The method
@@ -884,6 +924,12 @@ Mesh and solver verification
   and a dye tracer together with HLLC and WENO-Z. The horizontal strip,
   Cartesian box and six-panel sphere passed on local blocks and two
   Gloo ranks. The reversed panel impulse tests tracer transfer directly.
+* ``test_perturbation_kinetics.py`` compares registered kinetics with
+  saturation adjustment alone in FP32 and FP64, with filtering on and
+  off. On the reduced Jupiter deck both runs agree through the first
+  two stages. The last stage redistributes water and ammonia among
+  vapor, cloud and precipitation while conserving each family. Dry
+  density, momentum and gas energy agree exactly between the two runs.
 * The coupled moist strip test uses 16 horizontal and 32 vertical cells,
   two tracers, viscosity and thermal diffusivity of 100 m²/s and a
   2 m/s fall speed. It advances 20 adaptive steps with partial and full
@@ -1162,6 +1208,7 @@ the panel regressions and default speed gate.
        -R '^(test_acoustic_filter_.*|test_acoustic_mesh.*|test_riemann.release|test_options_pyi)$'
    python tests/test_acoustic_coupling.py
    python tests/test_acoustic_coupling.py --case tracer_walls
+   python tests/test_perturbation_kinetics.py
    python tests/test_acoustic_sphere.py
    python tests/test_acoustic_sphere.py --case graph
    python tests/test_pert_sphere.py --case rest

@@ -453,20 +453,27 @@ void budgets(Case const &c, Mesh mesh, torch::Tensor delta,
   }
 }
 
-void compare(Case const &c, Step const &a, Step const &b) {
-  // Sphere comparisons retain the same panel tiling and stencil order.
+void compare_rows(Case const &c, torch::Tensor const &local,
+                  torch::Tensor const &split, char const *what) {
   double tolerance = c.precision == "float32" ? 3.e-5 : 3.e-12;
-  if (c.grid == Grid::sphere) tolerance = 0.;
+  // Sphere runs keep the same tiling and stencil order. On macOS the
+  // results can still differ by a last bit in both FP32 and FP64.
+  // Gather widens both inputs to double, so use the original precision.
+  if (c.grid == Grid::sphere)
+    tolerance = c.precision == "float32"
+                    ? 4 * std::numeric_limits<float>::epsilon()
+                    : 4 * std::numeric_limits<double>::epsilon();
+  auto scale = local.flatten(1).abs().amax(1);
+  auto err = (local - split).flatten(1).abs().amax(1);
+  TORCH_CHECK((err <= tolerance * scale).all().item<bool>(), c, " ", what,
+              " row errors ", err, " scales ", scale);
+}
+
+void compare(Case const &c, Step const &a, Step const &b) {
   TORCH_CHECK(torch::equal(a.volume, b.volume), c,
               " partition changed volumes");
-  for (auto const &pair :
-       {std::pair{a.first, b.first}, std::pair{a.final, b.final}}) {
-    auto scale = pair.first.flatten(1).abs().amax(1);
-    auto err = (pair.first - pair.second).flatten(1).abs().amax(1);
-    TORCH_CHECK((err <= tolerance * scale).all().item<bool>(), c,
-                " partition changed state, row errors ", err, " scales ",
-                scale);
-  }
+  compare_rows(c, a.first, b.first, "first stage");
+  compare_rows(c, a.final, b.final, "final stage");
 }
 
 void test(Case const &c, std::string const &name, bool filter = true) {
@@ -489,8 +496,8 @@ void test(Case const &c, std::string const &name, bool filter = true) {
     auto local = check_seam(build(c, 6, 1, true, 1.2));
     if (get_world_size() == 2) {
       auto split = check_seam(build(c, 6, 2, true, 1.2));
-      TORCH_CHECK(torch::equal(local, split), c,
-                  " distributed filter changed edge or corner increments");
+      compare_rows(c, local[0], split[0], "edge increments");
+      compare_rows(c, local[1], split[1], "corner increments");
     }
   } else {
     if (name == "partition" && sphere && get_world_size() == 1) return;
