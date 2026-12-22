@@ -252,6 +252,33 @@ set_tests_properties(test_budget_cuda.${buildl} PROPERTIES
 setup_test(test_user_output)
 # lane 1: one stream per output entry per process, and the key rules
 setup_test(test_output_stream)
+# lane 5 (adios2 output, CANOE-113): the SST engine, one test per promise, with
+# a C++ reader in a child process; and the device Put ordering guarded on a
+# CUDA build. The whole binary (setup_test) keeps its own label, so `-L adios2`
+# runs each case once, through the per-case entries below
+if(ADIOS2)
+  setup_test(test_adios2_sst)
+  set_tests_properties(test_adios2_sst.${buildl} PROPERTIES
+    LABELS "sst-all" TIMEOUT 600)
+  # one ctest per promise, so the CI summary shows each and none may skip; the
+  # device case exists only on a CUDA build (it would skip elsewhere)
+  set(sst_cases
+      writes_and_closes_without_a_reader
+      a_rendezvous_reader_from_engine_params_gets_every_step_bitwise
+      a_late_reader_joins_at_the_next_step_and_follows
+      a_slow_reader_drops_steps_and_never_stalls_the_writer
+      the_writer_finishes_when_the_reader_is_killed)
+  if(CUDAToolkit_FOUND)
+    list(APPEND sst_cases
+         a_device_field_from_a_torch_stream_reaches_the_store_bitwise)
+  endif()
+  foreach(case ${sst_cases})
+    add_test(NAME test_adios2_sst_${case}.${buildl}
+      COMMAND test_adios2_sst.${buildl} --gtest_filter=Adios2Sst.${case})
+    set_tests_properties(test_adios2_sst_${case}.${buildl} PROPERTIES
+      LABELS "adios2;output;sst" TIMEOUT 300)
+  endforeach()
+endif()
 setup_test(test_process_group)
 setup_test(test_diffusion)
 setup_test(test_diffusion_cubed_sphere)
@@ -422,6 +449,56 @@ set_tests_properties(test_radiating_boundary_python PROPERTIES
 )
 set_property(GLOBAL APPEND PROPERTY SNAPY_PYTHON_TESTS test_radiating_boundary_python)
 
+# lane 5 (adios2 output): the six-panel BP5 layout and the per-rank index files,
+# driven through the shallow_splash example and read back with the adios2
+# Python bindings (skips without ADIOS2, the example binary or the bindings)
+if(ADIOS2 AND BUILD_EXAMPLES)
+  add_test(
+    NAME test_adios2_faces_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_faces_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_faces_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;cubed-sphere"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+  # one stream per process holding several blocks (straka, two processes, two
+  # blocks each): both streams commit every step and the assembled field equals
+  # the combined netcdf file (skips without NETCDF, torchrun or the adios2 /
+  # netCDF4 bindings)
+  add_test(
+    NAME test_adios2_uneven_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_uneven_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_uneven_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+  # a slice that spans blocks (straka, four blocks in x2, two processes, an
+  # x2_slice with planes in three of them): every plane is written once at
+  # its place in the requested list, the missed block writes nothing, and the
+  # assembled field and x2 equal the combined netcdf (same skips)
+  add_test(
+    NAME test_adios2_slice_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_slice_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_slice_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+endif()
+
 # Every python ctest that imports snapy goes through this, so it is enrolled for
 # SNAPY_TEST_PYTHONPATH below; the raw add_test ones drive a built binary and import none.
 function(snapy_add_python_test name)
@@ -556,6 +633,8 @@ snapy_add_python_test(test_outflow_stale_ghosts TIMEOUT 120
 snapy_add_python_test(test_tracer_dry_convention TIMEOUT 120 LABELS "python;scalar;implicit;forcing")
 snapy_add_python_test(test_mps_matches_cpu TIMEOUT 300 LABELS "python;mps")
 set_tests_properties(test_mps_matches_cpu_python PROPERTIES SKIP_RETURN_CODE 125)
+snapy_add_python_test(test_cpu_vic_dtype SCRIPT test_mps_matches_cpu.py
+  ARGS --cpu-vic TIMEOUT 120 LABELS "python;hydro;implicit")
 snapy_add_python_test(test_eos_species_registry TIMEOUT 120 LABELS "python;eos")
 snapy_add_python_test(test_stage_forcing_dry_tracer TIMEOUT 60 LABELS "python;forcing;scalar")
 snapy_add_python_test(test_forcing_species_clip TIMEOUT 120 LABELS "python;forcing;positivity")
@@ -684,6 +763,7 @@ set_tests_properties(test_lmars_fp32_nocast_python PROPERTIES SKIP_RETURN_CODE 1
 # R2-1: key-on tracers default to FP64 and hold their total; FP32 tracers are the opt-in
 snapy_add_python_test(test_perturbation_tracer_precision TIMEOUT 300
                       LABELS "python;hydro;perturbation;fp32-dynamics")
+snapy_add_python_test(test_perturbation_kinetics TIMEOUT 300 LABELS "python;hydro;perturbation;eos")
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
 # each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
 snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240

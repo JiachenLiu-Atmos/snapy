@@ -521,7 +521,6 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
               "[Hydro] implicit scheme requires nb1 = 1 (no x1 decomposition): "
               "the vertical solve has no cross-rank coupling.");
 
-  auto wi = w;
   auto destination = du;
   auto const& row = pmb->policy.row(Quantity::kImplicit);
   // a solve narrower than its FP64 stage (on MPS both rows are FP32)
@@ -535,16 +534,14 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   du[IPR].sub_(peos->internal_energy_offset(du));
   torch::Tensor rhs_roundoff;
   auto rhs64 = solve_float ? du.clone() : torch::Tensor();
-  auto wi64 = wi.to(row.storage);
   if (solve_float) {
     auto narrow_rhs = du.to(torch::kFloat32);
     rhs_roundoff = du - narrow_rhs;
     du = narrow_rhs;
-    wi = wi.to(torch::kFloat32);
-  } else {
-    // A wide column solve may receive an FP32 perturbation stage.
-    wi = wi64;
   }
+  // A wide solve can receive an FP32 perturbation stage. Conversely,
+  // block.to(float32) can narrow a block with the default FP64 policy.
+  auto wi = w.to(du.scalar_type());
   auto correction = picorr->forward_stage(du, wi, peos->adiabatic_index(wi), dt,
                                           &freg, post_dt);
   // V3 I-6: the predicated FP64 stage, always run with the FP32 solve and
@@ -554,6 +551,7 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   torch::Tensor retry;
   if (solve_float && options->icorr()->fallback_fp64()) {
     retry = picorr->stage_failed();
+    auto wi64 = w.to(rhs64.scalar_type());
     picorr->forward_stage(rhs64, wi64, peos->adiabatic_index(wi64), dt, &freg,
                           post_dt, retry);
     correction = picorr->merge_fp64(retry);
