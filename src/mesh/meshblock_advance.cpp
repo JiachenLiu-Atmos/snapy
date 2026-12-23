@@ -362,7 +362,7 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   auto& fut_hydro_du = _stage_du;
   auto& fut_scalar_ds = _stage_ds;
 
-  // the stage's prescribed-wall rates, hydro and scalar, in one batch
+  // the stage's prescribed-wall rates, one batch per register
   if (_wall_batch) _wall_batch->flush();
   if (_scalar_wall_batch) _scalar_wall_batch->flush();
   // the stage total is final: S_d <- w1 S_d + w2 dt T_d

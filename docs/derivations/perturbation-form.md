@@ -754,7 +754,10 @@ With `dynamics.perturbation: true` and `precision: float32`,
 RK backups, primitives and flux register: every state row is FP32,
 the grid masters and the reference are cast once into FP32 buffers,
 the flux register books in the flux dtype, and an FP32 stage performs
-no dtype conversion. The FP64 reference masters stay, read through
+no dtype conversion. (Since #448 and #479 this holds for hydro and for
+`tracer-precision: float32`. By default the tracer state, flux register
+and bookings are FP64, and the FP32 face values are converted when they
+enter that register.) The FP64 reference masters stay, read through
 one-time cast caches. The lane 1 builder supplies the
 cell reference and face pressures. Under A2 it derives x1 face
 density or fallback face enthalpy only when a reader requires it.

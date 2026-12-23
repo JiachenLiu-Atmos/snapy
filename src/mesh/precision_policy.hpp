@@ -51,8 +51,9 @@ class PrecisionPolicy {
     // perturbation in FP32, as are its backups, primitives and fluxes; the
     // reference stays FP64 and is cast once at its readers (TensorCastCache).
     // The tracer state is the exception (R2-1): it rides the total dry
-    // density with no reference to cancel, so it and its stage tendency stay
-    // wide; dynamics.tracer-precision: float32 opts back into FP32 tracers.
+    // density with no reference to cancel, so it, its stage tendency and its
+    // flux register (ScalarImpl::reset) stay wide;
+    // dynamics.tracer-precision: float32 opts back into FP32 tracers.
     if (_fp32 && perturbation) {
       for (auto q :
            {Quantity::kHydroState, Quantity::kBackup, Quantity::kPrimitive})
@@ -71,8 +72,9 @@ class PrecisionPolicy {
   //! A blanket Module::to(dtype) would narrow the FP64 reference and phase
   //! tables even when the configured perturbation state itself is FP64.
   bool owns_dtypes() const { return _fp32 || _perturbation; }
-  //! the FP32 perturbation mode: state, backups, primitives, fluxes and the
-  //! register's booking all in FP32 (the reference and grid masters FP64)
+  //! the FP32 perturbation mode: the hydro state, backups, primitives, fluxes
+  //! and bookings in FP32, the tracers' in kScalarState's dtype (the reference
+  //! and grid masters FP64)
   bool fp32_perturbation() const { return _fp32 && _perturbation; }
   DtypeRow const& row(Quantity q) const { return _rows[static_cast<int>(q)]; }
   torch::Dtype storage(Quantity q) const { return row(q).storage; }

@@ -230,8 +230,9 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
         .apply(freg, in, "scalar", "scalar.positivity.withhold");
   }
 
-  // the tendency keeps the tracer state's dtype (R2-1), so FP32 face fluxes
-  // telescope in FP64 when the tracers are wide
+  // the tendency keeps the tracer state's dtype (R2-1), so the face fluxes,
+  // FP64 under the FP32 key and FP32 without it, telescope in FP64 when the
+  // tracers are wide
   put(_div, pcoord->divergence_(_flux1, _flux2, _flux3, _div.scalar_type()));
   auto ds = torch::zeros_like(_div);
   auto dcells = ds.index(cells);  // the product in place, no temporary
