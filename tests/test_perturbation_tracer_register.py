@@ -74,6 +74,7 @@ def main():
         for st in range(nst):
             block.forward(state, dt, st)
             s = state["scalar_s"][..., ng:-ng, ng:-ng]
+            assert bool(torch.isfinite(s).all())
             neg += int((s < 0).sum())
             smin = min(smin, float(s.min()))
         assert block.check_redo(state) == 0
