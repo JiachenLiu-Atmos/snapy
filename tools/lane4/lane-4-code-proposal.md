@@ -17,13 +17,14 @@
 | (a) FP64 tracer flux register under the FP32 key | **in** | +9 | gate 3: min s −7.08e-20 → 0, 215 → 0 negative cell-stages |
 | (c) defer the tracer's own flux-covariance row under the FP32 key (#419 L4.1, lines 2340-2341) | **out** | 0 (was +4) | no gate needs it: with (b) out, the gate-2 drifts are the same with and without it. As pushed at `155928177334c64e458278cd98d8ff6c4389adc7` it also turned off the tracer positivity limiter on `limiter: false` decks: dry Straka, CUDA, 100 steps, 0 → 56,739 negative cell-stages. It raised the pulse tracer's relative L2 difference from key-on FP64 from about 1e-8 to 6.8e-5 on the gate decks (CPU, 100 steps). Its docs paragraph, `5fdab250af2c4756bf5d20dc06474d0e19dd2688`, is out too. If (c) returns later, it needs `limiter() \|\| cov \|\| fp32_perturbation()` at `src/scalar/scalar.cpp:225` (line number at `155928177334c64e458278cd98d8ff6c4389adc7`) plus a `limiter: false` RED/GREEN test |
 | (b) wide density departure | **out** | (+12) | would pass gate 2 at FP64 limits; costs +84 B/cell |
-| (d) gate deck | keep Sihe's deck for gates 1 to 3, with its departures from #419 L4.3 recorded: (1) it is moist (H2O and H2O(l) with nucleation), where the note says stratified dry air (line 2461); (2) it is one block, so no tracer crosses a Cartesian block boundary (line 2462); (3) it does not reverse the mass flux or check the upwind donor in both directions (lines 2463-2464). A dry ideal-moist/HLLC gate-2 run is recorded beside it. The block-boundary and flux-reversal checks stay open | 0 | stock dry Straka can't host gate 3 unchanged (`scalar.cpp:34-37`; L4.3 lines 2524-2525) |
+| (d) gate deck | keep Sihe's deck for gates 1 to 3, with its departures from #419 L4.3 recorded: (1) it is moist (H2O and H2O(l) with nucleation), where the note says stratified dry air (line 2461); (2) it is one block, so no tracer crosses a Cartesian block boundary (line 2462); (3) it does not reverse the mass flux or check the upwind donor in both directions (lines 2463-2464). A dry ideal-moist/HLLC gate-2 run is recorded beside it. The block-boundary and flux-reversal checks were run separately by Sihe, on a two-block dry deck with the wind in both directions (see his #419 L4.3 section) | 0 | stock dry Straka can't host gate 3 unchanged (`scalar.cpp:34-37`; L4.3 lines 2524-2525) |
 | gate 2 | settled rule, below | 0 | — |
 
-## Branch (for Sihe's three-arm rerun; not a PR)
-JiachenLiu-Atmos/snapy **`lane4/fp32-tracer-proposal`**, head **`138f74f991b47b7ffe1ac7147d79e92575bf5ac5`**. Its code tree equals `4a81816bd06f6b0931576c83a90c89a84b394543`, so the proposal is (a) alone:
+## Branch
+JiachenLiu-Atmos/snapy **`lane4/fp32-tracer-proposal`**, head **`7179d7b572452f3e9729f7dedfa97aeb09ac0a0f`**. Its `src/` is identical to `138f74f991b47b7ffe1ac7147d79e92575bf5ac5`, where Sihe's runs were made, and `138f74f9`'s tree equals `4a81816bd06f6b0931576c83a90c89a84b394543`, so the proposal is (a) alone:
 1. `4a81816bd06f6b0931576c83a90c89a84b394543`: Keep the tracer flux register in the tracer dtype under the FP32 key. This is (a); parent `899c6d70e8f02446a47e56688a22d42b55929ae8`; 3 files, +14/−5.
 2. `155928177334c64e458278cd98d8ff6c4389adc7`, (c), and `5fdab250af2c4756bf5d20dc06474d0e19dd2688`, its docs paragraph: both reverted by later fast-forward commits.
+3. `d02004b318b0e0ab47e38207473bf46dbfd9d039`, `df43c9337b07c80826e86df5223b076c2ef41b6c` and `7179d7b572452f3e9729f7dedfa97aeb09ac0a0f`: the test for (a), `tests/test_perturbation_tracer_register.py`, and its registration. No `src/` change. At `899c6d70` it fails with 39 negative cell-stages (min s −3.403e-23); with (a) it passes with 0.
 
 Checks before the push:
 - Both commit trees are byte-identical to the built and tested patches (A2 sha256 faf3ba7f…8ecf, C a1670f6f…679f).
@@ -198,6 +199,149 @@ Sihe's readings (his):
 
 **Source of the JSON:** cshsgy/snapy branch `sihe/lane4-gates` at `dbc6da47fe815164720c14653185d218c68676dd`, directory `figs/lane4/rerun138f/` (one commit on `93847668`, which Sihe posted at Slack ts 1798024679; it relabels one column of `summary.md`, with numbers unchanged). The full rule summary is `results/rule/rule_summary.md` there (sha256 `caef4fa05394307cdc34f0e8056b2b91f7475b127472668eeb1da1055ae43c66`, matching his `SHA256SUMS.txt`; fetched at that commit). Its keyon32 rows agree with the table above.
 
+## Sihe's #419 L4.3 checks at 138f74f9: block boundary and flux reversal
+Sihe's measurement: 36 runs at `138f74f991b47b7ffe1ac7147d79e92575bf5ac5` (3 arms × 2 wind directions × two blocks or one × CPU once and L40S twice). They hold for `7179d7b5` too: it adds only the test on top of `138f74f9`, and `src/` is identical.
+
+**Source:** cshsgy/snapy branch `sihe/lane4-gates` at `7f48c557d590e65871ecfb4326fc7a964432dd0e`, directory `figs/lane4/rerun138f/419/`. The block below is `results/summary.md` from there, copied verbatim (sha256 `51d4094ff70f7cd3762e0fe8ccaa008bb11b00672541497f1dc2b497e7f24532`). That file, `results/compare.txt` and `README.md` match his `SHA256SUMS.txt`.
+
+**Script versions:** the 36 runs used `bb_l4.py` with sha256 `568396137051090b…`. The version in the directory, `c873d5f99ea6da56ab2d474d389e8fb4164cfda96b5c33b18825eb16768c6794`, only records extra fields and was used only for the extra timing rerun (`results/extra/`).
+
+How to read it:
+- **Block boundary:** the two-block and one-block final states are bitwise identical in all 18 pairs, as reported in `results/compare.txt`.
+- **Donor side:** correct in both wind directions. The pulse flux over the donor-cell flux is 0.29–0.33 in every row, and its sign follows the mass flux.
+- **Mirror check (+u2 against −u2, |pulse flux|): one case is over its limit.**
+  - keyoff64 on the L40S differs by **4.130e-15 against a limit of 2.22e-16 (pass=False)**. The "All-pass flags" line at the end of the block doesn't include this check.
+  - Key-on on the L40S is within its limit: worst 1.893e-7 against 4.77e-7. On CPU the two directions are identical in all three arms.
+  - Xinyue does not hold the PR for the keyoff64 miss: the key is off there, and the donor side is correct in both directions.
+- **keyon32 drift at N=100, two measures:**
+
+  | measure | CPU | L40S | limit | result |
+  |---|---|---|---|---|
+  | drift against the mean initial ratio, plain FP64 limit | 8.491e-9 | 8.059e-9 | 7.11e-14 | over ("fail" in the last column) |
+  | per-cell drift, settled gate-2 rule | 8.370e-9 | 8.076e-9 | 4.73e-7 | pass, 57× / 59× |
+
+  The settled rule is the one that applies to keyon32.
+- **Distance and pulse:** 100 steps take 51.935 s, or 519 m at 10 m/s. The largest max(r)/b at step 0 is 1.0000 on this deck.
+- **Positivity-limiter hits ("census": tracer cells with θ < 1, summed over both tracers and all stages of the 100 steps, two blocks):** keyoff64 11532 on CPU and 14880 on the L40S; keyon32 9614 and 9640–9641; keyon32tr32 10285 and 10361–10362. The counter covers both the upper-bound and the positivity limiter, and the hits have not been split between them, so their cause is left open.
+
+```
+# #419 L4.3 block-boundary / flux-reversal checks at 138f74f991b47b7ffe1ac7147d79e92575bf5ac5 (tree == (a) 4a81816b)
+
+Script bb_l4.py (this directory; scoring = gates_l4_rule.py 728e28a8 semantics on a two-block snapy.Mesh). Deck: dry rule-pass deck widened to 32x8 (x2 0-3.2 km, periodic), no bubble, uniform u2 = +/-10 m/s, nb2 = 2 (block face at x2 = 1.6 km) or 1 (control); pulse (radius 600 m, peak at b) touching the face on the upwind side. 100 steps, cfl 0.9.
+Command: `python bb_l4.py --snapy <tree> --arm <arm> --device <cpu|cuda> --nb2 <2|1> --wind <10|-10> --steps 100 --out <json> --state-out <pt>`; CPU once, CUDA (L40S) twice.
+
+## Step 1, first RK stage, at the block face (nb2 = 2)
+
+| arm | device | wind | dt (s) | rows w/ pulse flux | pulse flux sign == mass flux sign | pulse transfer / donor cap (max) | uniform flux/mass flux vs r0 (max rel) | limit | pulse flux / donor-cell flux (min-max) | both sides agree |
+|---|---|---|---|---|---|---|---|---|---|---|
+| keyoff64 | cpu | +10 | 0.5191 | 5 | True | 4.325e-03 | 2.220e-16 | 2.22e-16 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyoff64 | cpu | -10 | 0.5191 | 5 | True | 4.325e-03 | 2.220e-16 | 2.22e-16 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyoff64 | cuda | +10 | 0.5191 | 5 | True | 4.325e-03 | 2.220e-16 | 2.22e-16 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyoff64 | cuda | -10 | 0.5191 | 5 | True | 4.325e-03 | 2.220e-16 | 2.22e-16 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyon32 | cpu | +10 | 0.5191 | 5 | True | 4.325e-03 | 2.182e-07 | 4.77e-07 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyon32 | cpu | -10 | 0.5191 | 5 | True | 4.325e-03 | 2.182e-07 | 4.77e-07 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyon32 | cuda | +10 | 0.5191 | 5 | True | 4.325e-03 | 1.632e-07 | 4.77e-07 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyon32 | cuda | -10 | 0.5191 | 5 | True | 4.325e-03 | 2.203e-07 | 4.77e-07 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyon32tr32 | cpu | +10 | 0.5191 | 5 | True | 4.325e-03 | 2.182e-07 | 4.77e-07 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyon32tr32 | cpu | -10 | 0.5191 | 5 | True | 4.325e-03 | 2.182e-07 | 4.77e-07 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyon32tr32 | cuda | +10 | 0.5191 | 5 | True | 4.325e-03 | 1.632e-07 | 4.77e-07 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+| keyon32tr32 | cuda | -10 | 0.5191 | 5 | True | 4.325e-03 | 2.203e-07 | 4.77e-07 (pass) | 0.292-0.333 | F2 0.0e+00, mass 0.0e+00 |
+
+Uniform-ratio limit = k_face * u_face with u_face the unit roundoff of the face-flux dtype: 2 u_64 for keyoff64, 8 u_32 for the key-on arms (scalar.cpp forms the face ratio from policy.cast(kFlux, u)). The pulse flux / donor-cell flux column is weno5's face value against the donor cell average, a number only.
+
+## Step 1 pulse exchange between the blocks (nb2 = 2)
+
+| arm | device | wind | upwind -> downwind | downwind gain (rel. to pulse inventory) | upwind loss | sum (rel) | limit 16 u_p | balanced | gain > 0 |
+|---|---|---|---|---|---|---|---|---|---|
+| keyoff64 | cpu | +10 | 0 -> 1 | 5.5120e-04 | 5.5120e-04 | 2.97e-17 | 1.78e-15 | True | True |
+| keyoff64 | cpu | -10 | 1 -> 0 | 5.5120e-04 | 5.5120e-04 | 2.91e-17 | 1.78e-15 | True | True |
+| keyoff64 | cuda | +10 | 0 -> 1 | 5.5120e-04 | 5.5120e-04 | -1.40e-16 | 1.78e-15 | True | True |
+| keyoff64 | cuda | -10 | 1 -> 0 | 5.5120e-04 | 5.5120e-04 | 2.86e-17 | 1.78e-15 | True | True |
+| keyon32 | cpu | +10 | 0 -> 1 | 5.5120e-04 | 5.5120e-04 | -1.09e-17 | 1.78e-15 | True | True |
+| keyon32 | cpu | -10 | 1 -> 0 | 5.5120e-04 | 5.5120e-04 | -9.10e-17 | 1.78e-15 | True | True |
+| keyon32 | cuda | +10 | 0 -> 1 | 5.5120e-04 | 5.5120e-04 | -1.24e-16 | 1.78e-15 | True | True |
+| keyon32 | cuda | -10 | 1 -> 0 | 5.5120e-04 | 5.5120e-04 | 3.89e-17 | 1.78e-15 | True | True |
+| keyon32tr32 | cpu | +10 | 0 -> 1 | 5.5120e-04 | 5.5119e-04 | 1.01e-08 | 9.54e-07 | True | True |
+| keyon32tr32 | cpu | -10 | 1 -> 0 | 5.5120e-04 | 5.5119e-04 | 1.01e-08 | 9.54e-07 | True | True |
+| keyon32tr32 | cuda | +10 | 0 -> 1 | 5.5120e-04 | 5.5118e-04 | 2.72e-08 | 9.54e-07 | True | True |
+| keyon32tr32 | cuda | -10 | 1 -> 0 | 5.5120e-04 | 5.5120e-04 | -3.08e-10 | 9.54e-07 | True | True |
+
+## Gates at N = 1 and N = 100 over all owned cells (nb2 = 2)
+
+| arm | device | wind | N | gate 1 inv (uniform, pulse) | gate 3 neg / viol / census | rule cell drift | D 0..N | D 1..N | limit | headroom | pass | plain drift (old limit) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| keyoff64 | cpu | +10 | 1 | 2.0e-16, 0.0e+00 (pass) | 0 / 0 / 11532 | 4.441e-16 | 0.0000e+00 | 0.0000e+00 | 7.11e-15 | 16x | True/True | 6.66e-16 (pass) |
+| keyoff64 | cpu | +10 | 100 | 0.0e+00, 3.4e-16 (pass) | 0 / 0 / 11532 | 3.220e-15 | 0.0000e+00 | 0.0000e+00 | 7.11e-14 | 22x | True/True | 3.66e-15 (pass) |
+| keyoff64 | cpu | -10 | 1 | 2.0e-16, 0.0e+00 (pass) | 0 / 0 / 11532 | 4.441e-16 | 0.0000e+00 | 0.0000e+00 | 7.11e-15 | 16x | True/True | 6.66e-16 (pass) |
+| keyoff64 | cpu | -10 | 100 | 0.0e+00, 1.7e-16 (pass) | 0 / 0 / 11532 | 3.220e-15 | 0.0000e+00 | 0.0000e+00 | 7.11e-14 | 22x | True/True | 3.66e-15 (pass) |
+| keyoff64 | cuda | +10 | 1 | 2.0e-16, 0.0e+00 (pass) | 0 / 0 / 14880 | 4.441e-16 | 0.0000e+00 | 0.0000e+00 | 7.11e-15 | 16x | True/True | 4.44e-16 (pass) |
+| keyoff64 | cuda | +10 | 100 | 2.0e-16, 3.4e-16 (pass) | 0 / 0 / 14880 | 2.331e-15 | 0.0000e+00 | 0.0000e+00 | 7.11e-14 | 30x | True/True | 2.33e-15 (pass) |
+| keyoff64 | cuda | -10 | 1 | 2.0e-16, 0.0e+00 (pass) | 0 / 0 / 14880 | 4.441e-16 | 0.0000e+00 | 0.0000e+00 | 7.11e-15 | 16x | True/True | 4.44e-16 (pass) |
+| keyoff64 | cuda | -10 | 100 | 2.0e-16, 3.4e-16 (pass) | 0 / 0 / 14880 | 2.331e-15 | 0.0000e+00 | 0.0000e+00 | 7.11e-14 | 30x | True/True | 2.33e-15 (pass) |
+| keyon32 | cpu | +10 | 1 | 2.0e-16, 0.0e+00 (pass) | 0 / 0 / 9614 | 3.561e-10 | 1.2401e-02 | 1.2142e-02 | 4.73e-08 | 133x | True/True | 6.84e-10 (fail) |
+| keyon32 | cpu | +10 | 100 | 8.1e-16, 6.8e-16 (pass) | 0 / 0 / 9614 | 8.370e-09 | 1.2401e-02 | 1.2142e-02 | 4.73e-07 | 57x | True/True | 8.49e-09 (fail) |
+| keyon32 | cpu | -10 | 1 | 2.0e-16, 0.0e+00 (pass) | 0 / 0 / 9614 | 3.561e-10 | 1.2401e-02 | 1.2142e-02 | 4.73e-08 | 133x | True/True | 6.84e-10 (fail) |
+| keyon32 | cpu | -10 | 100 | 8.1e-16, 0.0e+00 (pass) | 0 / 0 / 9614 | 8.370e-09 | 1.2401e-02 | 1.2142e-02 | 4.73e-07 | 57x | True/True | 8.49e-09 (fail) |
+| keyon32 | cuda | +10 | 1 | 0.0e+00, 1.7e-16 (pass) | 0 / 0 / 9640 | 4.043e-10 | 1.2401e-02 | 1.2142e-02 | 4.73e-08 | 117x | True/True | 6.11e-10 (fail) |
+| keyon32 | cuda | +10 | 100 | 0.0e+00, 1.7e-16 (pass) | 0 / 0 / 9640 | 8.076e-09 | 1.2401e-02 | 1.2142e-02 | 4.73e-07 | 59x | True/True | 8.06e-09 (fail) |
+| keyon32 | cuda | -10 | 1 | 0.0e+00, 0.0e+00 (pass) | 0 / 0 / 9641 | 4.043e-10 | 1.2401e-02 | 1.2142e-02 | 4.73e-08 | 117x | True/True | 6.11e-10 (fail) |
+| keyon32 | cuda | -10 | 100 | 0.0e+00, 3.4e-16 (pass) | 0 / 0 / 9641 | 8.076e-09 | 1.2401e-02 | 1.2142e-02 | 4.73e-07 | 59x | True/True | 8.06e-09 (fail) |
+| keyon32tr32 | cpu | +10 | 1 | 4.2e-09, 1.0e-08 (pass) | 0 / 0 / 10285 | 1.091e-07 | 1.2401e-02 | 1.2142e-02 | 3.81e-06 | 35x | True/True | 1.07e-07 (pass) |
+| keyon32tr32 | cpu | +10 | 100 | 8.3e-08, 1.1e-07 (pass) | 0 / 0 / 10285 | 9.370e-07 | 1.2401e-02 | 1.2142e-02 | 3.81e-05 | 41x | True/True | 9.09e-07 (pass) |
+| keyon32tr32 | cpu | -10 | 1 | 4.2e-09, 1.0e-08 (pass) | 0 / 0 / 10285 | 1.091e-07 | 1.2401e-02 | 1.2142e-02 | 3.81e-06 | 35x | True/True | 1.07e-07 (pass) |
+| keyon32tr32 | cpu | -10 | 100 | 8.3e-08, 1.4e-07 (pass) | 0 / 0 / 10285 | 9.370e-07 | 1.2401e-02 | 1.2142e-02 | 3.81e-05 | 41x | True/True | 9.09e-07 (pass) |
+| keyon32tr32 | cuda | +10 | 1 | 8.3e-09, 2.7e-08 (pass) | 0 / 0 / 10361 | 7.275e-08 | 1.2401e-02 | 1.2142e-02 | 3.81e-06 | 52x | True/True | 8.33e-08 (pass) |
+| keyon32tr32 | cuda | +10 | 100 | 9.4e-08, 3.0e-08 (pass) | 0 / 0 / 10361 | 6.910e-07 | 1.2401e-02 | 1.2142e-02 | 3.81e-05 | 55x | True/True | 6.91e-07 (pass) |
+| keyon32tr32 | cuda | -10 | 1 | 8.3e-09, 3.1e-10 (pass) | 0 / 0 / 10362 | 7.275e-08 | 1.2401e-02 | 1.2142e-02 | 3.81e-06 | 52x | True/True | 8.33e-08 (pass) |
+| keyon32tr32 | cuda | -10 | 100 | 9.4e-08, 1.3e-07 (pass) | 0 / 0 / 10362 | 6.910e-07 | 1.2401e-02 | 1.2142e-02 | 3.81e-05 | 55x | True/True | 6.91e-07 (pass) |
+
+N=0 seeding offsets (uniform tracer, vs mean r0): keyoff64 4.441e-16, keyon32 3.391e-10, keyon32tr32 3.870e-08.
+
+## Block-boundary effect and reproducibility
+
+```
+keyoff64     wind p cpu        nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyoff64     wind p cuda_run1  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyoff64     wind p cuda_run2  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyoff64     wind p nb2 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyoff64     wind p nb1 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyoff64     wind m cpu        nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyoff64     wind m cuda_run1  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyoff64     wind m cuda_run2  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyoff64     wind m nb2 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyoff64     wind m nb1 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyon32      wind p cpu        nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32      wind p cuda_run1  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32      wind p cuda_run2  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32      wind p nb2 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyon32      wind p nb1 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyon32      wind m cpu        nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32      wind m cuda_run1  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32      wind m cuda_run2  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32      wind m nb2 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyon32      wind m nb1 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyon32tr32  wind p cpu        nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32tr32  wind p cuda_run1  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32tr32  wind p cuda_run2  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32tr32  wind p nb2 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyon32tr32  wind p nb1 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyon32tr32  wind m cpu        nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32tr32  wind m cuda_run1  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32tr32  wind m cuda_run2  nb2 vs nb1: scalar_s 0.000e+00 hydro_u 0.000e+00 rho_d 0.000e+00 bitwise=True
+keyon32tr32  wind m nb2 cuda run1 vs run2: bitwise=True max 0.000e+00
+keyon32tr32  wind m nb1 cuda run1 vs run2: bitwise=True max 0.000e+00
+--- mirror +u2 vs -u2 (nb2=2), per-row pulse flux / donor-cell flux and |pulse flux|
+keyoff64     cpu        |pulse flux| +u2 vs -u2 max rel diff 0.000e+00 (limit 2.22e-16, pass=True); donor-cell ratio max |diff| 0.0
+keyoff64     cuda_run1  |pulse flux| +u2 vs -u2 max rel diff 4.130e-15 (limit 2.22e-16, pass=False); donor-cell ratio max |diff| 0.0
+keyon32      cpu        |pulse flux| +u2 vs -u2 max rel diff 0.000e+00 (limit 4.77e-07, pass=True); donor-cell ratio max |diff| 0.0
+keyon32      cuda_run1  |pulse flux| +u2 vs -u2 max rel diff 1.893e-07 (limit 4.77e-07, pass=True); donor-cell ratio max |diff| 4.618623000718358e-08
+keyon32tr32  cpu        |pulse flux| +u2 vs -u2 max rel diff 0.000e+00 (limit 4.77e-07, pass=True); donor-cell ratio max |diff| 0.0
+keyon32tr32  cuda_run1  |pulse flux| +u2 vs -u2 max rel diff 1.893e-07 (limit 4.77e-07, pass=True); donor-cell ratio max |diff| 4.618623039576164e-08
+```
+
+All-pass flags: keyoff64_m_nb1_cpu True, keyoff64_m_nb1_cuda_run1 True, keyoff64_m_nb1_cuda_run2 True, keyoff64_m_nb2_cpu True, keyoff64_m_nb2_cuda_run1 True, keyoff64_m_nb2_cuda_run2 True, keyoff64_p_nb1_cpu True, keyoff64_p_nb1_cuda_run1 True, keyoff64_p_nb1_cuda_run2 True, keyoff64_p_nb2_cpu True, keyoff64_p_nb2_cuda_run1 True, keyoff64_p_nb2_cuda_run2 True, keyon32_m_nb1_cpu True, keyon32_m_nb1_cuda_run1 True, keyon32_m_nb1_cuda_run2 True, keyon32_m_nb2_cpu True, keyon32_m_nb2_cuda_run1 True, keyon32_m_nb2_cuda_run2 True, keyon32_p_nb1_cpu True, keyon32_p_nb1_cuda_run1 True, keyon32_p_nb1_cuda_run2 True, keyon32_p_nb2_cpu True, keyon32_p_nb2_cuda_run1 True, keyon32_p_nb2_cuda_run2 True, keyon32tr32_m_nb1_cpu True, keyon32tr32_m_nb1_cuda_run1 True, keyon32tr32_m_nb1_cuda_run2 True, keyon32tr32_m_nb2_cpu True, keyon32tr32_m_nb2_cuda_run1 True, keyon32tr32_m_nb2_cuda_run2 True, keyon32tr32_p_nb1_cpu True, keyon32tr32_p_nb1_cuda_run1 True, keyon32tr32_p_nb1_cuda_run2 True, keyon32tr32_p_nb2_cpu True, keyon32tr32_p_nb2_cuda_run1 True, keyon32tr32_p_nb2_cuda_run2 True
+```
+
 ## Xinyue's RTX 4000 cross-check (her measurement, progress post ts 1798018836)
 On the clean 899c6d70 CUDA build (Quadro RTX 4000), keyon32:
 - Drift 7.50e-10 at N=1 and 8.46e-9 at N=100.
@@ -211,11 +355,11 @@ This matches Sihe's CUDA baseline (7.499e-10 / 8.462e-9, −1.58e-19, 208).
 - Raw timing: `l4prop/routes/raw.txt`; gate JSONs under `l4prop/runs/{A2C,B}` and `l4run/base`.
 
 ## Open
-- **Closed:** Sihe's first pass and rule pass at `138f74f9` (JSON in bundle `dbc6da47`), and (a) alone on CUDA (covered by his L40S runs).
+- **Closed:** Sihe's first pass and rule pass at `138f74f9` (JSON in bundle `dbc6da47`), (a) alone on CUDA (covered by his L40S runs), the block-boundary and flux-reversal checks of #419 L4.3 (Sihe's runs at `138f74f9`, bundle `7f48c557`), and the fail-before/pass-after test for (a) (`7179d7b5`).
 - My CPU route timings (macOS arm64) have not been repeated on a Linux CPU. The gates have been run on Linux by Sihe, on CPU and L40S.
 - The ×10 growth check is dropped (Sihe, Xinyue, Jiachen); keyon32tr32's ratio is recorded only.
-- The block-boundary and flux-reversal checks of #419 L4.3 are not covered by this deck.
-- (a) needs a test that fails before the change and passes after it, for the upstream PR.
+- The keyoff64 mirror difference on the L40S (4.130e-15 against 2.22e-16) is over its limit and its cause is not traced. It does not hold the PR.
+- The cause of the positivity-limiter hits on the #419 L4.3 deck is not split between the two limiters.
 
 ## Change log
 - **This revision, on top of `5c77dfb4`** (Xinyue's verdict, ts 1798025289, and fix 2 as updated at ts 1798025406):
@@ -242,3 +386,7 @@ This matches Sihe's CUDA baseline (7.499e-10 / 8.462e-9, −1.58e-19, 208).
 - **Final step, on top of `c0fa56d0`** (Xinyue's changed-lines check, ts 1798026031):
   - **Cross-check block:** "Formatting differences only" is replaced by her text, verbatim (matched exactly once). A **Label** line now says the post's "N0 offset" heading is a mislabel for the FP32 total-density offset after step 100, and "Other differences, formatting only" follows.
   - **Open list:** the line "Next: Xinyue's read-through of this revision" is removed, as she suggested. Her seat on the note is done.
+- **#419 L4.3 tables, on top of `405b4dcb`:**
+  - **New section:** Sihe's block-boundary and flux-reversal results, copied verbatim from `7f48c557d590e65871ecfb4326fc7a964432dd0e`, with reading notes. The keyoff64 L40S mirror miss is stated as over its limit.
+  - **Row (d) and Open list:** the two checks are no longer listed as open. The mirror miss and the unsplit limiter hits are added as open points.
+  - **Branch section and Open list:** the head is now `7179d7b5`, and the item asking for a test for (a) is closed.
