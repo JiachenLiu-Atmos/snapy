@@ -192,8 +192,9 @@ and source terms, including the balanced pressure force and gravity work,
    \delta U_i = -\frac{\Delta t}{V_i}
        \sum_{f\in\partial i} A_f F_{if} + \Delta t\,S_i .
 
-Here :math:`F_{if}` is outward and includes the usual face corrections.
-The filter reads the completed native increment after flux limiting,
+Here :math:`F_{if}` is outward and includes the horizontal stress
+correction described below when VIC and filtering are active at large CFL.
+The mass exchange reads the completed native increment after flux limiting,
 diffusion, sedimentation and any vertical implicit correction. With
 tracers it waits for the matching scalar increment. User stage forcings
 and RK combination follow the filter. The last stage then applies
@@ -255,7 +256,8 @@ Riemann flux and pressure precision
 HLLC and LMARS both use the existing face reconstruction. For FP32 LMARS
 let :math:`p'_L,p'_R` be departures from a common face pressure
 :math:`p_0` and :math:`Z=\bar\rho\bar c` the acoustic impedance.
-The face velocity and pressure contribution are
+Before limiting the horizontal stress, the face velocity and pressure
+contribution are
 
 .. math::
 
@@ -389,6 +391,83 @@ horizontal face neighbors. The original strength ramp still applies.
 The response to any purely vertical wave is unity, and a single
 column bypasses the filter. No vertical packet exchange or additional
 vertical gravity work is needed in this mode.
+
+Horizontal momentum at large CFL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+At rest the momentum carried by the filter's mass exchange is quadratic
+in the perturbation. The horizontal Riemann pressure still damps jumps in
+normal velocity at first order. VIC treats vertical acoustics, while this
+horizontal term remains explicit. A large negative real eigenvalue can
+therefore cause alternating growth even when pressure waves are stable.
+
+For a horizontal face let :math:`u_L,u_R` be the reconstructed normal
+velocities in the local orthonormal frame. The velocity-jump contribution
+to the contact pressure is
+
+.. math::
+
+   D=Z_*(u_L-u_R),\qquad
+   Z_*=\begin{cases}
+       m_L m_R/(m_L+m_R) & \text{HLLC},\\
+       \bar\rho\bar c/2 & \text{LMARS}.
+   \end{cases}
+
+Here :math:`m_L=\rho_L(u_L-S_L)` and :math:`m_R=\rho_R(S_R-u_R)`
+use the original HLLC outer wave speeds. With the acoustic filter and
+VIC both enabled, replace :math:`D` by :math:`\beta D` on horizontal
+faces. The configured CFL :math:`C` determines the low-Mach value,
+
+.. math::
+
+   \beta_0=\min(1,1.2/C),\qquad
+   s=\max\left(
+       \frac{\max(|u_L|,|u_R|)}{\bar c},
+       \frac{|p_L-p_R|}{\min(p_L,p_R)}\right),\qquad
+   \beta=1-(1-\beta_0)\operatorname{clip}(2-20s,0,1).
+
+The pressure ratio uses the jump in departures and the smaller total
+pressure. The full reduction applies through :math:`s=0.05`. The original
+stress is recovered at :math:`s\geq0.10`, on vertical faces and for
+:math:`C\leq1.2`. This empirical cap leaves a margin below the observed
+onset of alternating growth near CFL 1.32 in the C48 test. It gives
+:math:`\beta_0=0.8` at CFL 1.5 and :math:`2/3` at CFL 1.8.
+
+The filter strength and :math:`\beta_0` stay fixed across ranks, RK stages
+and retries. A shorter step due to vertical advection, settling, an output
+time or a retry reduces the impulse, but retains the same fraction of the
+velocity-jump stress. For example, with :math:`C=1.8` and an actual
+horizontal acoustic Courant number :math:`C_h=0.9`, the low-Mach stress
+contributes :math:`\beta_0 C_h=0.6`. Configuring :math:`C=0.9` instead
+would retain the full stress at the same step. For a timestep refinement
+study, record the configured CFL and the accepted steps separately.
+Holding the CFL fixed while clipping the timestep isolates time integration
+error at a fixed spatial operator.
+
+HLLC subtracts :math:`(1-\beta)D` from the contact pressure before the
+positivity clamp. With contact weight :math:`s_m`, speed :math:`u_*`
+and actual pressure change :math:`\delta p_*`, the flux changes are
+
+.. math::
+
+   \delta F_{m_n}=s_m\delta p_*,\qquad
+   \delta F_E=u_*\,\delta F_{m_n}.
+
+LMARS uses :math:`s_m=1` and adds the corresponding work explicitly to
+its upwind enthalpy flux. The two cells share the corrected face flux.
+Mass, species, tangential advection, contact velocity and characteristic
+speeds are unchanged for the same input traces. The calculation uses the
+existing face kernel and needs no extra halo or synchronization round.
+
+At a reflecting vertical wall the implicit solve reverses the normal
+momentum increment. A perturbation ghost continues the stratified
+reference and can have a different density from the interior cell.
+Using that ghost as the base state for the wall Jacobian would allow
+a change in tangential momentum to drive energy through the wall.
+Both VIC matrices now linearize at the interior state and its reflection,
+with the same adiabatic index and opposite normal velocity. This local
+change applies to perturbation runs with or without filtering and leaves
+the stored reference and reconstruction ghosts intact.
 
 
 Pairwise transfer and energy balance
@@ -723,7 +802,15 @@ For variables :math:`(p'/(\rho c),u')` and time measured in units of
 
 .. math::
 
-   \lambda^2+(1+S)\sigma\lambda+S(\sigma^2+\kappa^2)=0.
+   \lambda^2+(\beta+S)\sigma\lambda+
+         S(\beta\sigma^2+\kappa^2)=0.
+
+Here :math:`\beta=1` for the fully explicit scheme. For a purely
+horizontal wave with VIC, use :math:`\beta_0` above. Since
+:math:`\sigma=O(\theta^6)`, the change affects high-order numerical
+damping and preserves the leading long-wave propagation speed.
+At :math:`\theta=\pi` the two roots are :math:`-S\sigma` and
+:math:`-\beta\sigma`. Only the second root responds to the stress cap.
 
 Away from strong dissipation the oscillation frequency is approximately
 :math:`\sqrt S\,|\kappa|`. Thus the pressure filter slows short acoustic
@@ -776,27 +863,133 @@ weights, clipping and phase changes. They give no universal stability bound
 for realistic meshes.
 
 With VIC, the three stage matrices differ. The script evaluates their
-RK combination directly for a dry resting fluid. It samples 44,928
-combinations of wave angles, horizontal CFL and grid aspect ratio in
-2D and 3D. For horizontal to vertical cell-width ratios from 0.1 to 100
-and CFL values of :math:`C_0`, 1.2 and 1.8, the maximum spectral radius
-was one to within :math:`10^{-11}`. This separate calculation omits
+RK combination directly for a dry resting fluid. It samples 389,376
+combinations of wave angles, horizontal CFL, step fraction and grid aspect
+ratio in 2D and 3D. The horizontal to vertical cell-width ratios range
+from 0.1 to 100. The scan uses full steps at :math:`C_0` and 1.2.
+At configured CFL 1.35, 1.5 and 1.8 it also checks steps shortened to
+1/8, 1/4, 1/2, 2/3, 3/4, 90% and 95% of the nominal step, holding the
+filter coefficients fixed. The maximum spectral radius was one to
+within :math:`10^{-11}`. This separate calculation omits
 wind, explicit diffusion, particle transport and passive tracers.
+
+Horizontal momentum regression
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The C48 moist Jupiter test uses six panels, 100 layers of 3 km, FP32
+perturbations, WENO5 with shock reconstruction, HLLC and VIC 9.
+The initial condition adds uniform random velocity perturbations between
+0 and 0.01 m/s to the radial and second velocity components (seed 446).
+Saturation adjustment runs on the last RK3 stage. Kinetics and settling
+are off. Each run stops at the first retry or its specified step count.
+
+.. csv-table:: Moist C48 test on a Quadro RTX 4000
+   :header: "CFL", "Before the correction", "With the correction", "Initial step (s)"
+
+   1.5, "24 accepted then retry (9.17 h)", "74 accepted (28.29 h)", 1376
+   1.8, "10 accepted then retry (4.59 h)", "168 accepted (77.06 h)", 1651
+
+The comparison uses the pre-correction branch at ``b523c1cd``.
+At CFL 1.8 the peak absolute second velocity component in the bottom
+four layers after ten steps fell from 318 to 0.0118 m/s. It reached
+0.128 m/s at the end of the longer run. The timestep stayed above 1651 s.
+
+The automated dry C24 test isolates the alternating mode. For each
+horizontal momentum component divided by the reference density, take
+:math:`(u_0-3u_1+3u_2-u_3)/8` over the lowest four layers. The RMS
+over both components and the four 4-by-4 corners of each panel fell
+from 0.001269 to 0.000636 m/s in 16 steps at CFL 1.5 on CPU and CUDA.
+The original solver exceeded twice its initial RMS on step nine. The
+regression also runs 30 steps at CFL 1.8, where the RMS fell to
+0.000596 m/s on both devices. Both runs must take the
+expected acoustic step, stay below twice the initial RMS throughout
+and end below the initial RMS.
+
+In a separate test, both solvers restarted from the same wind-seeded
+moist C48 state at hour 24 and advanced to hour 48. Both used adaptive
+timesteps and the same experimental Kintera CUDA equilibrium kernel on
+the last RK stage. Each HLLC timing below averages two single-GPU
+runs on Quadro RTX 4000 devices with the order reversed.
+
+.. csv-table:: One simulated day of developed flow
+   :header: "HLLC with WENO5", "CFL", "Steps", "Seconds per step", "Wall seconds"
+
+   Before, 1.35, 70, 1.822, 127.57
+   Updated, 1.8, 56, 1.857, 104.01
+
+Throughput increased by a factor of 1.23. Vertical advection limited
+18 of the 56 steps. A separate LMARS run with horizontal WENO-Z at
+CFL 1.8 completed the day in 58 steps. At the end of the day the
+unweighted RMS difference in the second velocity component relative to
+the original HLLC trajectory was 0.124 m/s with updated HLLC at CFL
+1.35 and 0.422 m/s at CFL 1.8. These differences measure sensitivity
+to the numerical changes. No exact flow solution is available.
+
+Accuracy at larger timesteps
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The timestep that avoids retries can still be too large for a particular
+observable. An `independent C48 test
+<https://github.com/chengcli/snapy/pull/450#pullrequestreview-6447108308>`_
+used a different wind-seeded restart, Kintera 2.7.4, and a small-step
+reference at CFL 0.1125. The table reports unweighted RMS differences at
+hour 48 after a common restart at hour 24. The species are water vapor
+and ammonia vapor mass fractions.
+
+.. csv-table:: Developed moist flow relative to the small-step run
+   :header: "Solver", "CFL", "Steps", "Second velocity (m/s)", "Temperature (K)", "Water vapor", "Ammonia vapor"
+
+   Before, 1.35, 72, 0.129, 0.0232, 1.22e-5, 5.25e-6
+   Updated, 1.35, 72, 0.129, 0.0233, 1.22e-5, 5.25e-6
+   Updated, 1.8, 56, 0.140, 0.0258, 1.71e-5, 7.10e-6
+
+At CFL 1.35 the two water errors agree to the displayed precision.
+Raising the configured CFL to 1.8 saves 16 steps but increases the water
+error by 40% and the ammonia error by 35%. For moisture-sensitive runs,
+start at 1.35 and check the quantities of interest against a smaller step
+before adopting 1.8.
+
+To separate the timestep from the configured filter, a second test
+advanced the timing benchmark's restart from hour 24 to hour 27. Both
+configurations used the same last-stage equilibrium solver and the same
+initial state. The reference took 105 steps at CFL 0.1125. A 53-step
+run at 0.225 differed from it by 0.00123 m/s in the second velocity
+component and :math:`1.75\times10^{-7}` in water vapor.
+
+.. csv-table:: Three-hour C48 RMS differences from the reference
+   :header: "Configured CFL", "Step (s)", "Steps", "Second velocity (m/s)", "Water vapor"
+
+   1.35, adaptive, 9, 0.04954, 2.069e-6
+   1.5, adaptive, 8, 0.05340, 2.330e-6
+   1.65, adaptive, 8, 0.05632, 2.236e-6
+   1.8, adaptive, 7, 0.05861, 2.569e-6
+   1.35, 1080, 10, 0.04928, 1.981e-6
+   1.8, 1080, 10, 0.05808, 2.062e-6
+   1.35, 540, 20, 0.04845, 1.333e-6
+   1.8, 540, 20, 0.05724, 1.477e-6
+   1.35, 270, 40, 0.04824, 1.144e-6
+   1.8, 270, 40, 0.05700, 1.317e-6
+
+Going from CFL 1.35 to 1.8 increased the water-vapor RMS difference
+by 24% with adaptive steps and 4% with matched 1080 s steps. At 270 s,
+the two velocity fields
+still differed from one another by 0.0103 m/s RMS. Shortening the step
+alone cannot reproduce a change in both the pressure filter and the
+horizontal stress. These comparisons measure their combined effect.
+
+The four-level difference also responds to a vertical wind profile with
+nonzero third derivative. In the same developed-flow test its RMS at
+hour 120 was 0.00194 m/s before the correction and 0.00187 m/s after it
+at CFL 1.35, and 0.00223 m/s after it at CFL 1.8. Track this signal
+separately from the rapid sign-alternating instability in the dry test.
+The long-term cause of the slow increase remains unresolved.
 
 .. warning::
 
-   CFL 1.8 sets the filter strength. Check stability over the intended
-   integration time. In a C48 moist Jupiter test at ``e016c954`` with
-   FP32 perturbations, VIC 9, kinetics off and no settling, the team
-   observed retries within one simulated day at CFL 1.5, 1.65 and 1.8.
-   At CFL 1.35 the first day completed without a retry, but a longer
-   run showed growth from hour 16 and retried at cycle 98 (day 1.40).
-   The unfiltered CFL 0.45 control developed more slowly from day two.
-   At higher CFL a two-cell vertical oscillation grew near the bottom
-   wall. Its growth followed the horizontal Courant number in tests at
-   C32 and C48. With settling enabled, the particle limit capped the
-   step at 1048 s for both CFL 1.35 and 1.8. In the developed flow the
-   vertical advection limit can also determine the step.
+   These finite runs do not establish a general stability or accuracy
+   limit. Keep the adaptive timestep checks enabled. In developed flow,
+   vertical advection can limit the step. In a separate C48 test with
+   settling enabled the particle limit was 1048 s at both CFL 1.35 and 1.8.
 
 
 Benchmarks against main
@@ -1225,6 +1418,7 @@ the panel regressions and default speed gate.
    python tests/test_acoustic_coupling.py --case tracer_walls
    python tests/test_perturbation_kinetics.py
    python tests/test_acoustic_sphere.py
+   python tests/test_acoustic_sphere.py --case corner_momentum
    python tests/test_acoustic_sphere.py --case graph
    python tests/test_pert_sphere.py --case rest
    python tests/bench_jw06.py --device cuda --resolution 48

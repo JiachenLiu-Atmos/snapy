@@ -47,7 +47,8 @@ void DISPATCH_MACRO vic_assemble_impl(
     Eigen::Matrix<T, N, N>* c, T* w, T* gamma, T* area, T* vol, T* work_lo,
     T* work_hi, int i, int is, int ie, double dt, double grav, int dir, int ny,
     int stride1, int stride2, bool first_block, bool last_block, bool periodic,
-    T* du = nullptr, Eigen::Matrix<T, N, 1>* rhs_corr = nullptr) {
+    T* du = nullptr, Eigen::Matrix<T, N, 1>* rhs_corr = nullptr,
+    bool reflect_lower = false, bool reflect_upper = false) {
   static_assert(N == 3 || N == 5, "VIC blocks are 3x3 or 5x5");
   // eigenvectors, eigenvalues, inverse matrix of eigenvectors.
   Eigen::Matrix<T, 5, 5> Rmat, Rimat;
@@ -73,14 +74,29 @@ void DISPATCH_MACRO vic_assemble_impl(
   T wl[5], wr[5];  // left/right primitive variables of cell i-1 and i
   T gm1, cs;
 
+  // Perturbation ghosts mirror departures on a different hydrostatic
+  // background. Linearize a reflecting wall about mirrored *totals* so
+  // the mirrored increment below has zero mass and energy flux there.
+  bool merged_lower = i == is && first_block && !periodic;
+  bool merged_upper = i == ie && last_block && !periodic;
+  auto mirror = [dir](T* outside, T const* inside) {
+    for (int n = 0; n < 5; ++n) outside[n] = inside[n];
+    outside[IVX + dir] = -inside[IVX + dir];
+  };
+
   // Interface i-1/2 and the Jacobians in cells i-1 and i.
   CopyPrimitives(wl, wr, w, i, stride1, stride2, ny);
-  gm1 = GAMMA(i - 1) - 1.;
+  T gl = GAMMA(i - 1);
+  if (merged_lower && reflect_lower) {
+    mirror(wl, wr);
+    gl = GAMMA(i);
+  }
+  gm1 = gl - 1.;
   FluxJacobian(dfdq_prev, gm1, wl, dir);
   gm1 = GAMMA(i) - 1.;
   FluxJacobian(dfdq_curr, gm1, wr, dir);
 
-  gm1 = 0.5 * (GAMMA(i - 1) + GAMMA(i)) - 1.;
+  gm1 = 0.5 * (gl + GAMMA(i)) - 1.;
   RoeAverage(prim, gm1, wl, wr);
 
   cs = SoundSpeed(prim, gm1);
@@ -91,10 +107,15 @@ void DISPATCH_MACRO vic_assemble_impl(
 
   // Interface i+1/2 and the Jacobian in cell i+1.
   CopyPrimitives(wl, wr, w, i + 1, stride1, stride2, ny);
-  gm1 = GAMMA(i + 1) - 1.;
+  T gr = GAMMA(i + 1);
+  if (merged_upper && reflect_upper) {
+    mirror(wr, wl);
+    gr = GAMMA(i);
+  }
+  gm1 = gr - 1.;
   FluxJacobian(dfdq_next, gm1, wr, dir);
 
-  gm1 = 0.5 * (GAMMA(i) + GAMMA(i + 1)) - 1.;
+  gm1 = 0.5 * (GAMMA(i) + gr) - 1.;
   RoeAverage(prim, gm1, wl, wr);
 
   cs = SoundSpeed(prim, gm1);
@@ -150,8 +171,6 @@ void DISPATCH_MACRO vic_assemble_impl(
                               grav, work_lo[i * stride2], work_hi[i * stride2]);
 
   // Fix boundary conditions for the cells at the ends of the column.
-  bool merged_lower = i == is && first_block && !periodic;
-  bool merged_upper = i == ie && last_block && !periodic;
   if (merged_lower) a[i] += b[i] * BndN.asDiagonal();
   if (merged_upper) a[i] += c[i] * BndN.asDiagonal();
 

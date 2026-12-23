@@ -476,7 +476,8 @@ void compare(Case const &c, Step const &a, Step const &b) {
   compare_rows(c, a.final, b.final, "final stage");
 }
 
-void test(Case const &c, std::string const &name, bool filter = true) {
+void test(Case const &c, std::string const &name, bool filter = true,
+          double filter_cfl = 1.2) {
   bool sphere = c.grid == Grid::sphere;
   int nblocks = sphere                  ? 6
                 : c.grid == Grid::plane ? 2
@@ -501,7 +502,7 @@ void test(Case const &c, std::string const &name, bool filter = true) {
     }
   } else {
     if (name == "partition" && sphere && get_world_size() == 1) return;
-    double cfl = filter ? 1.2 : .45;
+    double cfl = filter ? filter_cfl : .45;
     auto local = build(c, sphere ? 6 : 1, 1, filter, cfl);
     auto reference = advance(local);
     if (name == "conservation") {
@@ -550,6 +551,12 @@ int main(int argc, char **argv) {
   test({Grid::polar, "hllc", "weno5", 0, "float64", false}, name);
   test({Grid::sphere, "hllc", "weno5", 0, "float64", false}, name);
   test({Grid::sphere, "lmars", "wenoz", 9, "float64"}, name);
+  // Above the stress cap, both the face pressure work and the horizontal
+  // mass transfer contribute to the filtered-minus-unfiltered budget.
+  if (name == "conservation" || name == "partition") {
+    for (auto solver : {"hllc", "lmars"})
+      test({Grid::sphere, solver, "wenoz", 9, "float64"}, name, true, 1.8);
+  }
   if (name == "partition") {
     // Split x1 as well as x2 and x3. The filter needs all six faces
     // and the edges shared by pairs of faces in the same round.

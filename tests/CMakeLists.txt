@@ -802,7 +802,7 @@ snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
-foreach(case rest pulse coupled vic_precision)
+foreach(case rest pulse coupled vic_precision corner_momentum)
   snapy_add_python_test(test_acoustic_sphere_${case} SCRIPT test_acoustic_sphere.py
     ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation")
 endforeach()

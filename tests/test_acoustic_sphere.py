@@ -7,9 +7,11 @@ from pathlib import Path
 import torch
 import yaml
 from cuda_build import build_has_cuda, skip
-from snapy import kICY, kIDN, kIPR
+from snapy import kICY, kIDN, kIPR, kIV2, kIV3
 from test_pert_sphere import (
+    NG,
     analytic_state,
+    buf,
     build,
     build_or_red,
     deck,
@@ -31,6 +33,7 @@ def start(
     split=1,
     hydro_precision="float32",
     perturbation=True,
+    cfl=1.2,
 ):
     cfg = deck(
         **{
@@ -46,7 +49,7 @@ def start(
             "distribute/nb2": split,
             "distribute/nb3": split,
             "distribute/blocks_per_process": 6 * split**2,
-            "integration/cfl": 1.2,
+            "integration/cfl": cfl,
             "integration/implicit-scheme": scheme,
         }
     )
@@ -102,6 +105,7 @@ def graph():
             split=split,
             hydro_precision=precision,
             perturbation=perturbation,
+            cfl=1.8 if scheme and active else 1.2,
         )
         assert state[0]["hydro_u"].dtype == getattr(torch, precision)
         frames = []
@@ -202,7 +206,105 @@ def coupled_sphere(device, precision):
     print(f"PASS {device} {precision} coupled moist six-panel budgets", flush=True)
 
 
+def corner_momentum(device, cfl, steps):
+    """Dry C24 control for the sign-alternating horizontal momentum mode."""
+    torch.set_num_threads(1)
+    n, levels = 24, 12
+    radius, gravity, temperature, pressure = 69911000.0, 22.0, 600.0, 1e7
+    top = radius + levels * 3000.0
+    cfg = deck(
+        **{
+            "species": [
+                {"name": "dry", "composition": {"H": 1.5, "He": 0.15}, "cv_R": 2.5}
+            ],
+            "geometry/bounds/x1min": radius,
+            "geometry/bounds/x1max": top,
+            "geometry/cells/nx1": levels,
+            "geometry/cells/nx2": n,
+            "geometry/cells/nx3": n,
+            "forcing/const-gravity/grav1": -gravity,
+            "dynamics/precision": "float32",
+            "dynamics/acoustic-filter": True,
+            "dynamics/equation-of-state/limiter": True,
+            "dynamics/reference-column": {
+                "height": [radius, top],
+                "temperature": [temperature, temperature],
+                "pressure": pressure,
+            },
+            "dynamics/reconstruct": {
+                axis: {"type": "weno5", "scale": True, "shock": True}
+                for axis in ("vertical", "horizontal")
+            },
+            "integration/execution": "eager",
+            "integration/implicit-scheme": 9,
+            "integration/cfl": cfl,
+        }
+    )
+    # The usual rest_state guess assumes Earth radii. Extract the exact
+    # discrete column here so the only initial perturbation is x2 velocity.
+    rng = torch.Generator().manual_seed(446)
+
+    def initialize(mesh, column=None):
+        state = []
+        for block in mesh.blocks:
+            w = torch.zeros_like(buf(block, "hydro.D"), dtype=torch.float64)
+            if column is None:
+                z = buf(block, "coord.x1v").double() - radius
+                inv_mu = block.module("hydro.eos.thermo").buffer("inv_mu")[0]
+                rt = 8.31446261815324 * inv_mu.double() * temperature
+                w[kIPR] = pressure * torch.exp(-gravity * z / rt)
+                w[kIDN] = w[kIPR] / rt
+            else:
+                w[kIDN], w[kIPR] = column[0], column[1]
+                noise = torch.rand(w[kIV2].shape, generator=rng, dtype=w.dtype)
+                w[kIV2] = 0.01 * noise.to(device)
+            state.append({"hydro_w": w})
+        return mesh.initialize(state)[0]
+
+    probe = build(cfg, device)
+    initialize(probe)
+    column = buf(probe.blocks[0], "hydro.ref.column_cells").double().clone()
+    del probe
+    mesh = build(cfg, device)
+    state = initialize(mesh, column)
+    rho = column[0, NG : NG + 4]
+    indices = torch.arange(n, device=device)
+    edge = (indices < 4) | (indices >= n - 4)
+    corners = edge[:, None] & edge[None, :]
+
+    def corner_rms():
+        # The normalized third difference rejects smooth vertical profiles
+        # and has unit response to the two-cell wave at the bottom wall.
+        momentum = torch.stack(
+            [
+                interior(b, v["hydro_u"])[kIV2 : kIV3 + 1, :, :, :4]
+                for b, v in zip(mesh.blocks, state)
+            ]
+        )
+        a, b, c, d = (momentum.double() / rho).unbind(-1)
+        wave = (a - 3 * b + 3 * c - d) / 8
+        return wave[:, :, corners].square().mean().sqrt().item()
+
+    initial = corner_rms()
+    assert initial > 0
+    for cycle in range(steps):
+        mesh.set_cycle(cycle)
+        dt = mesh.max_time_step(state)
+        # A smaller step can mask the instability. The crossing time is
+        # about 1838 s, giving 2757 s at CFL 1.5 and 3308 s at CFL 1.8.
+        assert 1800 < dt / cfl < 1867, (device, cfl, cycle, dt)
+        step(mesh, state, dt)
+        rms = corner_rms()
+        assert rms < 2 * initial, (device, cfl, cycle, dt, initial, rms)
+    assert rms < initial, (device, cfl, steps, initial, rms)
+    print(f"PASS {device} C24 CFL {cfl} corner momentum RMS {initial:.4g} -> {rms:.4g}")
+
+
 def check(device, case):
+    if case == "corner_momentum":
+        corner_momentum(device, 1.5, 16)
+        corner_momentum(device, 1.8, 30)
+        return
     if case == "coupled":
         for precision in ("float32", "float64"):
             coupled_sphere(device, precision)
@@ -241,7 +343,7 @@ def check(device, case):
 
 
 if __name__ == "__main__":
-    names = ("rest", "pulse", "coupled", "vic_precision")
+    names = ("rest", "pulse", "coupled", "vic_precision", "corner_momentum")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=(*names, "graph"))
     selected = parser.parse_args().case

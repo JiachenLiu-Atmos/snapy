@@ -41,6 +41,7 @@ struct VicParams {
   //! serves every dt; null: the host dt above
   double const* dt_device = nullptr;
   int dir = 0;
+  bool reflect_lower = false, reflect_upper = false;
 };
 
 }  // namespace snap

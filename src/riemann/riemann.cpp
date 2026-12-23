@@ -264,6 +264,13 @@ torch::Tensor RiemannSolverImpl::solve(torch::Tensor wl, torch::Tensor wr,
   bool energy_split = u_eff.defined();
   auto peos = phydro->peos;
   RiemannParams params;
+  if (dim != 3 && phydro->picorr && phydro->options->acoustic_filter()) {
+    // VIC leaves the horizontal velocity-jump stress explicit. Limit its
+    // effective Courant number without changing the physical wave speeds.
+    constexpr double stress_cfl = 1.2;
+    double cfl = phydro->pmb->pintg->options->cfl();
+    if (cfl > stress_cfl) params.stress_reduction = 1. - stress_cfl / cfl;
+  }
   torch::Tensor inv_mu_ratio_m1, cv_ratio_m1, u0;
 
   // FaceThermo: one EOS face pass, (2, ...) e, gamma and c, in each kind's

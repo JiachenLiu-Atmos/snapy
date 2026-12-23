@@ -9,6 +9,7 @@
 // snap
 #include <snap/snap.h>
 
+#include <snap/bc/bc_func.hpp>
 #include <snap/coord/coord_utils.hpp>
 #include <snap/eb/gravity.hpp>
 #include <snap/hydro/gravity_work_radial.hpp>
@@ -482,6 +483,11 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     }
     prm.grav = grav1;
     prm.dir = dir;
+    if (s == VicStage::assemble && phydro->options->perturbation()) {
+      auto const& bc = phydro->pmb->options->bfuncs();
+      prm.reflect_lower = !bc.empty() && is_reflecting(bc[0]);
+      prm.reflect_upper = bc.size() > 1 && is_reflecting(bc[1]);
+    }
     return prm;
   };
   at::native::vic_stage(du.device().type(), iter, stage(VicStage::assemble, 0));

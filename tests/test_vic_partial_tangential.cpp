@@ -117,6 +117,48 @@ TEST(vic_partial_tangential, equals_the_reduced_full_matrix) {
   for (int i = is; i <= ie; ++i) check(0, i);
 }
 
+TEST(vic_partial_tangential, reflecting_walls_close_the_column_energy_budget) {
+  Column col(1.);
+  // A stratified reference continues through the wall. Mirrored momenta
+  // therefore give different velocity magnitudes in the ghost and fluid.
+  for (int g : {0, kStore - 1}) {
+    int j = g == 0 ? 1 : kStore - 2;
+    double ratio = g == 0 ? 1.02 : .98;
+    col.gamma[g] = col.gamma[j] + .001;
+    for (int n : {snap::IDN, snap::IPR})
+      col.w[n * stride1 + g] = ratio * col.w[n * stride1 + j];
+    for (int n = snap::IVX; n <= snap::IVZ; ++n)
+      col.w[n * stride1 + g] =
+          (n == snap::IVX ? -1. : 1.) * col.w[n * stride1 + j] / ratio;
+  }
+
+  // With gravity off, a purely tangential increment can only redistribute
+  // energy. Its contribution is folded into corr in the partial solve.
+  M5 a[3], b[3], c[3];
+  M3 ap[3], bp[3], cp[3];
+  V3 corr[3];
+  double full = 0., folded = 0.;
+  for (int i = is; i <= ie; ++i) {
+    snap::vic_assemble_impl<double, 5>(
+        a, b, c, col.W(), col.gamma + 1, col.area + 1, col.vol + 1,
+        col.work_lo + 1, col.work_hi + 1, i, is, ie, .5, 0., 0, 0, stride1,
+        stride2, true, true, false, nullptr, nullptr, true, true);
+    snap::vic_assemble_impl<double, 3>(
+        ap, bp, cp, col.W(), col.gamma + 1, col.area + 1, col.vol + 1,
+        col.work_lo + 1, col.work_hi + 1, i, is, ie, .5, 0., 0, 0, stride1,
+        stride2, true, true, false, col.DU(), corr, true, true);
+    double e = a[i].row(snap::IPR).dot(Tq(col, i));
+    if (i > is) e += b[i].row(snap::IPR).dot(Tq(col, i - 1));
+    if (i < ie) e += c[i].row(snap::IPR).dot(Tq(col, i + 1));
+    EXPECT_GT(std::abs(e), 1.e-6);
+    EXPECT_NEAR(corr[i](2), e, 1.e-13);
+    full += col.vol[i + 1] * e;
+    folded += col.vol[i + 1] * corr[i](2);
+  }
+  EXPECT_NEAR(full, 0., 1.e-13);
+  EXPECT_NEAR(folded, 0., 1.e-13);
+}
+
 TEST(vic_partial_tangential, a_wind_free_column_is_unchanged_bitwise) {
   Column col(0.);
   double dt = .5, grav = -9.8;

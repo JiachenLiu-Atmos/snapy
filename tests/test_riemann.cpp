@@ -505,6 +505,64 @@ TEST(LMARSPerturbation, moist_flux_and_central_rows) {
   }
 }
 
+template <typename T>
+void check_horizontal_stress() {
+  constexpr T p0 = T(1.e5), gamma = T(1.4);
+  using State = std::array<T, ICY + 1>;
+  for (int dim : {1, 2}) {
+    int normal = IPR - dim;
+    for (bool hllc : {false, true}) {
+      for (T velocity : {T(-2), T(2), T(200)}) {
+        for (T jump : {T(0), T(0.5) * p0}) {
+          State l{}, r{}, base{}, changed{};
+          l[IDN] = r[IDN] = 1;
+          l[ICY] = r[ICY] = T(.01);
+          l[IVX] = r[IVX] = 3;
+          l[normal] = velocity + 1;
+          r[normal] = velocity - 1;
+          l[IPR] = jump;
+          auto solve = [&](State& f, T& p, double& ue, T reduction) {
+            T el = jump / (gamma - 1);
+            if (hllc) {
+              T cl = std::sqrt(gamma * (p0 + jump)), cr = std::sqrt(gamma * p0);
+              hllc_impl(f.data(), l.data(), r.data(), el, T(0), gamma, gamma,
+                        cl, cr, dim, 1, 1, 1, &p, p0, &ue, reduction);
+            } else {
+              lmars_impl(f.data(), l.data(), r.data(), el, T(0), gamma, gamma,
+                         dim, 1, 1, 1, &p, p0, &ue, reduction);
+            }
+          };
+          T pa, pb;
+          double ua, ub;
+          solve(base, pa, ua, T(0));
+          solve(changed, pb, ub, T(.35));
+          EXPECT_EQ(ua, ub);
+          if (jump || velocity == T(200)) {
+            EXPECT_EQ(pa, pb);
+            EXPECT_EQ(base, changed);
+            continue;
+          }
+          // With equal thermodynamic states the contact speed is the mean
+          // and the entire pressure departure is due to the velocity jump.
+          T tol = std::is_same_v<T, float> ? T(2.e-4) : T(1.e-11);
+          EXPECT_GT(pa, T(0));
+          EXPECT_NEAR(pb, T(.65) * pa, tol);
+          EXPECT_LT(changed[normal], base[normal]);
+          EXPECT_NEAR(changed[IPR] - base[IPR],
+                      velocity * (changed[normal] - base[normal]), tol);
+          for (int n = 0; n < ICY + 1; ++n)
+            if (n != normal && n != IPR) EXPECT_EQ(changed[n], base[n]);
+        }
+      }
+    }
+  }
+}
+
+TEST(AcousticFilter, horizontal_stress_pressure_work_and_shock_recovery) {
+  check_horizontal_stress<float>();
+  check_horizontal_stress<double>();
+}
+
 TEST(HLLCFloat, shocks_rarefactions_and_boosts_match_double) {
   constexpr int n = ICY + 1;
   // Sod, strong shock, expansion, and an equal-state Galilean boost.

@@ -42,7 +42,8 @@ void riemann_cpu_loop(at::TensorIterator& iter, int dim,
         moist ? inv_mu_ratio_m1.data_ptr<scalar_t>() : nullptr,
         moist ? cv_ratio_m1.data_ptr<scalar_t>() : nullptr,
         moist ? u0.data_ptr<scalar_t>() : nullptr,
-        params.dir_yz};
+        params.dir_yz,
+        scalar_t(params.stress_reduction)};
     int nt = iter.ntensors();
 
     iter.for_each(
