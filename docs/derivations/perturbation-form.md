@@ -2349,16 +2349,6 @@ before stepping.
 [Covariance branch](https://github.com/chengcli/snapy/blob/769155e9d8b72a0630b7149f477f34e6a747bf26/src/scalar/scalar.cpp#L145-L162) ·
 [Lane 5 dependency](https://github.com/JiachenLiu-Atmos/snapy/blob/301df3f186fce369183f9d568ae0a20c8a5dd58f/docs/derivations/perturbation-form.md#L2240-L2249)
 
-**Covariance row under `precision: float32` (lane 4, item (c)).** With
-`dynamics.perturbation` and `precision: float32` the tracer's own
-flux-covariance row is deferred: it is not applied, and the tracer rides
-`mass.dry.limited`, which already carries the dry covariance row. With the key
-off nothing changes (bitwise); FP64 runs with the key on keep the row. For a
-non-uniform tracer this drops the ratio-gradient covariance term. Its size, as
-measured: 6.8e-5 relative L2 of the pulse tracer against the row-on run, after
-100 steps on the lane-4 gate deck, on CPU. That is one measurement, not a
-bound.
-
 #### L4.2 Stored row and face transfer
 
 **Existing transport.** For dry-air density $\rho_d=\rho_{d,h}+\rho'_d$ and mixing ratio $r_j$
