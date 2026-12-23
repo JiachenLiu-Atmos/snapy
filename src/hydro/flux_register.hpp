@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -262,8 +263,10 @@ class FluxRegister {
   //! R-4: the same, with cells and active directions from coord's options
   //! and kFlux from policy; coord gives the face areas A_f that replace and
   //! apply_prescribed book with, and must outlive the register
+  //! kflux, when given, replaces the policy's kFlux (the FP64 tracer rows)
   void reset(CoordinateImpl const* coord, PrecisionPolicy const& policy,
-             int nvar, RegisterRequest const& req);
+             int nvar, RegisterRequest const& req,
+             std::optional<torch::Dtype> kflux = std::nullopt);
 
   //! a reader asks for S_d; it exists from the next begin_step()
   void request_step_field(int dim);

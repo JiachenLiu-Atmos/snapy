@@ -67,8 +67,13 @@ void ScalarImpl::reset() {
   auto nc2 = pcoord->options->nc2();
   auto nc3 = pcoord->options->nc3();
 
-  // Tracer face fluxes use the same precision as their carrier mass flux.
-  freg.reset(pcoord.get(), pmb->policy, nvar(), RegisterRequest());
+  // Tracer face fluxes use the same precision as their carrier mass flux,
+  // except under the FP32 key with wide tracers: there the register keeps the
+  // tracer dtype, so the limited flux is not rounded below the tracer state.
+  auto const& pol = pmb->policy;
+  freg.reset(pcoord.get(), pol, nvar(), RegisterRequest(),
+             pol.fp32_perturbation() ? pol.storage(Quantity::kScalarState)
+                                     : pol.storage(Quantity::kFlux));
   _flux1 = register_buffer("F1", freg.totals()[0]);
   _flux2 = register_buffer("F2", freg.totals()[1]);
   _flux3 = register_buffer("F3", freg.totals()[2]);
