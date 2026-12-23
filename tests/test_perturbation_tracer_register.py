@@ -10,7 +10,8 @@ which overdraws a nearly empty donor by up to ~2^-24 of its outflow.
 
 The deck is the reference-column fixture (dry + H2O + H2O(l), 32x4) with the
 R2-1 warm bubble, HLLC, the EOS limiter on, and a compact tracer pulse
-r = b * bubble with its peak at the upper bound b, zero outside the bubble.
+r = b * bubble. The bubble centre lies between cell centres, so the largest
+cell value is 0.75 b: the upper bound b is set but not reached at the start.
 Gate 3 of the lane-4 gates on this geometry: no negative tracer cell after
 any stage of STEPS steps.
 
