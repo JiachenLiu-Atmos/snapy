@@ -403,12 +403,27 @@ available density and the signed mass entering :math:`i` from :math:`j` by
 .. math::
 
    \begin{aligned}
-   B_i&=\max\left(0,\min\left[\rho_i,
-     \min_{s:Y_{s,i}>0}\frac{\rho_{s,i}+\delta\rho_{s,i}}{Y_{s,i}}\right]\right),\\
+   B_i&=\max\left(0,\min_{s:Y_{s,i}>0}\left[\rho_i+
+     \frac{\min(0,\delta\rho_{s,i})}{\max(Y_{s,i},\varepsilon)}\right]\right),
+     \qquad \varepsilon=2^{-52}\approx2.2\times10^{-16},\\
    M_{ij}&=a\,|w_{ij}|\min(V_i,V_j)\,
       \operatorname{clip}\left(\operatorname{sgn}(w_{ij})(g_j-g_i),
                               -B_i,B_j\right).
    \end{aligned}
+
+The minimum includes dry air, whose fraction is used without the floor
+:math:`\varepsilon`. For :math:`Y_{s,i}\ge\varepsilon` each term is
+:math:`(\rho_{s,i}+\delta\rho_{s,i})/Y_{s,i}`, the donor mass that the species
+can still accompany. Below :math:`\varepsilon` a species is a rounding
+residue, for example of an evaporated cloud, and must not close the donor
+for the others. If it is also decreasing, the donor carries
+:math:`\max(0,Y_{s,i}+\delta\rho_{s,i}/\rho_i)` of it in place of
+:math:`Y_{s,i}`, so it stays nonnegative. The threshold is the same in FP32
+and FP64. An FP32 threshold at the FP32 epsilon would also release cells with
+a thin real cloud. The floor therefore does not cover larger FP32 residues:
+when the reference column itself holds cloud, the saturation write-back of a
+``perturbation`` run can leave fractions near :math:`10^{-10}`, about one
+FP32 rounding step of the reference cloud.
 
 Take the sign of the weight **before** selecting the donor. A positive
 :math:`M_{ij}` uses donor :math:`d=j`, a negative one uses :math:`d=i`.

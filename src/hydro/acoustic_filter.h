@@ -2,6 +2,8 @@
 
 #include <snap/snap.h>
 
+#include <limits>
+
 namespace snap {
 
 // Exchange r = dp/c^2, global velocity, H and Y in the primitive slots,
@@ -85,7 +87,15 @@ struct AcousticFilter {
       b += y * (offset[k] - offset[0]);
       dry -= y;
       if (y > 0 && d < 0) {
-        Real remaining = w[i] + d / y;
+        // A species below the FP64 rounding level of the cell's mass must
+        // not hold back the others. It gives only what the cell still has.
+        // Both precisions share the threshold, so both limit the same cells.
+        constexpr Real tiny = Real(std::numeric_limits<double>::epsilon());
+        if (y < tiny) {
+          Real left = y + d / w[i];
+          field(s, i) = left > 0 ? left : 0;
+        }
+        Real remaining = w[i] + d / (y < tiny ? tiny : y);
         if (remaining < available) available = remaining;
       }
       drho += d;

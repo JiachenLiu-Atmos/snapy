@@ -164,6 +164,14 @@ void HydroImpl::reset() {
         why, "it needs gravity along -x1 only (const-gravity grav1 < 0)");
   }
 
+  if (fp32_phase()) {
+    auto const& th = options->eos()->thermo();
+    TORCH_CHECK(fp32_perturbation() && th && th->reactions().size() == 1,
+                "dynamics: phase-precision float32 is refused: it needs "
+                "dynamics.perturbation with precision: float32 and one "
+                "vapor-cloud reaction");
+  }
+
   //// ---- (5b) anomaly storage (fp32 roadmap, Step 1) ---- ////
   if (anomaly()) {
     TORCH_CHECK(

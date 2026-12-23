@@ -186,6 +186,18 @@ class HydroOptions:
     def tracer_precision(self, value: str) -> "HydroOptions": ...
 
     @overload
+    def phase_precision(self) -> str:
+        """Precision of the phase step's solve under dynamics.perturbation.
+        auto solves in FP64; float32 solves in FP32 for the departures
+        themselves (kintera's saturation_increments) and needs precision:
+        float32 and one vapor-cloud reaction. Deck key `dynamics/phase-
+        precision`."""
+        ...
+
+    @overload
+    def phase_precision(self, value: str) -> "HydroOptions": ...
+
+    @overload
     def conserve_axial_momentum(self) -> str:
         """dynamics/conserve-axial-momentum: off (default), transport or exact.
         Axial angular momentum (AAM) in flux form on the gnomonic-equiangle

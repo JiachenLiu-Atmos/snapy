@@ -6,6 +6,7 @@
 #include <torch/nn/modules/common.h>
 
 #include <array>
+#include <functional>
 #include <vector>
 
 // snap
@@ -297,6 +298,14 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
     auto rho = reference_rows();
     return {rho.expand({rho.size(0), n[0], n[1], n[2]}), u_ref()[1].expand(n)};
   }
+  //! the phase step is solved in the stored FP32 (dynamics.phase-precision)
+  bool fp32_phase() const { return options->phase_precision() == "float32"; }
+  //! kintera's saturation_reference rows on the interior, one column when the
+  //! reference is one, as interior views of shape de's (n3, n2, n1), cast once
+  torch::Tensor phase_ref_as(torch::Tensor const& de) const {
+    auto r = phase_cast_.get(pref->get("phase"), de);
+    return r.expand({r.size(0), de.size(0), de.size(1), de.size(2)});
+  }
   //! `t` has the full block shape the reference covers (nvar, n3, n2, n1)
   bool is_full_block(torch::Tensor const& t) const {
     if (!has_reference() || t.dim() != 4 || t.size(0) <= IPR) return false;
@@ -380,7 +389,7 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! SNAP_X1_CENTROID_EXACT r^2 -> plain-mean stencils, built on first use
   mutable std::shared_ptr<X1PlainMeanStencils> x1pm_;
   mutable TensorCastCache uref_cast_, species_cast_, colc_cast_, colf_cast_,
-      dsh_cast_;
+      dsh_cast_, phase_cast_;
   //! and its pressure-force stencils, for the hydrostatic correction
   mutable std::shared_ptr<X1PressureSourceStencils> x1src_;
   //! conversion order 4 (its x1 rows and wall ghosts), built on first use and
@@ -412,6 +421,15 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
 };
 
 TORCH_MODULE(Hydro);
+
+//! Test seam. When a test installs a sink here, the acoustic filter hands it
+//! (block, hydro increment, tracer increment) immediately before the increment
+//! is added to du. The tracer increment is undefined when the block carries no
+//! scalar. Nothing in the library installs a sink, so this costs one empty
+//! std::function check per call and changes no result.
+std::function<void(MeshBlockImpl const*, torch::Tensor const&,
+                   torch::Tensor const&)>&
+acoustic_filter_capture();
 
 /*void check_recon(torch::Tensor wlr, int nghost, int extend_x1, int extend_x2,
                  int extend_x3);

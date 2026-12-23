@@ -51,6 +51,17 @@ char const* kClearFallout =
     "1.e-5]}}}, sedimentation: {radius: {H2O(l): 1.e-5}, density: {H2O(l): "
     "1000.}}}";
 
+//! the same two references in FP32 with the phase step solved in FP32
+//! (dynamics.phase-precision: float32, option B)
+char const* kCloudyFp32 =
+    "{dynamics: {precision: float32, phase-precision: float32}}";
+char const* kClearFalloutFp32 =
+    "{dynamics: {precision: float32, phase-precision: float32, "
+    "reference-column: {pressure: 1.e5, height: [0., 6.4e3], "
+    "potential-temperature: [300., 312.], mass-fractions: {H2O: [1.e-3, "
+    "1.e-5]}}}, sedimentation: {radius: {H2O(l): 1.e-5}, density: {H2O(l): "
+    "1000.}}}";
+
 MeshBlock make_block(std::string const& path, torch::Device dev) {
   auto op = MeshBlockOptionsImpl::from_yaml(path);
   // the device a restart moves its variables to (MeshBlock::device_str)
@@ -338,5 +349,7 @@ TEST_P(MoistRest, rows_bitwise_after_rk3_and_restart) {
 INSTANTIATE_TEST_SUITE_P(
     Gate1, MoistRest,
     testing::Values(Rest{"cloudy_no_fallout", kCloudy},
-                    Rest{"clear_with_fallout", kClearFallout}),
+                    Rest{"clear_with_fallout", kClearFallout},
+                    Rest{"cloudy_fp32_phase", kCloudyFp32},
+                    Rest{"clear_with_fallout_fp32_phase", kClearFalloutFp32}),
     [](auto const& p) { return std::string(p.param.first); });

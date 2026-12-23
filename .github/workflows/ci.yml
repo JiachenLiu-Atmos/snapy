@@ -92,9 +92,11 @@ jobs:
       # like for like. 2.7.0 adds equilibrate_reference() and
       # forward_increments(), which dynamics.perturbation's static reference
       # column needs; 2.7.4 the per-species eval_const_cv_pressure_delta
-      # (kintera #174) that IdealMoistImpl::perturbations calls for p'.
-      - name: Install kintera 2.7.4
-        run: pip install 'kintera==2.7.4'
+      # (kintera #174) that IdealMoistImpl::perturbations calls for p'; 2.7.8
+      # saturation_reference() and saturation_increments() (kintera #179), which
+      # dynamics.phase-precision: float32 needs.
+      - name: Install kintera 2.7.8
+        run: pip install 'kintera==2.7.8'
 
       - name: Install commux UCX backend
         if: runner.os == 'Linux'
@@ -121,7 +123,7 @@ jobs:
           else
             cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 3 \
                   --target test_eos.release test_plm.release test_gloo_one_tensor.release \
-                           test_acoustic_mesh.release
+                           test_acoustic_mesh.release test_acoustic_filter_increment.release
           fi
 
       - name: Install the project
@@ -137,7 +139,7 @@ jobs:
           else
             # Exercise the distributed sphere and VIC precision paths before
             # merging. The CPU VIC check also runs on hosts without MPS.
-            native='(eos|plm|gloo_one_tensor|acoustic_mesh_mp_(partition|seam))\.release'
+            native='(eos|plm|gloo_one_tensor|acoustic_mesh_mp_(partition|seam)|acoustic_filter_increment_mp)\.release'
             python_tests='(python_import_path|mps_matches_cpu|cpu_vic_dtype|perturbation_kinetics)_python'
             ctest --output-on-failure -R "^test_(${native}|${python_tests})$"
           fi
@@ -165,7 +167,7 @@ jobs:
         run: |
           pip install wheel numpy pyyaml pytest netcdf4
           pip install 'torch==2.10.0'
-          pip install setuptools-scm 'pyharp>=2.7.17' 'kintera==2.7.4'
+          pip install setuptools-scm 'pyharp>=2.7.17' 'kintera==2.7.8'
           # the adios2 Python bindings read the BP5 streams the tests write
           pip install adios2
 

@@ -125,7 +125,9 @@ find_package(Harp REQUIRED)
 # >= 2.7.4: the per-species eval_const_cv_pressure_delta (kintera #174), used
 # by IdealMoistImpl::perturbations for p' without the cancelling composition
 # products (CANOE-137)
-find_package(Kintera 2.7.4 REQUIRED)
+# >= 2.7.8: ThermoY saturation_reference() and saturation_increments() (kintera
+# #179), used by dynamics.phase-precision: float32 (#463)
+find_package(Kintera 2.7.8 REQUIRED)
 #include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/kintera.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/fmt.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/gtest.cmake)

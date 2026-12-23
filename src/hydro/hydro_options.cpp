@@ -113,6 +113,7 @@ HydroOptions HydroOptionsImpl::clone() const {
   op->level_set_velocity() = level_set_velocity();
   op->eb_background_temperature() = eb_background_temperature();
   op->precision() = precision();
+  op->phase_precision() = phase_precision();
   op->conserve_axial_momentum() = conserve_axial_momentum();
   if (grav()) op->grav() = grav()->clone();
   if (coriolis()) op->coriolis() = coriolis()->clone();

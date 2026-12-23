@@ -310,7 +310,8 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! hydro.ref and the reference u0 from it
   void build_reference_column(torch::Tensor const& hydro_w);
   //! fill kintera's per-reference cache with the rows and energy a stage
-  //! passes (outside capture); refuses an unequilibrated reference
+  //! passes (outside capture); refuses an unequilibrated reference. With
+  //! phase-precision: float32, build that solve's reference rows instead
   void prime_reference_increment();
   //! build the anomaly reference (hydro.ref) from the initial hydro_w;
   //! called by finalize_initialization and by a restart without one
