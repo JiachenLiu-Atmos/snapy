@@ -523,6 +523,24 @@ if(ADIOS2 AND BUILD_EXAMPLES)
   )
 endif()
 
+# lane 2 (nczarr output): per-block Zarr v2 stores written through netCDF-C's
+# NCZarr, opened by zarr-python and xarray and compared bit for bit with the
+# netcdf output of the same run (straka on two processes, the six-panel sphere)
+if(NCZARR AND BUILD_EXAMPLES)
+  add_test(
+    NAME test_nczarr_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_nczarr_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_nczarr_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "nczarr;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+endif()
+
 # Every python ctest that imports snapy goes through this, so it is enrolled for
 # SNAPY_TEST_PYTHONPATH below; the raw add_test ones drive a built binary and import none.
 function(snapy_add_python_test name)

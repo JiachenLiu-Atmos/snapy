@@ -97,8 +97,15 @@ struct Values {
   }
 };
 
+// The netcdf sink, or with `zarr` the nczarr sink (lane 2, CANOE-118..120):
+// the same file, written as a Zarr v2 store through netCDF-C's NCZarr layer,
+// one store per block (never combined), `time` of fixed length 1 (NCZarr in
+// netCDF-C 4.8 has no unlimited dimension), uncompressed, and every field
+// chunked as one full x1 column over a horizontal tile of at most 256 x 256
+// (CANOE-115); the block's owner writes every chunk of its store.
 class NetcdfSink : public Sink {
  public:
+  explicit NetcdfSink(bool zarr = false) : zarr_(zarr) {}
   void begin_step(OutputOptionsImpl const& op, double time,
                   int file_number) override {
     time_ = time;
@@ -112,6 +119,7 @@ class NetcdfSink : public Sink {
                        int file_number) override;
 
  private:
+  bool zarr_ = false;
   double time_ = 0.;
   int file_number_ = 0;
 };
@@ -121,15 +129,18 @@ void NetcdfSink::write(WriteContext const& ctx, Frame const& fr,
   auto pmb = ctx.block;
   int rank = ctx.rank;
   double time = time_;
-  // <basename>.block<rank>.<fileid>.<XXXXX>.nc
+  // <basename>.block<rank>.<fileid>.<XXXXX>.nc (.zarr: a store directory,
+  // opened through an absolute file:// URL in NCZarr's zarr mode)
   char number[6];
   snprintf(number, sizeof(number), "%05d", file_number_);
   std::string fname = ctx.output_dir + "/" + ctx.basename + ".block" +
                       std::to_string(rank) + "." + op.file_id() + "." + number +
-                      ".nc";
+                      (zarr_ ? ".zarr" : ".nc");
   OpenFile file;
   make_output_dir(pmb);
-  SNAP_NETCDF_CHECK(nc_create(fname.c_str(), NC_NETCDF4, &file.id), fname);
+  std::string const path =
+      zarr_ ? "file://" + nczarr_path(op, fname) + "#mode=zarr,file" : fname;
+  SNAP_NETCDF_CHECK(nc_create(path.c_str(), NC_NETCDF4, &file.id), fname);
   int const ifile = file.id;
 
   bool sl[3] = {!op.x1_slice().empty(), !op.x2_slice().empty(),
@@ -139,7 +150,7 @@ void NetcdfSink::write(WriteContext const& ctx, Frame const& fr,
   for (int d = 0; d < 3; ++d) nf[d] = nc[d] + (nc[d] > 1 && !sl[d]);
   // dimensions: time, then x<d> and its faces when it has cells or a slice
   int idt = -1, idx[3] = {-1, -1, -1}, idxf[3] = {-1, -1, -1};
-  SNAP_NETCDF_CHECK(nc_def_dim(ifile, "time", NC_UNLIMITED, &idt),
+  SNAP_NETCDF_CHECK(nc_def_dim(ifile, "time", zarr_ ? 1 : NC_UNLIMITED, &idt),
                     fname + ", dimension 'time'");
   for (int d = 0; d < 3; ++d) {
     std::string x = "x" + std::to_string(d + 1);
@@ -240,6 +251,21 @@ void NetcdfSink::write(WriteContext const& ctx, Frame const& fr,
           nc_def_var(ifile, sanitize_netcdf_name(raw_name).c_str(), nctype,
                      ndim, dims.data(), &iv),
           fname + ", variable '" + raw_name + "'");
+      if (zarr_) {
+        // one record, the whole x1 extent, at most 256 x 256 horizontally
+        std::vector<size_t> chunk(ndim);
+        for (int i = 0; i < ndim; ++i) {
+          size_t len = 0;
+          SNAP_NETCDF_CHECK(nc_inq_dimlen(ifile, dims[i], &len), fname);
+          chunk[i] = dims[i] == idt ? 1
+                     : dims[i] == idx[0] || dims[i] == idxf[0]
+                         ? len
+                         : std::min(len, size_t(256));
+        }
+        SNAP_NETCDF_CHECK(
+            nc_def_var_chunking(ifile, iv, NC_CHUNKED, chunk.data()),
+            fname + ", variable '" + raw_name + "'");
+      }
       auto attr = pmeta->GetUnits(raw_name);
       if (attr != "") put_text(ifile, iv, "units", attr);
       attr = pmeta->GetLongName(raw_name);
@@ -291,14 +317,15 @@ void NetcdfSink::write(WriteContext const& ctx, Frame const& fr,
   SNAP_NETCDF_CHECK(nc_close(file.release()), fname);
 }
 
+// an nczarr store stays per block: nothing to combine (CANOE-118)
 void NetcdfSink::combine(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
                          int file_number) {
-  combine_netcdf_blocks_on_root(pmb, op, file_number);
+  if (!zarr_) combine_netcdf_blocks_on_root(pmb, op, file_number);
 }
 
 void NetcdfSink::combine_arrival(MeshBlockImpl* pmb,
                                  OutputOptionsImpl const& op, int file_number) {
-  combine_netcdf_blocks(pmb, op, file_number);
+  if (!zarr_) combine_netcdf_blocks(pmb, op, file_number);
 }
 
 #undef SNAP_NETCDF_CHECK
@@ -307,6 +334,11 @@ void NetcdfSink::combine_arrival(MeshBlockImpl* pmb,
 std::shared_ptr<Sink> make_netcdf_sink() {
   return std::make_shared<NetcdfSink>();
 }
+#ifdef NCZARROUTPUT
+std::shared_ptr<Sink> make_nczarr_sink(OutputOptionsImpl const&) {
+  return std::make_shared<NetcdfSink>(true);
+}
+#endif
 #else
 namespace {
 // NETCDF=OFF: a netcdf output writes nothing; the stream's open says so once
@@ -330,4 +362,10 @@ std::shared_ptr<Sink> make_netcdf_sink() {
   return std::make_shared<NoNetcdfSink>();
 }
 #endif  // NETCDFOUTPUT
+
+#ifndef NCZARROUTPUT
+std::shared_ptr<Sink> make_nczarr_sink(OutputOptionsImpl const&) {
+  throw std::runtime_error("Output type 'nczarr' requires NCZARR=ON.");
+}
+#endif
 }  // namespace snap

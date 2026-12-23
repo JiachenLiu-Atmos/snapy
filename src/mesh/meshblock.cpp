@@ -178,6 +178,9 @@ void MeshBlockImpl::reset() {
     out_op->check_domain(*options->coord());
     // the writer of this entry's type, and that type's key rules
     output_types.push_back(make_output_type(out_op));
+    // refuse an nczarr path netCDF-C cannot open now, not at the first write
+    if (out_op->file_type() == "nczarr")
+      nczarr_path(*out_op, options->output_dir() + "/" + options->basename());
   }
 
   //// -------- (4) set up integrator -------- ////

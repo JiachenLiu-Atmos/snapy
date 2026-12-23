@@ -56,6 +56,64 @@ Read output files using netCDF4-python:
 
     nc.close()
 
+NCZarr Output
+~~~~~~~~~~~~~
+
+``type: nczarr`` writes Zarr v2 stores through netCDF-C, so zarr and xarray can
+read them without netCDF-C. It is a build option, off by default, and needs
+netCDF-C 4.8.1 or later built with NCZarr:
+
+.. code-block:: bash
+
+    nc-config --version --has-nczarr   # must say yes
+    cmake -B build -DNCZARR=ON
+
+A deck that asks for ``nczarr`` in a build without it is refused at setup.
+
+.. code-block:: yaml
+
+    outputs:
+      - type: nczarr
+        variables: [prim]
+        dt: 300.
+
+Every block writes one store (a directory) per output time::
+
+    <basename>.block<rank>.out<id>.<number>.zarr
+
+The stores hold the variables, coordinates and attributes of the per-block
+NetCDF files, in single precision by default (``precision: float64`` writes
+double). They are never combined: ``combine: true`` is refused. ``time`` has
+length 1. A field is stored uncompressed, in chunks that span all of x1 and at
+most 256 x 256 cells in x3 and x2. ``x1_slice``, ``x2_slice`` and ``x3_slice``
+work as for ``netcdf``; a block that holds none of the selected cells writes no
+store.
+
+Open a store with zarr-python or xarray. The stores carry no consolidated
+metadata:
+
+.. code-block:: python
+
+    import xarray as xr
+    import zarr
+
+    store = "simulation.block0.out0.00000.zarr"
+
+    group = zarr.open_group(store, mode="r")
+    rho = group["rho"][0]          # (x1, x3, x2)
+
+    ds = xr.open_dataset(store, engine="zarr", consolidated=False,
+                         decode_times=False)
+
+The absolute output path must not contain ``#``, neither in a directory nor in
+the deck's file name, which gives the basename: netCDF-C opens the store through
+a URL and would end the path there. Such an ``nczarr`` entry is refused at
+setup, with the path in the message. Spaces and ``%`` are fine, and the other
+formats accept ``#``.
+
+``tests/test_nczarr_python.py`` checks the stores against the NetCDF output of
+the same run; its header says how to run it on a machine with one GPU.
+
 TorchScript Output
 ~~~~~~~~~~~~~~~~~~
 
@@ -255,8 +313,8 @@ A slice cannot be combined with a sum on the same axis. Blocks with no selected
 cells are omitted; block combining assembles the lists in coordinate order.
 Face-staggered variables along a sliced axis sample the selected cells' lower
 faces, recorded separately in the face coordinate. No intervening cells or
-faces are written. Slice lists require ``type: netcdf``; the collective
-``pnetcdf`` writer does not support them.
+faces are written. Slice lists work with ``type: netcdf`` and, per block, with
+``type: nczarr``; the collective ``pnetcdf`` writer does not support them.
 
 Slice implementation choices
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
