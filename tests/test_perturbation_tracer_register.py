@@ -16,8 +16,9 @@ interior tracer value must be finite and not negative, and no step may be
 rejected. The test also checks that the flow is stored in FP32 and the tracer
 in FP64, so that it exercises the case above.
 
-With FP32 tracer fluxes the test fails. How many values go negative then
-depends on the platform, so the test asks for none instead of a count.
+The test also requires the tracer's face fluxes to be stored in FP64. With
+FP32 tracer fluxes it fails on that directly; how many values go negative, and
+by how much, depends on the platform.
 
 Limits: this is one small case on CPU. The tracer has an upper bound (BOUND)
 but starts at no more than 0.75 of it; the test does not check that bound, nor
@@ -86,12 +87,17 @@ def main():
             neg += int((s < 0).sum())
             smin = min(smin, float(s.min()))
         assert block.check_redo(state) == 0
-    reg = dict(block.named_buffers())["scalar.F1"].dtype
+    bufs = dict(block.named_buffers())
+    reg = bufs["scalar.F1"].dtype
     print(f"key-on FP32: hydro_u {state['hydro_u'].dtype}, scalar_s "
           f"{state['scalar_s'].dtype}, tracer register {reg}, {STEPS} steps: "
           f"negative cell-stages {neg}, min s {smin:.3e}", flush=True)
     assert state["hydro_u"].dtype == torch.float32, state["hydro_u"].dtype
     assert state["scalar_s"].dtype == torch.float64, state["scalar_s"].dtype
+    for name in ("scalar.F1", "scalar.F2"):  # the deck's two directions
+        assert bufs[name].dtype == torch.float64, (
+            f"the tracer face fluxes {name} are stored in {bufs[name].dtype}, "
+            f"below the FP64 tracer")
     assert neg == 0, (
         f"{neg} negative tracer cell-stages (min s {smin:.3e}): the limited "
         f"tracer flux was rounded in a {reg} register below the FP64 tracer")
