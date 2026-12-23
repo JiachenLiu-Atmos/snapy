@@ -471,7 +471,10 @@ void FluxRegister::reset(CoordinateImpl const* coord,
   reset(nvar, {nc3, nc2, nc1}, {nc1 > 1, nc2 > 1, nc3 > 1},
         kflux.value_or(policy.storage(Quantity::kFlux)), req);
   _coord = coord;
-  _book_wide = !policy.fp32_perturbation();
+  // a register held wider than the FP32 key's fluxes (the FP64 tracer rows)
+  // books, and keeps its amounts, in that wider dtype
+  _book_wide = !policy.fp32_perturbation() ||
+               kflux.value_or(torch::kFloat32) != torch::kFloat32;
   _monitor.set_wide(_book_wide);
 }
 
