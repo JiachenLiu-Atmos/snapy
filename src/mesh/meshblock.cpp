@@ -225,7 +225,7 @@ void MeshBlockImpl::reset() {
   // before the executor's save list is taken
   phydro->flux_register().monitor().set_stage_count(
       static_cast<int>(pintg->stages.size()));
-  // V3 S4: a wall batch per register, so that each batch holds one dtype
+  // a wall batch per register, so that each batch holds one dtype
   _wall_batch = std::make_shared<WallBatch>();
   phydro->flux_register().set_wall_batch(_wall_batch);
   _scalar_wall_batch = std::make_shared<WallBatch>();

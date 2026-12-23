@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
-"""Lane 4 (a): under dynamics.perturbation with precision: float32 the tracer
-face-flux register keeps the tracer dtype (FP64 by R2-1), so the positivity-
-limited tracer flux is not rounded to FP32 and the limiter's donor protection
-holds: the tracer state stays >= 0 after every RK stage.
+"""The limited flux of an FP64 tracer must not be rounded to FP32.
 
-Before (a) the register took kFlux (FP32). The limiter stopped each donor
-4096 FP64 ulps short of empty, then the limited flux was rounded to FP32,
-which overdraws a nearly empty donor by up to ~2^-24 of its outflow.
+With dynamics.perturbation and precision: float32 the flow is stored in FP32
+and passive tracers in FP64. The positivity limiter scales down a cell's
+outgoing tracer fluxes so that the cell cannot lose more tracer than it holds.
+It stops 4096 FP64 rounding units short of emptying the cell. Rounding the
+limited flux to FP32 can raise it by up to about 2^-24 of its size, far more
+than that margin, and a nearly empty cell can then go negative. ScalarImpl
+therefore stores the tracer's face fluxes in the tracer's own precision.
 
-The deck is the reference-column fixture (dry + H2O + H2O(l), 32x4) with the
-R2-1 warm bubble, HLLC, the EOS limiter on, and a compact tracer pulse
-r = b * bubble. The bubble centre lies between cell centres, so the largest
-cell value is 0.75 b: the upper bound b is set but not reached at the start.
-Gate 3 of the lane-4 gates on this geometry: no negative tracer cell after
-any stage of STEPS steps.
+The test runs a small moist column (test_reference_column.yaml, 32x4 cells)
+with a warm bubble, the HLLC solver, the limiter on and one tracer that is
+zero outside the bubble. After every Runge-Kutta stage of STEPS steps, each
+interior tracer value must be finite and not negative, and no step may be
+rejected. The test also checks that the flow is stored in FP32 and the tracer
+in FP64, so that it exercises the case above.
+
+With FP32 tracer fluxes the test fails. How many values go negative then
+depends on the platform, so the test asks for none instead of a count.
+
+Limits: this is one small case on CPU. The tracer has an upper bound (BOUND)
+but starts at no more than 0.75 of it; the test does not check that bound, nor
+that the total amount of tracer is conserved.
 
   python test_perturbation_tracer_register.py
 """

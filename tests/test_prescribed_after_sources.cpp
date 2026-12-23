@@ -269,11 +269,11 @@ TEST(FluxRegister, the_written_mark_follows_the_writers) {
   EXPECT_TRUE(freg.written_since_prescribed(1));
 }
 
-// Under the FP32 key the hydro fluxes are FP32 and the tracer fluxes FP64,
-// and both registers book their walls through the block's WallBatch storage.
-// Each register's bookings must survive the other's pushes, and no booking
-// buffer may move from stage to stage: a captured stage recaptures when one
-// does. The CUDA cases are skipped without a device.
+// With dynamics.perturbation and precision: float32 the hydro fluxes are FP32
+// and the tracer fluxes FP64, and both registers book their walls through the
+// block's WallBatch storage. Each register's bookings must survive the other's
+// pushes, and no booking buffer may move from stage to stage: a captured stage
+// recaptures when one does. The CUDA cases are skipped without a device.
 char const* kKeyedDeck = R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:

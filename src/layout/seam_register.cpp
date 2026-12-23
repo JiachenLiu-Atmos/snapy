@@ -211,7 +211,7 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
     // FP32 perturbation mode, as its other pushes into its wall batch (the
     // tracers have a batch of their own). A second dtype re-lays a batch's
     // buffer out at every push, its storage moves and every captured stage
-    // recaptures (lane 5)
+    // recaptures
     auto wide = reg.booking_dtype(g);
     // The batch reuses its weights by tensor identity. Refresh them when the
     // area operands, strip bounds, device or register row count change.
