@@ -175,7 +175,11 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
   bool cov = false;
   for (int d : {1, 2}) {
     if (!flux[d]->defined()) continue;
-    auto dcov = ph->scalar_flux_covariance(rlr[d][ILT], rlr[d][IRT], 3 - d);
+    // Lane 4 (#419 L4.1) defers the tracer's own covariance row under the
+    // FP32 key: the tracer then rides mass.dry.limited, dry row included.
+    auto dcov = ph->fp32_perturbation()
+                    ? torch::Tensor()
+                    : ph->scalar_flux_covariance(rlr[d][ILT], rlr[d][IRT], 3 - d);
     if (!dcov.defined()) {
       flux[d]->copy_(
           priemann->forward(rlr[d][ILT], rlr[d][IRT], 3 - d, mass[d]));
