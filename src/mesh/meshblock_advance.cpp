@@ -455,9 +455,14 @@ void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
       auto [rho_ref, e_ref] = phydro->reference_for(de.sizes());
       auto sub = part({0, 0, 0}, PartOptions().exterior(false));
       auto sub3 = part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
+      // phase-precision float32 (option B): the same increments, solved in the
+      // stored FP32 for the departures themselves
+      auto d = drho.index(sub), q = de.index(sub3);
       auto inc =
-          pthermo->forward_increments(rho_ref.index(sub), e_ref.index(sub3),
-                                      drho.index(sub), de.index(sub3));
+          phydro->fp32_phase()
+              ? pthermo->saturation_increments(phydro->phase_ref_as(q), d, q)
+              : pthermo->forward_increments(rho_ref.index(sub),
+                                            e_ref.index(sub3), d, q);
       apply_phase_increments_(hydro_u.narrow(0, ICY, ny).index(sub),
                               inc.narrow(0, 1, ny));
     } else if (_eb) {

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -196,6 +197,74 @@ void cloud_edge() {
   });
 }
 
+// A rounding-level residue of an evaporated cloud must not decide whether
+// its cell can donate dry air and vapor (#469). A real cloud still must.
+template <typename Real>
+void trace_donor() {
+  constexpr int n = 2, donor = 0, receiver = 1, liquid = (ICY + 1) * n;
+  constexpr Real eps = std::numeric_limits<Real>::epsilon();
+  constexpr Real heat[] = {717.5, 1423., 4186.}, gasc[] = {287., 462., 0.};
+  constexpr Real energy[] = {0., 24000., -3.1e6};
+  struct Result {
+    Real available, mass, vapor, energy, before, after;
+  };
+  // One pair whose donor holds cloud y with increment d. The requested
+  // transfer is the pressure excess r, as a fraction of the donor's mass.
+  auto run = [&](Real y, Real d, Real r) {
+    Real w[rows * n]{}, du[rows * n]{}, packet[(rows + 3) * n]{};
+    Real change[rows * n]{}, mass[n]{};
+    AcousticFilter<Real> op{
+        w, du, heat, gasc, energy, packet, change, mass, nullptr, nullptr,
+        1, 1,  1,    0,    rows,   1,      1,      n,    1};
+    for (int i : {donor, receiver}) {
+      w[i] = 1;
+      w[IPR * n + i] = 1.e5;
+      w[ICY * n + i] = Real(.01);
+      op.field(rows + 1, i) = 1;
+    }
+    w[liquid + donor] = y;
+    du[liquid + donor] = d;
+    for (int i : {donor, receiver}) op.prepare(i);
+    op.field(IDN, donor) = r;
+    op.field(IDN, receiver) = 0;
+    op.pair(donor, receiver, Real(.5));
+    return Result{op.field(rows, donor),   mass[donor],
+                  change[ICY * n + donor], change[IPR * n + donor],
+                  w[donor] * y + d,        change[liquid + donor]};
+  };
+  const Real r = Real(1.e-3), d = Real(-1.e-18);
+  auto empty = run(0, d, r), trace = run(Real(2.e-19), d, r);
+  std::cout << "available: no cloud " << empty.available << ", residue "
+            << trace.available << '\n';
+  check("no cloud", empty.available, 1., 0.);
+  check("residue leaves the donor open", trace.available, 1., .01);
+  check("residue mass transfer", trace.mass, empty.mass,
+        4 * eps * std::abs(empty.mass));
+  check("residue vapor transfer", trace.vapor, empty.vapor,
+        4 * eps * std::abs(empty.vapor));
+  check("residue energy transfer", trace.energy, empty.energy,
+        4 * eps * std::abs(empty.energy));
+
+  // Below and above the fixed threshold, a nearly drained species that is
+  // asked for the whole cell must not go negative.
+  constexpr Real tiny = Real(std::numeric_limits<double>::epsilon());
+  for (Real y : {tiny / 1024, tiny / 2, tiny, 4 * tiny, Real(.01)}) {
+    auto drained = run(y, -y * Real(.9999), 1);
+    if (!(drained.mass < 0 && drained.before > 0 &&
+          drained.before + drained.after >= 0)) {
+      std::cerr << "Donor cloud " << y << " has " << drained.before
+                << " left and gives " << -drained.after << '\n';
+      std::exit(1);
+    }
+  }
+  // The limit on a real cloud is unchanged: 1 + d / y. That includes a thin
+  // one below the FP32 epsilon, which limits its cell in both precisions.
+  check("real cloud limit", run(Real(.01), Real(-.009), 1).available, .1,
+        16 * eps);
+  check("thin cloud limit", run(Real(5.e-10), Real(-4.5e-10), 1).available, .1,
+        16 * eps);
+}
+
 void tracer_pair() {
   Box b;
   auto op = b.kernel(rows, 0.f, 1.f);
@@ -348,6 +417,11 @@ int main(int argc, char **argv) {
        }},
       {"conservation", [] { dry_and_moist(conservation); }},
       {"cloud_edge", cloud_edge},
+      {"trace_donor",
+       [] {
+         trace_donor<double>();
+         trace_donor<float>();
+       }},
       {"tracer_pair", tracer_pair},
       {"cosine", cosine_response},
       {"panel_regions", panel_regions},

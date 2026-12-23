@@ -61,8 +61,14 @@ increment exceeds the setup refusal bound. Sihe’s proposed normalized
 setup bound is $4096\,\epsilon_{64}$ (Kintera §3.4a). The
 Kintera READY gate requires exact-zero moist-reference increments
 in FP32 and FP64 on CPU and CUDA, alongside the increment test.
-The phase tolerance floor is 64 times the solve dtype’s epsilon. It is inactive under A
-at Bryan’s unchanged `ftol: 1e-8`. Option B follows
+The `ftol` floor is 64 times the solve dtype’s epsilon (Kintera §3.5).
+It is inactive under A at Bryan’s unchanged `ftol: 1e-8`. Kintera
+passes `ftol` through unchanged and does not enforce the floor, so
+keeping `ftol` at or above it is up to whoever writes the deck.
+The $4096\,\epsilon_{64}$ bound (`kReferenceIncrementBound`) is a separate limit on species increments,
+relative to total density. It is active under A: a reference above it is
+refused, and a cell with every increment within it returns exact zero
+(Kintera §3.4a). Option B follows
 round 1 with Zoey’s derivation as its specification.
 
 **CANOE-80.** The sphere uses one global deck-supplied radial
@@ -1333,7 +1339,7 @@ round trip can introduce rounding. See the source check below.
 positive total reference density $\rho_h$, require
 $\max_i |\Delta\rho_{i,h}| \le 4096\,\epsilon_{64}\rho_h$, where
 $\epsilon_{64}=2^{-52}$. The normalized limit is $9.095\times10^{-13}$.
-The separate CANOE-79 solve-tolerance floor is still $64\,\epsilon_{\rm solve}$.
+The separate CANOE-79 `ftol` floor is still $64\,\epsilon_{\rm solve}$.
 
 **Reported CPU FP64 measurements.** When the shallow column was
 initialized analytically at saturation, its first adjustment under
@@ -1399,7 +1405,9 @@ has a sealed bottom.
 
 ##### Kintera 3.5 Solve-dtype tolerance
 
-CANOE-79 sets a phase tolerance floor of `64 ε_solve`.
+CANOE-79 sets an `ftol` floor of `64 ε_solve`. It is
+separate from the $4096\,\epsilon_{64}$ increment bound (§3.4a), the
+only one of the two that option B uses (SNAPy §3.2).
 For A, the solve dtype is FP64 even when the working state is FP32.
 The floor is about `1.42e-14`, so it is inactive at the Bryan
 deck setting `ftol: 1e-8`, which stays in the deck. The FP32
@@ -1673,9 +1681,10 @@ specification for option B. At zero trial transfer and zero
 departures, it returns the cached saturation residual $S_h$.
 The source check below explains the distinction between a
 reference-relative residual and subtracting a cached transfer.
-The phase-tolerance floor uses 64 times the solve dtype’s
-epsilon. The reference treatment, phase bounds, and energy-closure
-validation for B belong to the follow-up.
+B’s increment bound is $4096\,\epsilon_{64}$ for FP32 and FP64
+solves alike (`kReferenceIncrementBound`). The reference treatment,
+phase bounds, and energy-closure validation for B belong to the
+follow-up.
 
 ##### SNAPy 3.3 Sedimentation: potential energy enters the face work once
 
@@ -2045,7 +2054,7 @@ Not counted (tests, examples, docs): a Bryan perturbation deck and test script, 
 
 The earlier A/B sequencing and tolerance alternatives in Zoey’s
 revision 2 are superseded by CANOE-79. Round 1 uses option A
-with closure (ii) and the solve-dtype tolerance floor. Zoey’s
+with closure (ii) and the `ftol` floor. Zoey’s
 finite departure equations in §3.2 specify B after round 1.
 CANOE-73/74 settle the increment API and test placement.
 The builder handoff evidence and the inactive-cell follow-up

@@ -107,6 +107,17 @@ options:
       Tracer precision under dynamics.perturbation with precision: float32.
       auto keeps the tracer state and its stage tendency in FP64 while hydro
       stays FP32; float32 opts back into plain FP32 tracers.
+  - name: phase_precision
+    key: phase-precision
+    type: string
+    default: auto
+    values: [auto, float32]
+    error: ['"dynamics/phase-precision must be auto or float32, got ''"', "$value", '"''"']
+    doc: >
+      Precision of the phase step's solve under dynamics.perturbation. auto
+      solves in FP64; float32 solves in FP32 for the departures themselves
+      (kintera's saturation_increments) and needs precision: float32 and one
+      vapor-cloud reaction.
   - name: conserve_axial_momentum
     key: conserve-axial-momentum
     type: string

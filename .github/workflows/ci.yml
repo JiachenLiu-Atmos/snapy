@@ -92,9 +92,11 @@ jobs:
       # like for like. 2.7.0 adds equilibrate_reference() and
       # forward_increments(), which dynamics.perturbation's static reference
       # column needs; 2.7.4 the per-species eval_const_cv_pressure_delta
-      # (kintera #174) that IdealMoistImpl::perturbations calls for p'.
-      - name: Install kintera 2.7.4
-        run: pip install 'kintera==2.7.4'
+      # (kintera #174) that IdealMoistImpl::perturbations calls for p'; 2.7.8
+      # saturation_reference() and saturation_increments() (kintera #179), which
+      # dynamics.phase-precision: float32 needs.
+      - name: Install kintera 2.7.8
+        run: pip install 'kintera==2.7.8'
 
       - name: Install commux UCX backend
         if: runner.os == 'Linux'
@@ -165,7 +167,7 @@ jobs:
         run: |
           pip install wheel numpy pyyaml pytest netcdf4
           pip install 'torch==2.10.0'
-          pip install setuptools-scm 'pyharp>=2.7.17' 'kintera==2.7.4'
+          pip install setuptools-scm 'pyharp>=2.7.17' 'kintera==2.7.8'
           # the adios2 Python bindings read the BP5 streams the tests write
           pip install adios2
 

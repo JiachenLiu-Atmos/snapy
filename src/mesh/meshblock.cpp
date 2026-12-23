@@ -491,6 +491,22 @@ void MeshBlockImpl::prime_reference_increment() {
   auto [rho_b, e_b] = phydro->reference_for({c->nc3(), c->nc2(), c->nc1()});
   auto rho = rho_b.index(part({0, 0, 0}, PartOptions().exterior(false)));
   auto e = e_b.index(part({0, 0, 0}, PartOptions().exterior(false).ndim(3)));
+  if (phydro->fp32_phase()) {
+    // the FP32 solve's own reference: FP64 rows, cast once by the first stage;
+    // a column reference stays a column
+    auto rows = phydro->reference_rows();
+    if (rows.size(1) == 1 && rows.size(2) == 1) {
+      rho = rho.narrow(1, 0, 1).narrow(2, 0, 1);
+      e = e.narrow(0, 0, 1).narrow(1, 0, 1);
+    }
+    try {
+      phydro->pref->set("phase", thermo()->saturation_reference(rho, e));
+    } catch (c10::Error const &err) {
+      TORCH_CHECK(false, "dynamics: phase-precision float32 is refused: ",
+                  err.what_without_backtrace());
+    }
+    return;
+  }
   thermo()->forward_increments(rho, e, torch::zeros_like(rho),
                                torch::zeros_like(e), /*warm_start=*/false);
 }

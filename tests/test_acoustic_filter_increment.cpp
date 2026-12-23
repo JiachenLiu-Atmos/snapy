@@ -4,19 +4,34 @@
 // The two-rank schedule is allowed to differ from the one-rank schedule in
 // how many halo layers it exchanges and in how it splits the smoothing into
 // regions; neither may reach the owned cells of the increment it adds to du.
+//
+// --case rounding, one rank: a rounding-size change of the initial pressure
+// must stay at rounding size over five cycles (#469).
+// --case trace_donor: the library's kernel must give the same transfer with
+// and without a rounding-level cloud, in FP64 and FP32.
+// Both run on the device named by DEVICE and exit with 125 without CUDA.
 #include <snap/snap.h>
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <snap/hydro/hydro.hpp>
 #include <snap/mesh/mesh.hpp>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+// after torch, which it needs
+#include <snap/hydro/acoustic_filter_dispatch.hpp>
+
+#include "cuda_test_gate.hpp"
 
 namespace {
 using namespace snap;
@@ -25,7 +40,7 @@ constexpr double gravity = -9.8;
 
 // The case the #453 measurement used: six cubed-sphere panels, the implicit
 // column solve, FP64 data and a CFL that activates the filter.
-Mesh build(int processes) {
+Mesh build(int processes, torch::Device device = torch::kCPU) {
   auto cfg = YAML::Load(R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -71,8 +86,10 @@ forcing: {const-gravity: {grav1: -9.8}, diffusion: {nu_iso: 2., kappa_iso: 1.}}
   // Each process independently computes the in-process reference.
   auto lo = op->block()->layout();
   if (processes == 1) lo->process_rank(0).process_world_size(1);
-  lo->device("cpu").backend("gloo");
+  lo->device(device.is_cuda() ? "cuda" : "cpu").backend("gloo");
+  if (device.is_cuda()) lo->device_id(0);
   auto mesh = Mesh(op);
+  if (device.is_cuda()) mesh->to(device, torch::kFloat64);
   auto layout = mesh->blocks.front()->get_layout();
   TORCH_CHECK(layout->has_process_group() == (processes > 1));
   TORCH_CHECK(int(mesh->blocks.size()) * processes == 6);
@@ -87,14 +104,16 @@ torch::Tensor uniform_dyes() {
   return torch::arange(1, 5, torch::kFloat64).view({4, 1, 1, 1}) / 16.;
 }
 
-MeshVariables initial(Mesh mesh) {
+// nudge is a relative change of the initial pressure, with a varying sign.
+MeshVariables initial(Mesh mesh, double nudge = 0.) {
   MeshVariables state(mesh->blocks.size());
   for (size_t i = 0; i < state.size(); ++i) {
     auto block = mesh->blocks[i];
     auto co = block->pcoord->options;
     auto w = torch::zeros({ICY + 2, co->nc3(), co->nc2(), co->nc1()},
                           torch::kFloat64);
-    auto z = block->pcoord->x1v.view({1, 1, -1}) - co->global_x1min();
+    auto device = block->pcoord->x1v.device();
+    auto z = block->pcoord->x1v.cpu().view({1, 1, -1}) - co->global_x1min();
     // Use global integer cell indices so every partition starts identically.
     auto line = [](int start, int size) {
       return torch::arange(size, torch::kFloat64) + start;
@@ -107,6 +126,7 @@ MeshVariables initial(Mesh mesh) {
     auto p = 1.e5 * torch::exp(gravity * z / (289. * 300.));
     w[IDN].copy_(p / (289. * 300.));
     w[IPR].copy_(p + 100. * phase.sin());
+    if (nudge) w[IPR].mul_(1. + nudge * (7. * phase).sin().sign());
     w[IVX].copy_(.4 * phase.cos());
     w[IVY].copy_(.5 * (.8 * phase).sin());
     w[IVZ].copy_(.3 * (.5 * phase).cos());
@@ -115,7 +135,8 @@ MeshVariables initial(Mesh mesh) {
     auto dye = (.02 + .01 * phase.sin()).unsqueeze(0);
     state[i]["scalar_r"] = torch::cat(
         {dye, uniform_dyes().expand({4, co->nc3(), co->nc2(), co->nc1()})});
-    state[i]["hydro_w"] = w;
+    state[i]["scalar_r"] = state[i]["scalar_r"].to(device);
+    state[i]["hydro_w"] = w.to(device);
   }
   mesh->initialize(state);
   return state;
@@ -233,12 +254,151 @@ bool require_equal(torch::Tensor const &local, torch::Tensor const &split,
   }
   return false;
 }
+
+// The owned pressure of every block after each of five RK3 cycles.
+std::vector<torch::Tensor> pressures(double nudge, torch::Device device) {
+  auto mesh = build(1, device);
+  auto state = initial(mesh, nudge);
+  std::vector<torch::Tensor> result;
+  for (int cycle = 1; cycle <= 5; ++cycle) {
+    mesh->set_cycle(cycle);
+    auto dt = mesh->max_time_step(state);
+    for (int s = 0; s < 3; ++s) mesh->forward(state, dt, s);
+    TORCH_CHECK(mesh->check_redo(state) == 0, "unexpected RK3 retry");
+    std::vector<torch::Tensor> rows;
+    TORCH_CHECK(state[0]["hydro_w"].device().type() == device.type());
+    for (size_t i = 0; i < state.size(); ++i)
+      rows.push_back(state[i]["hydro_w"][IPR].index(mesh->blocks[i]->part(
+          {0, 0, 0}, PartOptions().exterior(false).ndim(3))));
+    result.push_back(torch::stack(rows).cpu().clone());
+  }
+  return result;
+}
+
+// The cloud evaporates in the first cycle and leaves residues of about
+// 1e-19 in cells that rounding selects. They must not steer the filter.
+void rounding(torch::Device device) {
+  auto a = pressures(0., device);
+  auto b = pressures(std::numeric_limits<double>::epsilon(), device);
+  double worst = 0.;
+  for (size_t c = 0; c < a.size(); ++c) {
+    TORCH_CHECK(a[c].isfinite().all().item<bool>());
+    auto d = (a[c] - b[c]).abs().max().item<double>();
+    std::cout << "cycle " << c + 1 << " max |dp| = " << d << " Pa" << std::endl;
+    worst = std::max(worst, d);
+  }
+  TORCH_CHECK(worst > 0., "the initial pressure change was lost");
+  TORCH_CHECK(worst < 1.e-6, "a rounding-size change grew to ", worst, " Pa");
+}
+
+// Eight owned donors with cloud y and increment d inside a ghost layer that
+// only receives. Returns the available mass, then what each donor gives of
+// total mass, dry air, energy, vapor and cloud, for a request of r.
+template <typename Real>
+torch::Tensor donate(double y, double d, double r, torch::Device device) {
+  using Op = AcousticFilter<Real>;
+  constexpr int n = 4, cells = n * n * n, nv = ICY + 2;
+  torch::TensorOptions like(device);
+  like = like.dtype(std::is_same_v<Real, float> ? torch::kFloat32
+                                                : torch::kFloat64);
+  torch::Tensor cv = torch::tensor({717.5, 1423., 4186.}, like);
+  torch::Tensor gas = torch::tensor({287., 462., 0.}, like);
+  torch::Tensor offset = torch::tensor({0., 24000., -3.1e6}, like);
+  torch::Tensor w = torch::zeros({nv, cells}, like), du = torch::zeros_like(w);
+  torch::Tensor change = torch::zeros_like(w), mass = torch::zeros_like(w[0]);
+  torch::Tensor packet = torch::zeros({nv + 3, cells}, like);
+  w[IDN].fill_(1.);
+  w[IPR].fill_(1.e5);
+  w[ICY].fill_(.01);
+  w[ICY + 1].fill_(y);
+  du[ICY + 1].fill_(d);
+  packet[nv + 1].fill_(1.);
+  Op op{w.data_ptr<Real>(),
+        du.data_ptr<Real>(),
+        cv.data_ptr<Real>(),
+        gas.data_ptr<Real>(),
+        offset.data_ptr<Real>(),
+        packet.data_ptr<Real>(),
+        change.data_ptr<Real>(),
+        mass.data_ptr<Real>(),
+        nullptr,
+        nullptr,
+        2,
+        2,
+        2,
+        1,
+        nv,
+        n,
+        n * n,
+        cells,
+        Real(1)};
+  auto launch = [&](typename Op::Pass pass) {
+    if constexpr (std::is_same_v<Real, float>)
+      at::native::call_acoustic_filter_float(device.type(), w, op, pass);
+    else
+      at::native::call_acoustic_filter_double(device.type(), w, op, pass);
+  };
+  launch(Op::project);
+  auto owned = packet[IPR].ne(0.);  // only these cells have an enthalpy
+  packet[IDN].copy_(owned * r);
+  launch(Op::transfer);
+  auto rows = torch::stack({packet[nv], mass, change[IDN], change[IPR],
+                            change[ICY], change[ICY + 1]});
+  TORCH_CHECK(rows.device().type() == device.type());
+  return rows.cpu().masked_select(owned.cpu()).view({6, 8}).to(torch::kFloat64);
+}
+
+template <typename Real>
+void trace_donor(torch::Device device) {
+  constexpr double eps = std::numeric_limits<Real>::epsilon();
+  constexpr double tiny = std::numeric_limits<double>::epsilon();
+  torch::Tensor empty = donate<Real>(0., -1.e-18, 1.e-3, device);
+  torch::Tensor trace = donate<Real>(2.e-19, -1.e-18, 1.e-3, device);
+  std::cout << device << (eps > tiny ? " FP32" : " FP64")
+            << " available: no cloud " << empty[0].min().item<double>()
+            << ", residue " << trace[0].min().item<double>() << std::endl;
+  TORCH_CHECK((empty[0] == 1.).all().item<bool>());
+  TORCH_CHECK((empty[1] < 0.).all().item<bool>(), "no transfer");
+  TORCH_CHECK((trace[0] > .99).all().item<bool>(), "a residue closes a donor");
+  torch::Tensor given = empty.slice(0, 1, 5);
+  TORCH_CHECK(((trace.slice(0, 1, 5) - given).abs() <= 8 * eps * given.abs())
+                  .all()
+                  .item<bool>(),
+              "a residue changes the transfer");
+  // A nearly drained species stays nonnegative on both sides of the threshold.
+  for (double y : {tiny / 2, 4 * tiny, 5.e-10, .01}) {
+    torch::Tensor gives = donate<Real>(y, -.999 * y, 1., device)[5];
+    TORCH_CHECK((gives + (1. - .999) * y >= -eps * y).all().item<bool>(),
+                "negative cloud from ", y);
+  }
+  // A thin real cloud limits its donor in both precisions.
+  torch::Tensor thin = donate<Real>(5.e-10, -4.5e-10, 1., device)[0];
+  TORCH_CHECK(((thin - .1).abs() < 16 * eps).all().item<bool>(), thin);
+}
 }  // namespace
 
 int main(int argc, char **argv) {
   torch::set_num_threads(1);
   torch::set_num_interop_threads(1);
-  TORCH_CHECK(argc == 1, "no arguments");
+  if (argc == 3 && std::string(argv[1]) == "--case") {
+    std::string name = argv[2];
+    TORCH_CHECK(name == "rounding" || name == "trace_donor", "no case ", name);
+    TORCH_CHECK(get_world_size() == 1, "run one case with one rank");
+    auto wanted = std::getenv("DEVICE");
+    auto device = torch::Device(wanted ? wanted : "cpu");
+    if (device.is_cuda() && !snapy_cuda_test_enabled()) {
+      std::cout << "SKIP: no CUDA build or device" << std::endl;
+      return 125;
+    }
+    if (name == "rounding") {
+      rounding(device);
+    } else {
+      trace_donor<double>(device);
+      trace_donor<float>(device);
+    }
+    return 0;
+  }
+  TORCH_CHECK(argc == 1, "usage: ", argv[0], " [--case rounding|trace_donor]");
   TORCH_CHECK(get_world_size() == 1 || get_world_size() == 2,
               "run with one or two ranks");
   bool ok = true;
