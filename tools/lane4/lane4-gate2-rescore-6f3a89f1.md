@@ -65,7 +65,7 @@ Recorded only:
 
 **Gates 1 and 2 and the lower bound s >= 0 pass on CUDA on every deck and setting run.** For the default setting the smallest gate 2 margin is 45x (dry deck, 100 steps). This agrees with the result Sihe posted on 2026-12-24 (Slack ts 1798147859.433319).
 
-**The upper bound s <= b rho (gate 3) is NOT SCORED**, on CPU or CUDA.
+**The upper bound s <= b rho (gate 3) is not scored in this note.** It is scored on CUDA from the `gates_419_v4.py` runs; see section 14, "CUDA results", of the [gate 3 note](lane4-gate3-allowance-derivation.md).
 
 **Data.** Runs by Sihe, one L40S card: cshsgy/snapy, commit `06d1feb793eb451075d1c4a509fb4eb3d97c7609`, [`figs/lane4/pr479/gates-cuda-6f3a89f1/`](https://github.com/cshsgy/snapy/tree/06d1feb793eb451075d1c4a509fb4eb3d97c7609/figs/lane4/pr479/gates-cuda-6f3a89f1). All 28 files listed in its `SHA256SUMS.txt` match.
 
@@ -149,12 +149,9 @@ A dash means that the change is exactly 0. The five bound-deck runs also keep th
 
 Checked after every RK stage of 100 steps. In all 13 CUDA runs the smallest s is exactly 0 and there are 0 negative cells. The CPU runs give the same. **PASS.**
 
-### Upper bound on the bound deck: not scored
+### Upper bound on the bound deck: scored in the gate 3 note
 
-`bound_keyon32.json`, `bound_keyon32tr32.json`, `bound_keyon64.json`, `bound_keyoff64.json` and `bound_control.json` were made with `gates_419_v2.py`. They do not contain the flux sum X or the per-step excess that the gate 3 derivation needs. Scoring waits for two things:
-
-1. Both seats accept the [derivation](lane4-gate3-allowance-derivation.md), as it stands at `41775a9735c1e00b6b978191acb1877ac51a1593`.
-2. The bound deck is rerun on CUDA with `gates_419_v4.py`.
+`bound_keyon32.json`, `bound_keyon32tr32.json`, `bound_keyon64.json`, `bound_keyoff64.json` and `bound_control.json` were made with `gates_419_v2.py`. They do not contain the flux sum X or the per-step excess that the gate 3 derivation needs. These files are therefore not scored. The deck was rerun on CUDA with `gates_419_v4.py`, and the result is in section 14, "CUDA results", of the [gate 3 note](lane4-gate3-allowance-derivation.md).
 
 No excess from these files is quoted or compared with the allowance here.
 
@@ -204,4 +201,4 @@ No deck files are needed as input: both drivers build their decks from `TREE/tes
 
 ## Not run
 
-The bound deck on CUDA with `gates_419_v4.py`. The gate 3 upper bound is not scored here; its allowance is in the separate derivation. The key-on FP64 setting is not scored for gate 2 on CPU or CUDA, and the block-boundary deck was run on CUDA only in the default setting.
+The key-on FP64 setting is not scored for gate 2 on CPU or CUDA, and the block-boundary deck was run on CUDA only in the default setting.

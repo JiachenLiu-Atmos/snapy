@@ -73,7 +73,7 @@ Each is taken for each owned cell in each RK stage, then the largest value over 
 ### How the gate uses A
 
 - **A(N) decides pass or fail** at N = 1 and N = 100.
-- **The per-step limit of section 7 is a second pass/fail check**, agreed by both seats.
+- **The per-step limit of section 7 is a second pass/fail check**, agreed by both seats. When it is scored at all follows the proposed control rule in section 13.
 - excess / A(N), the growth of the excess from step 1 to step 100, and the excess at the end of every step are recorded as **information only**.
 
 **Known limits of the gate:**
@@ -485,11 +485,15 @@ For information only: the margin of C + C_s below 0.99.
 1. *Upper bound:* at every stage through step N, every owned cell has `s <= b*rho*(1 + A(N))`.
 2. *Per step:* E_n <= S + K + 2 u64 in every step through N.
 
-**Control rule, agreed by both seats and the author.** Every scored arm has its own `--no-bound` control, with the same arm, the same device and the same N. The control's `excess` is compared with A(N) **of the bounded run**.
+**Control rule for the upper bound, agreed by both seats and the author.** Every scored arm has its own `--no-bound` control, with the same arm, the same device and the same N. The control's `excess` is compared with A(N) **of the bounded run**.
 
 - If the control is above A(N), the upper-bound check at that N can tell a working bound limiter from none, and it is scored.
 - If the control is not above A(N), the upper-bound check at that N is **NOT SCORED**. It is not a failure, and not a pass either.
-- The per-step check does not depend on the control.
+
+**Same rule for the per-step limit: proposed in the thread by Xinyue and Jiachen, open to objection.** The control's largest E_n is compared with S + K + 2 u64 **of the bounded run**, for the same arm, device and N.
+
+- If the control's largest E_n exceeds the limit, the per-step check at that N is scored.
+- If it does not, the per-step check at that N is **NOT SCORED**. It is not a failure, and not a pass either.
 
 Control commands, one per arm (from this directory, `TREE` as in section 11):
 
@@ -504,7 +508,9 @@ For the FP32-tracer arm, eps_t is 2^-23. S and K of the other arms are in the re
 
 ## 14. CUDA results
 
-**On CUDA, seven of the eight upper-bound checks are scored, and all seven pass. The eighth, all FP32 at N = 1, is NOT SCORED. All eight per-step checks pass.**
+**On CUDA, seven of the eight upper-bound checks are scored, and all seven pass. The eighth, all FP32 at N = 1, is NOT SCORED. Six of the eight per-step checks are scored, and all six pass. The other two, `keyon32` and `keyon32tr32` at N = 1, are NOT SCORED.** All eight bounded runs are within the per-step limit.
+
+The two per-step labels at N = 1 follow the proposed extension of the control rule (section 13), which is open to objection.
 
 **Evidence.** Runs by Sihe: cshsgy/snapy, commit `7eb8d6b39a0f8671abb48ebc440bddc142d5c1be`, [`figs/lane4/pr479/gates-cuda-v4-41775a97/`](https://github.com/cshsgy/snapy/tree/7eb8d6b39a0f8671abb48ebc440bddc142d5c1be/figs/lane4/pr479/gates-cuda-v4-41775a97). All 31 files listed in its `SHA256SUMS.txt` match. Files used: `v4_bound_<arm>.json`, `v4_bound_control.json` (control of `keyon32`) and `v4_bound_control_<arm>.json`.
 
@@ -521,9 +527,9 @@ For the FP32-tracer arm, eps_t is 2^-23. S and K of the other arms are in the re
 
 | setting | N | excess | A(N) | excess / A(N) | upper bound | largest E_n | S + K + 2 u64 | ratio | per step |
 |---|---:|---:|---:|---:|---|---:|---:|---:|---|
-| FP32 hydro, FP64 tracers (`keyon32`) | 1 | 3.223e-8 | 8.716e-8 | 0.370 | PASS (marginal control) | 1.886e-8 | 8.713e-8 | 0.22 | PASS |
+| FP32 hydro, FP64 tracers (`keyon32`) | 1 | 3.223e-8 | 8.716e-8 | 0.370 | PASS (marginal control) | 1.886e-8 | 8.713e-8 | 0.22 | **NOT SCORED** |
 | FP32 hydro, FP64 tracers (`keyon32`) | 100 | 5.793e-8 | 3.414e-6 | 0.017 | PASS | 2.287e-8 | 9.416e-8 | 0.24 | PASS |
-| all FP32 (`keyon32tr32`) | 1 | 7.173e-8 | 4.438e-7 | 0.162 | **NOT SCORED** | 5.612e-8 | 4.437e-7 | 0.13 | PASS |
+| all FP32 (`keyon32tr32`) | 1 | 7.173e-8 | 4.438e-7 | 0.162 | **NOT SCORED** | 5.612e-8 | 4.437e-7 | 0.13 | **NOT SCORED** |
 | all FP32 (`keyon32tr32`) | 100 | 8.596e-7 | 2.835e-5 | 0.030 | PASS | 1.139e-7 | 4.568e-7 | 0.25 | PASS |
 | key on, FP64 (`keyon64`) | 1 | 2.135e-16 | 1.087e-15 | 0.196 | PASS | 2.135e-16 | 1.309e-15 | 0.16 | PASS |
 | key on, FP64 (`keyon64`) | 100 | 3.558e-15 | 6.751e-14 | 0.053 | PASS | 4.355e-16 | 1.328e-15 | 0.33 | PASS |
@@ -549,19 +555,19 @@ For the FP32-tracer arm, eps_t is 2^-23. S and K of the other arms are in the re
 
 ### Controls (`--no-bound`)
 
-| arm | N | control excess | A(N) of the bounded run | ratio | above A(N)? | control's largest E_n | above the per-step limit? (information) |
+| arm | N | control excess | A(N) of the bounded run | ratio | above A(N)? | control's largest E_n | above the per-step limit? |
 |---|---:|---:|---:|---:|---|---:|---|
-| `keyon32` | 1 | 9.015e-8 | 8.716e-8 | 1.034 | yes | 5.977e-8 | no |
+| `keyon32` | 1 | 9.015e-8 | 8.716e-8 | 1.034 | yes | 5.977e-8 | **no** |
 | `keyon32` | 100 | 2.047e-2 | 3.414e-6 | 6.0e3 | yes | 4.006e-4 | yes |
-| `keyon32tr32` | 1 | 1.238e-7 | 4.438e-7 | 0.279 | **no** | 6.983e-8 | no |
+| `keyon32tr32` | 1 | 1.238e-7 | 4.438e-7 | 0.279 | **no** | 6.983e-8 | **no** |
 | `keyon32tr32` | 100 | 2.047e-2 | 2.835e-5 | 7.2e2 | yes | 4.006e-4 | yes |
 | `keyon64` | 1 | 6.043e-8 | 1.087e-15 | 5.6e7 | yes | 6.043e-8 | yes |
 | `keyon64` | 100 | 2.047e-2 | 6.751e-14 | 3.0e11 | yes | 4.006e-4 | yes |
 | `keyoff64` | 1 | 6.043e-8 | 1.432e-15 | 4.2e7 | yes | 6.043e-8 | yes |
 | `keyoff64` | 100 | 2.047e-2 | 1.247e-13 | 1.6e11 | yes | 4.006e-4 | yes |
 
-- **All FP32, N = 1: not scored.** Its control stays inside A(1), so the check cannot tell a working limiter from none. The bounded run itself is below A(1).
-- **FP32 hydro with FP64 tracers, N = 1: scored, but marginal.** The control is only 3.4 % above A(1). The two FP64 controls show what one step without the limiter does apart from FP32 rounding: 6.04e-8, which is 0.69 of this arm's A(1). So this control passes the limit only together with FP32 rounding, and its largest E_n stays inside the per-step limit. The N = 100 check is the evidence for this setting.
+- **All FP32, N = 1: neither check is scored.** Its control stays inside A(1) and inside the per-step limit, so neither check can tell a working limiter from none. The bounded run itself is below both limits.
+- **FP32 hydro with FP64 tracers, N = 1: upper bound scored, but marginal; per-step check not scored.** The control is only 3.4 % above A(1). The two FP64 controls show what one step without the limiter does apart from FP32 rounding: 6.04e-8, which is 0.69 of this arm's A(1). So this control passes the limit only together with FP32 rounding, and its largest E_n stays inside the per-step limit. The bounded run itself is below both limits. The N = 100 check is the evidence for this setting.
 - At N = 100 every control is far above A(N) and above the per-step limit.
 
 ### Examples of section 6 on CUDA
