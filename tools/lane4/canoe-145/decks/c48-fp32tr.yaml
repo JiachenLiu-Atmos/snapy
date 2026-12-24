@@ -1,0 +1,159 @@
+boundary-condition:
+  external:
+    x1-inner: reflecting
+    x1-outer: reflecting
+    x2-inner: custom
+    x2-outer: custom
+    x3-inner: custom
+    x3-outer: custom
+distribute:
+  blocks_per_process: 6
+  layout: cubed-sphere
+  nb2: 1
+  nb3: 1
+  verbose: false
+dynamics:
+  anomaly: false
+  equation-of-state:
+    limiter: false
+    type: ideal-moist
+  perturbation: true
+  precision: float32
+  reconstruct:
+    horizontal:
+      scale: false
+      shock: false
+      type: weno5
+    vertical:
+      scale: false
+      shock: false
+      type: weno5
+  reference-column:
+    height:
+    - 6371342.0
+    - 6372275.96875
+    - 6373209.9375
+    - 6374143.90625
+    - 6375077.875
+    - 6376011.84375
+    - 6376945.8125
+    - 6377879.78125
+    - 6378813.75
+    - 6379747.71875
+    - 6380681.6875
+    - 6381615.65625
+    - 6382549.625
+    - 6383483.59375
+    - 6384417.5625
+    - 6385351.53125
+    - 6386285.5
+    - 6387219.46875
+    - 6388153.4375
+    - 6389087.40625
+    - 6390021.375
+    - 6390955.34375
+    - 6391889.3125
+    - 6392823.28125
+    - 6393757.25
+    - 6394691.21875
+    - 6395625.1875
+    - 6396559.15625
+    - 6397493.125
+    - 6398427.09375
+    - 6399361.0625
+    - 6400295.03125
+    - 6401229.0
+    pressure: 98508.39214553726
+    temperature:
+    - 287.3308800627648
+    - 283.3085012595343
+    - 279.2459330580393
+    - 274.96489368398346
+    - 270.43912686301576
+    - 265.7190696971985
+    - 260.87601148387756
+    - 255.9737350960268
+    - 251.05862332616323
+    - 246.15937654556578
+    - 241.29062348689467
+    - 236.4573362937759
+    - 231.65868865867228
+    - 226.89547070512305
+    - 222.20946029180124
+    - 217.78113784537163
+    - 214.02026337514232
+    - 211.4404029548102
+    - 210.4353210714069
+    - 211.13884606639112
+    - 213.41505218664565
+    - 216.94311281809266
+    - 221.3298793470297
+    - 226.19857978154985
+    - 231.23639343827696
+    - 236.2081370430345
+    - 240.95054007833056
+    - 245.35882283865763
+    - 249.37228184794836
+    - 252.96178320621502
+    - 256.1199456394621
+    - 258.8538531671479
+    - 261.1798275457348
+  riemann-solver:
+    type: hllc
+  tracer-precision: float32
+forcing:
+  const-gravity:
+    grav1: -9.80616
+  coriolis:
+    omega1: 7.29212e-05
+    traditional: true
+    type: xyz
+geometry:
+  bounds:
+    x1max: 6401229.0
+    x1min: 6371342.0
+    x2max_pi: 0.25
+    x2min_pi: -0.25
+    x3max_pi: 0.25
+    x3min_pi: -0.25
+  cells:
+    nghost: 3
+    nx1: 26
+    nx2: 48
+    nx3: 48
+  type: gnomonic-equiangle
+integration:
+  cfl: 0.5
+  execution: eager
+  implicit-scheme: 0
+  ncycle_out: 0
+  nlim: -1
+  tlim: -1
+  type: rk3
+reference-state:
+  Pref: 100000.0
+  Tref: 0.0
+scalar:
+  names:
+  - t0_u
+  - t1_u
+  - t2_u
+  - t3_u
+  - t4_u
+  - t5_u
+  - t6_u
+  - t7_z
+  - t8_p
+  nvar: 9
+  reconstruct:
+    shock: true
+    type: weno5
+  riemann-solver:
+    type: upwind
+species:
+- composition:
+    Ar: 0.01
+    N: 1.560014790041652
+    O: 0.4200039819342909
+  cv_R: 2.5
+  name: dry
