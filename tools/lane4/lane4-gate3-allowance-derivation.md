@@ -1,6 +1,6 @@
 # Gate 3: an allowance for `s <= b*rho` from the rounding in each stage
 
-**Revision for checking by the seats. Nothing is scored here.**
+**Accepted at `41775a9735c1e00b6b978191acb1877ac51a1593` by both seats, Xinyue and Sihe (2026-12-24, Slack ts 1798150385.336449 and 1798151305.000649).** Later commits change wording and gate rules only. No formula, coefficient, driver, deck or example has changed since.
 
 **What this revision changes.** It takes in Xinyue's independent check, item by item, after verifying each one:
 
@@ -73,7 +73,7 @@ Each is taken for each owned cell in each RK stage, then the largest value over 
 ### How the gate uses A
 
 - **A(N) decides pass or fail** at N = 1 and N = 100.
-- **Proposed as a second pass/fail check, until both seats agree:** the per-step limit of section 7.
+- **The per-step limit of section 7 is a second pass/fail check**, agreed by both seats.
 - excess / A(N), the growth of the excess from step 1 to step 100, and the excess at the end of every step are recorded as **information only**.
 
 **Known limits of the gate:**
@@ -81,6 +81,9 @@ Each is taken for each owned cell in each RK stage, then the largest value over 
 - A is a worst case and can be much larger than the actual rounding. A real defect smaller than A would pass (raised by Sihe).
 - **A(N) alone can pass a single bad event at N = 100**, because it allows 100 steps' worth of rounding at once (raised by Xinyue). Illustration, not a deck: d = 2, C = X = 0.3, D = 0, R = 1 gives A(100) of about 2.6e-5, so one event of 2e-5 would pass. The per-step limit for the same numbers is about 3.2e-7.
 - With the per-step limit, a steady error smaller than K per step still passes. That is why the excess at every step is recorded.
+- **E_n is a net change over one step.** An excess that appears in one stage and is gone by the end of the step does not show in it. The A(N) check covers every stage, but with a wider limit.
+- The constants are first-order counts. Products of two roundings are left out.
+- The covariance part of the x2 flux has no independent check in the driver. The replay shows that it is the code's own value, and the recomputation of r_face F_dry is compared bit for bit in x1 only.
 
 **Short reason for the form of A.** The bound limiter keeps `b*rho - s >= 0` in exact arithmetic. Its safety margin is a fraction of `b*rho - s`, so it vanishes as a cell reaches the bound, while the rounding errors are fractions of `b*rho` and do not. Each stage can therefore add a few roundings. Nothing pulls the excess back, so in the worst case it grows linearly with the number of steps.
 
@@ -315,7 +318,7 @@ Signs do not matter: with the covariance term, tracer and dry mass can cross a f
 
 ## 7. Proposed limit on one step
 
-**Status: proposed as pass/fail, until both seats agree.** It catches a single bad event that A(100) would let through (Xinyue's proposal).
+**Status: pass/fail, agreed by both seats.** It catches a single bad event that A(100) would let through (Xinyue's proposal).
 
 For step n, let e = max(s - b rho, 0) for each owned cell, with the working reference, in FP64:
 
@@ -324,6 +327,10 @@ For step n, let e = max(s - b rho, 0) for each owned cell, with the working refe
 rho_top is the cell's largest density at the start of step n and after its three stages.
 
     E_n <= S + K + 2 u64
+
+**Where 2 u64 comes from.** E_n needs the excess twice: at the start and at the end of the step. Each evaluation in the driver rounds twice in FP64, one unit for rho' + rho_ref and one unit for b rho (`rho_w` and `over` in `gates_419_v4.py`). S already holds one evaluation, as "the check" in section 4. The 2 u64 are the second one. With the key off there is no reference to add, so one evaluation is 1 u64 and the 2 u64 are generous.
+
+**No density factor is needed.** E_n is the increase of an absolute amount, s - b rho, over one step. It is not a difference of two relative excesses. The factor R in A(N) is needed only because A(N) compares a relative excess after the density has changed.
 
 **Derivation.** The step relation in section 4 gives E_out - E_in <= (xi + K) b rho_top. No R is needed, because every error of the step is made at a density of at most rho_top. The seeding error does not enter either: it is already in the excess at the start of the step. The two evaluations of e add the check's rounding twice. So the count is xi + K + 2 (check):
 
@@ -360,7 +367,11 @@ The proposed limit is therefore right: never smaller than the count, and equal t
 
 1. Explicit rk3 on a uniform Cartesian grid. No implicit solve, acoustic filter, embedded boundary, sedimentation or tracer source.
 2. **Condition, to be shown for each run:** C + C_s <= 1 - 4096 eps_t, with C_s after both limiters.
-3. The density floor does not act, and no step is redone.
+3. The density floor does not act, and no step is redone. The driver's `check_redo == 0` assert covers both for these decks:
+   - `integration.redo` is on by default (`src/mesh/meshblock.hpp:95`, read at `src/mesh/meshblock_options.cpp:66`), and the deck does not change it. **With `redo: false` the assert would check nothing** (`src/mesh/meshblock_redo.cpp:239`; `src/mesh/mesh.cpp:515-519`).
+   - The limiter runs after every stage when there are tracers (`src/mesh/meshblock_advance.cpp:479-481`). If a floor changes the density or energy of an owned cell, it sets a mark (`src/eos/equation_of_state.cpp:346-348`, `:381-386`). Marks are reset only at the start of a step (`src/mesh/meshblock_advance.cpp:193`) and are a redo cause (`src/mesh/meshblock_redo.cpp:143-144`, `:165-166`).
+   - A density or pressure within 0.1 % of its floor at the end of the step is also a redo cause (`:122-129`).
+   - This needs `limiter: true`, which the deck sets. Ghost cells are not covered.
 4. Neighbouring blocks use identical fluxes and theta on their shared face.
 5. FP32 and FP64 round to nearest.
 6. D <= 1 with the key on in FP64, and D <= 1/2 in all FP32.
@@ -421,7 +432,7 @@ All flux sums use the same normalization, dt / (V b rho_in), and are maxima over
 
 **How X is read.** The model does not store the flux before limiting. The driver runs a one-block copy of the deck beside the scored mesh and calls the copy's tracer transport again on each stage's input with dt = 0. With a zero dt nothing drains, so both limiters have factor 1 (`src/hydro/flux_positivity.cpp:71-79`). **`X` and `C_s_before` are valid only if** `face_flux.through_step.<N>` shows `shadow_equal` and `replay_exact` equal to `stages`. If not, the run is not scored. `C` and `C_s_after` come from the scored mesh and do not depend on the copy.
 
-**Evidence that the bound limiter acts:** the control run with `--no-bound`. Its `excess` must break the A(N) limit that the bounded run has to keep (section 13). `limiter_hits` is not evidence, because both limiters add to it (`src/scalar/scalar.cpp:210`, `:230`).
+**Evidence that the bound limiter acts:** the control run with `--no-bound`. Its `excess` must be above the A(N) of the bounded run (control rule in section 13). `limiter_hits` is not evidence, because both limiters add to it (`src/scalar/scalar.cpp:210`, `:230`).
 
 **Checked on CPU:** in the four bounded arms and the control, every v2 and v3 field is unchanged, and the copy and the replay are exact at all 300 stages. The condition is met in every arm: C + C_s is at most 0.070. In these runs the plain sum before limiting is slightly smaller than C_s through step 100 (0.03469 against 0.03471, bounded FP32-hydro arm), so the difference between the two also appears in the gate deck. **CUDA was not run;** the driver was read for device use only.
 
@@ -453,7 +464,7 @@ python gate3_limiter_examples.py --snapy TREE --arm keyon32 --device cuda --out 
 6. Section 7: the per-step limit, and **whether it becomes pass/fail**.
 7. Section 8: the CUDA comparison, which was read and not run.
 
-## 13. Formula to score against, if accepted
+## 13. Formula and rules to score against
 
 For FP32 hydro with FP64 tracers in two dimensions (d = 2):
 
@@ -461,11 +472,32 @@ For FP32 hydro with FP64 tracers in two dimensions (d = 2):
     S    = (1 + 2D) u32 + 4 u64
     A(N) = R (S + N K)
 
-The gate passes if all of these hold:
+**Before scoring.** A run is scored only if all of these hold:
 
-- C + C_s <= 1 - 4096 eps_t, with eps_t = 2^-52 and C_s after both limiters, and `X` is valid (section 11). Otherwise the run is not scored.
-- At every stage through step N, every owned cell has `s <= b*rho*(1 + A(N))`.
-- The `--no-bound` control breaks `s <= b*rho*(1 + A(N))`. This shows that the deck needs the bound limiter and that the limiter acts in the bounded run. (Proposed criterion; not evaluated here.)
-- **Proposed:** E_n <= S + K + 2 u64 in every step through N.
+- C + C_s <= 1 - 4096 eps_t, with eps_t = 2^-52 and C_s after both limiters.
+- X is valid (section 11): `shadow_equal` and `replay_exact` equal `stages`, and **`shadow_equal_at_start` is true**.
+- No step was redone. Record whether the density floor acted; a completed run shows that it did not (section 9, item 3).
 
-Score N = 1 and N = 100 separately, each with C, X, C_s, D and R taken through that step.
+For information only: the margin of C + C_s below 0.99.
+
+**Pass or fail**, at N = 1 and N = 100 separately, each with C, X, C_s, D and R taken through that step:
+
+1. *Upper bound:* at every stage through step N, every owned cell has `s <= b*rho*(1 + A(N))`.
+2. *Per step:* E_n <= S + K + 2 u64 in every step through N.
+
+**Control rule, agreed by both seats and the author.** Every scored arm has its own `--no-bound` control, with the same arm, the same device and the same N. The control's `excess` is compared with A(N) **of the bounded run**.
+
+- If the control is above A(N), the upper-bound check at that N can tell a working bound limiter from none, and it is scored.
+- If the control is not above A(N), the upper-bound check at that N is **NOT SCORED**. It is not a failure, and not a pass either.
+- The per-step check does not depend on the control.
+
+Control commands, one per arm (from this directory, `TREE` as in section 11):
+
+```bash
+python gates_419_v4.py --snapy TREE --arm keyon32     --device cuda --fixture bound --no-bound --out out/v4_bound_control_keyon32.json
+python gates_419_v4.py --snapy TREE --arm keyon32tr32 --device cuda --fixture bound --no-bound --out out/v4_bound_control_keyon32tr32.json
+python gates_419_v4.py --snapy TREE --arm keyon64     --device cuda --fixture bound --no-bound --out out/v4_bound_control_keyon64.json
+python gates_419_v4.py --snapy TREE --arm keyoff64    --device cuda --fixture bound --no-bound --out out/v4_bound_control_keyoff64.json
+```
+
+For the FP32-tracer arm, eps_t is 2^-23. S and K of the other arms are in the result table.
