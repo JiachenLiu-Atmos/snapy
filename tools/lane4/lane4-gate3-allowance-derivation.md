@@ -2,7 +2,13 @@
 
 **Revision for checking by the seats. Nothing is scored here.**
 
-**What this revision changes.** The earlier version assumed |r_face| <= 2b. That is false in general (section 9). The tracer flux before limiting is now a measured quantity, `C_s`, which includes the x2/x3 covariance term. S and the FP32 part of the main formula are unchanged.
+**What this revision changes.** It takes in Xinyue's independent check, item by item, after verifying each one:
+
+- A(N) is now R (S + N K): R also multiplies S (section 4).
+- |r_face| <= 2b is no longer used. It is false in general (section 10). The tracer flux before limiting is a measured quantity, `C_s`, which includes the x2/x3 covariance term.
+- Each run must show C + C_s <= 1 - 4096 eps_t (section 6).
+- The `--no-bound` control shows that the bound limiter acts.
+- A limit on the excess gained in a single step is proposed (section 7).
 
 **Disclosure.** Earlier excesses were known when the first version was written. No constant is fitted to them: each one is a count of roundings in the code. The allowance is not evaluated on any deck here and not compared with any measurement.
 
@@ -12,7 +18,7 @@ Code: chengcli/snapy at `6f3a89f136ff49fcbdbc0216d45adf1d74f04b3b`. All `file:li
 
 Score each owned cell after every RK stage of steps 1..N, in FP64:
 
-    s_i <= b * rho_i * (1 + A(N)),      A(N) = S + N * R * K
+    s_i <= b * rho_i * (1 + A(N)),      A(N) = R * (S + N * K)
 
 | setting | S | K |
 |---|---|---|
@@ -49,15 +55,21 @@ Both are taken for each owned cell in each RK stage, then the largest value over
 
 ### How A depends on N
 
-- As a formula, A = S + N R K is linear in N.
-- C, C_s, D and R are maxima through step N, so they can grow with N. A(100) can therefore be more than S + 100 R K with the values of step 1.
+- As a formula, A = R (S + N K) is linear in N.
+- C, C_s, D and R are maxima through step N, so they can grow with N. A(100) can therefore be more than R (S + 100 K) with the values of step 1.
 - S has no explicit N. In the FP32-hydro, FP64-tracer setting it contains D, so it can also grow with N. In the other three settings S is a constant, valid for D <= 1 (key on, FP64) and D <= 1/2 (all FP32).
 
 ### How the gate uses A
 
-- **A(N) decides pass or fail.**
-- excess / A(N) and the growth of the excess from step 1 to step 100 are recorded as **information only**.
-- **Limit of the gate:** A is a worst case and can be much larger than the actual rounding. A real defect smaller than A would pass. At 100 steps a relative defect of about 1e-6 could go unnoticed (raised by Sihe). Illustration, not a deck: N = 100, d = 2, C = 0.3, D = 0, R = 1 gives A of about 2.6e-5.
+- **A(N) decides pass or fail** at N = 1 and N = 100.
+- **Proposed as a second pass/fail check, until both seats agree:** the per-step limit of section 7.
+- excess / A(N), the growth of the excess from step 1 to step 100, and the excess at the end of every step are recorded as **information only**.
+
+**Known limits of the gate:**
+
+- A is a worst case and can be much larger than the actual rounding. A real defect smaller than A would pass (raised by Sihe).
+- **A(N) alone can pass a single bad event at N = 100**, because it allows 100 steps' worth of rounding at once (raised by Xinyue). Illustration, not a deck: d = 2, C = C_s = 0.3, D = 0, R = 1 gives A(100) of about 2.6e-5, so one event of 2e-5 would pass. The per-step limit for the same numbers is about 3.2e-7.
+- With the per-step limit, a steady error smaller than K per step still passes. That is why the excess at every step is recorded.
 
 **Short reason for the form of A.** The bound limiter keeps `b*rho - s >= 0` in exact arithmetic. Its safety margin is a fraction of `b*rho - s`, so it vanishes as a cell reaches the bound, while the rounding errors are fractions of `b*rho` and do not. Each stage can therefore add a few roundings. Nothing pulls the excess back, so in the worst case it grows linearly with the number of steps.
 
@@ -69,7 +81,7 @@ Both are taken for each owned cell in each RK stage, then the largest value over
 
 | setting | covered? |
 |---|---|
-| uniform Cartesian, interior faces | yes, under the condition and the assumptions in section 8 |
+| uniform Cartesian, interior faces | yes, under the condition and the assumptions in section 9 |
 | uniform Cartesian, block boundaries | yes, if both blocks use identical fluxes and theta on the shared face (assumption 4) |
 | 3-D uniform Cartesian | the counts include d = 3, but no gate deck runs it |
 | stretched x1 grids | no |
@@ -85,7 +97,8 @@ On cubed-sphere seams the ghost cells are interpolated, the two sides of a face 
 |---|---|---|---|
 | seed | s0 = rho r, then rho' = rho - rho_ref, then stored | `src/mesh/meshblock.cpp:530`, `:533-538`; `src/hydro/hydro.cpp:799-806` | formed in FP64, rho' stored in h, s in t |
 | density | rho = rho' + rho_ref | `src/hydro/hydro.hpp:333-335`; `src/hydro/hydro.cpp:774-788`; `src/scalar/scalar.cpp:105` | sum in h, with the reference cast to h under the FP32 key; then cast to t |
-| tracer flux before limiting | F_s = r_face F, plus the covariance term in x2, x3 | `src/scalar/scalar.cpp:119-125`, `:141`, `:174-191` | stored in t; common to all later steps, so its own rounding does not matter |
+| tracer flux before limiting | F_s = r_face F | `src/scalar/scalar.cpp:119-125`, `:141`, `:181-190` | r_face and the product in h, stored in t; common to all later steps, so its own rounding does not matter |
+| covariance term, x2 and x3 | added to F_s before it is stored; on by default | `src/scalar/scalar.cpp:174-191`; `src/hydro/hydro_forward.cpp:287-350` | h; part of F_s, so the same holds |
 | complement flux | g = b F_dry - F_s | `src/scalar/scalar.cpp:207` | b F_dry in h (b itself is rounded to FP32 when h is FP32); difference in t |
 | available | b rho - s | `src/scalar/scalar.cpp:209` | t |
 | limiter | theta = min(1, (1 - 4096 eps_t) V (b rho - s)+ / drain) | `src/hydro/flux_positivity.cpp:43-80` | t |
@@ -193,7 +206,9 @@ The result table rounds these up. An earlier message gave 8.83 for 53/6 = 8.8333
 
 The error after stage 1 or stage 2 is no larger than K, term by term, in every setting. So A(N) also covers the inner stages of step N.
 
-**R** converts an error made when the cell was denser to the cell's present density.
+**R** converts an error made when the cell was denser to the cell's present density. It applies to S as well as to K (section 4).
+
+The counts are slightly generous. For example, products with 1/4 are exact, which would lower 31/6 to 5. No constant is tightened here.
 
 ### 3f. Check against the earlier version
 
@@ -209,7 +224,7 @@ The u32 part of the FP32-hydro, FP64-tracer setting contains no tracer flux, so 
 
 ## 4. The part that does not grow, S
 
-S = max(seeding error, limiter mismatch xi) + the check's own rounding. No tracer flux enters, so this section is unchanged.
+S = max(seeding error, limiter mismatch xi) + the check's own rounding. No tracer flux enters.
 
 | setting | seeding | xi | check | S |
 |---|---|---|---|---|
@@ -219,6 +234,12 @@ S = max(seeding error, limiter mismatch xi) + the check's own rounding. No trace
 | all FP32 | (2 + 2D) u32 | 3 u32 | 2 u64 | 3 u32 + 2 u64, for D <= 1/2 |
 
 With FP32 hydro the limiter sees rho rounded to FP32, while the check forms it in FP64. So the check can differ from the limiter by one u32 of `b*rho` even if everything else were exact. If the FP64 reference were used in the check instead, S would need one more u32.
+
+**Why R multiplies S.** An excess is an amount of s, not a fraction of it. Write E for the excess s - b rho of a cell in absolute units. From section 2, each step gives
+
+    E_out <= max(E_in, xi b rho_then) + K b rho_then        (E counted as 0 when s <= b rho)
+
+Nothing in the update lowers E when rho falls. So after N steps E is at most b rho_max (max(seeding, xi) + N K), where rho_max is the cell's largest density so far. Divided by the present b rho this is at most R (max(seeding, xi) + N K). If a cell starts with a relative excess e and its density halves, the relative excess becomes 2e. The check's own rounding does not need R, so R S is slightly generous.
 
 ## 5. Worst case or estimate
 
@@ -236,17 +257,41 @@ No statistical estimate, such as growth with the square root of N, is used.
 The donor limiter runs last (`src/scalar/scalar.cpp:221-232`). When it cuts a cell's outgoing tracer, that cell keeps more tracer than the bound limiter assumed. In exact arithmetic, for a cell that is cut:
 
 1. The cut leaves the cell with 4096 eps_t of its own tracer (`src/hydro/flux_positivity.cpp:69-78`). This needs the plain theta. The relaxed one (`:161`, `:194`, `:220`) acts only where the dry air alone would drain the cell, which needs C of about 1 or more.
-2. Tracer flowing in adds at most C_s b rho.
+2. Tracer flowing in adds at most C_s b rho. Both limiters only shrink that inflow or move it towards b F_dry, so the value before limiting is safe here.
 3. The dry mass flowing out lowers b rho by at most C b rho.
 4. So s <= b rho after the stage if 4096 eps_t + C_s <= 1 - C.
 
 That is the condition. Because C_s >= C it also gives C <= 1/2, which confirms step 1. The earlier 3C <= 1 - 4096 eps_t is the case C_s = 2C.
 
+- **One C_s in both places.** K and the condition use the same C_s, taken before any limiter with max(|F_s|, b |F_dry|). It is never smaller than the sum after limiting: the bound limiter leaves the flux between F_s and b F_dry, and the donor factor lies between 0 and 1. This holds in exact arithmetic. In the stored numbers a limited face can exceed the maximum by about 2 units of rounding, which changes C_s only in its seventh digit in FP32. The flux after both limiters would also be enough for the condition (Xinyue's form), but not for the counts in 3a.
 - The condition is **sufficient, not necessary**. A run that breaks it may still respect the bound.
 - **If it fails**, the argument no longer bounds s even in exact arithmetic, and A(N) does not apply. The run is then **not scored**: neither pass nor fail. A smaller dt lowers both C and C_s.
-- **Relation to the UNTESTED line above:** that line describes what might happen when the condition fails. No run has shown it, and this derivation does not show that it happens. The condition only keeps scored runs out of that range.
+- **Relation to the UNTESTED line above:** that line describes what might happen when the condition fails. An example with one cell shows that the gap is real in exact arithmetic (Xinyue; rechecked by hand). With b = rho = V = 1 and s = 0.5, take a dry inflow of 0.5 at r_face = 2b and a dry outflow of 0.6 at r_face = b. The bound limiter does not cut. The donor limiter cuts the outflow from 0.6 to 0.5, and the cell ends with s = 1.0 and rho = 0.9, 11 % above the bound. There C + C_s = 1.1 + 1.6 = 2.7, so the condition excludes it. This was not tried in a full run. The condition only keeps scored runs out of that range.
 
-## 7. CUDA compared with the counts above
+## 7. Proposed limit on one step
+
+**Status: proposed as pass/fail, until both seats agree.** It catches a single bad event that A(100) would let through (Xinyue's proposal).
+
+For step n, let e = max(s - b rho, 0) for each owned cell, with the working reference, in FP64:
+
+    E_n = max over cells of  (e at the end of step n - e at its start) / (b * rho_top)
+
+rho_top is the cell's largest density at the start of step n and after its three stages.
+
+    E_n <= S + K + 2 u64
+
+**Derivation.** The step relation in section 4 gives E_out - E_in <= (xi + K) b rho_top. No R is needed, because every error of the step is made at a density of at most rho_top. The seeding error does not enter either: it is already in the excess at the start of the step. The two evaluations of e add the check's rounding twice. So the count is xi + K + 2 (check):
+
+| setting | xi + 2 (check) | S + 2 u64 |
+|---|---|---|
+| key off, FP64 | 1 u64 + 2 u64 = 3 u64 | 4 u64 |
+| key on, FP64 | 2 u64 + 4 u64 = 6 u64 | 6 u64 |
+| FP32 hydro, FP64 tracers | u32 + 5 u64 | (1 + 2D) u32 + 6 u64 |
+| all FP32 | 3 u32 + 4 u64 | 3 u32 + 4 u64 |
+
+The proposed limit is therefore right: never smaller than the count, and equal to it in two settings. It needs the same condition on C + C_s. Use the C, C_s and D of the row N it is reported with.
+
+## 8. CUDA compared with the counts above
 
 **Read, not run.** No difference changes a constant.
 
@@ -266,7 +311,7 @@ That is the condition. Because C_s >= C it also gives C <= 1/2, which confirms s
 - Assumed, not checked in this repository: PyTorch's CUDA operations round each element once, as its CPU operations do.
 - If the fused kernels' guards fail, the code falls back to the CPU column's operations (`meshblock_advance.cpp:442-470`; `coordinate.cpp:739-748`).
 
-## 8. Assumptions
+## 9. Assumptions
 
 1. Explicit rk3 on a uniform Cartesian grid. No implicit solve, acoustic filter, embedded boundary, sedimentation or tracer source.
 2. **Condition, to be shown for each run:** C + C_s <= 1 - 4096 eps_t.
@@ -277,11 +322,15 @@ That is the condition. Because C_s >= C it also gives C <= 1/2, which confirms s
 
 There is no assumption on r_face.
 
-## 9. Why |r_face| <= 2b was dropped
+## 10. Why |r_face| <= 2b was dropped
 
 The code reconstructs s and rho separately, clamps both at zero and divides them (`src/scalar/scalar.cpp:119-125`; `src/recon/reconstruct.cpp:238-247`). Nothing limits the quotient from above.
 
+**When it fails.** For weno5 the search passes 2b once the density varies by about a factor of 2 inside one stencil; wenoz does so from about 1.8. With the covariance term it can fail at any density contrast, where F_dry is close to zero.
+
 **Counterexample (weno5).** Cell values r/b = 0, 0, 1, 1, 1 with rho = 3, 2.25, 1, 3, 1 give r_face = 3.58 b. One full solver stage on CPU gave the same ratio.
+
+**Second example, by hand (plm, from Xinyue).** rho = 1, 0.1, 0.01 with r/b = 0, 1, 1: the tracer has a local maximum, so its face value is 0.1 b, while the density's is 0.0182. The ratio is 5.5 b.
 
 **Largest r_face / b found**, by the largest density ratio inside one stencil. From a numerical search on a uniform grid with cell ratios in [0, b]. **These are lower bounds on the true maximum.**
 
@@ -297,52 +346,71 @@ The code reconstructs s and rho separately, clamps both at zero and divides them
 
 **Covariance shear case.** `flux-covariance` is on by default (`src/options/hydro.yaml:40-43`). It adds a tracer flux on x2 and x3 faces (`src/scalar/scalar.cpp:174-191`; `src/hydro/hydro_forward.cpp:287-350`) that does not vanish with F_dry. With u2 close to zero at a level where the tracer changes with height, one solver stage gave |F_s| / (b |F_dry|) = 5.17 with the term on and 1.00 with it off. No fixed multiple of |F_dry| bounds such a flux. C_s does, because it sums the actual flux.
 
-## 10. What the driver must record
+## 11. What the driver records
 
-For steps N = 1 and N = 100, through that step. "Exists" refers to `gates_419_v2.py` in this directory at the parent of this commit.
+`gates_419_v4.py` records everything the formulas need, at N = 1 and N = 100 through that step. It prints raw numbers and no gate 3 result. All fields of `gates_419_v2.py` and `gates_419_v3.py` are kept.
 
-| field | definition | status |
-|---|---|---|
-| D | max over owned cells of \|rho'\| / rho, at the start and after every stage | exists: `gate3_inputs.through_step.<N>.D` |
-| R | max over cells of (max rho) / (min rho), same times | exists: `.R` |
-| C | as defined above | exists: `.C` |
-| **C_s** | as defined above, **before any limiter** | **missing.** The recorded `.Cs` is not usable: it is taken after both limiters and has no maximum with b \|F_dry\| |
-| **condition** | C + C_s, the limit 1 - 4096 eps_t, and true or false | **missing** |
-| **A(N)** | from the result table, with S and K given separately | **missing** |
-| excess | max over cells and stages of s / (b rho) - 1, working reference | exists: `.max_s_over_B_minus_1_working_ref` |
-| **excess / A(N)**, growth from 1 to 100 | information only | **missing** |
-| limiter acted | the bound limiter cut at least one cell | partly: `limiter_hits` counts both limiters together (`src/scalar/scalar.cpp:210`, `:230`) |
-| redo | no step redone | exists: the driver stops on a redo |
+Under `gate3_record.through_step.<N>`:
 
-**How to take C_s without changing `src/`.** `scalar.F1` and `scalar.F2` hold the flux after both limiters. The flux before them can be read from a second, unscored mesh:
+| field | meaning |
+|---|---|
+| `C` | C |
+| `C_s_pre` | **C_s, the one used in K and in the condition** |
+| `C_s_post` | the sum of A \|F_s\| after both limiters, for information |
+| `C_s_post_with_max` | the same with max(\|F_s\|, b \|F_dry\|), for information |
+| `C_plus_C_s_pre` | C + C_s, the left side of the condition |
+| `C_plus_C_s_pre_cell` | the largest C + C_s of a single cell and stage, for information |
+| `one_minus_4096_eps_t` | the right side of the condition |
+| `D`, `R` | D and R |
+| `r_face_max_over_b` | largest face ratio, recomputed with the model's own reconstruction |
+| `Fpre_minus_2b_Fdry_max` | largest \|F_s\| - 2b \|F_dry\| on a face, divided by b times the stage's largest \|F_dry\|; 0 or less means no face passes 2b |
+| `limited_over_pre_face_max` | largest limited flux over max(\|F_s\|, b \|F_dry\|) on a face |
+| `excess` | max over cells and stages of s / (b rho) - 1 |
+| `E_max`, `E_max_step` | largest E_n through step N, and its step |
 
-1. Build a probe mesh from the same deck without `scalar.upper-bound`.
-2. Before each stage of the scored run, copy `hydro_u`, `hydro_w`, `scalar_s` and `scalar_r` into the probe's state.
-3. Advance the probe by one stage with stage index 0 and **dt = 0**. A zero dt makes the donor limiter's drain zero, so its theta is exactly 1 (`src/hydro/flux_positivity.cpp:71-79`). A small nonzero dt is not enough: cells without tracer are still cut.
-4. Read F_s from the probe's `scalar.F1`, `scalar.F2` and F_dry from its `hydro.K_mass_dry_limited_1`, `_2`. Form C_s with the scored run's dt and rho_in, in FP64.
-5. Record two checks: the probe's `scalar.positivity_hits` does not change, and its dry flux equals the scored run's bitwise on the faces of owned cells. If either fails, C_s is not valid.
+Under `gate3_record`: `E_n` for every step, and `excess_at_step_end` for every step.
 
-Checked on CPU for FP32 hydro with FP64 tracers, on the `bound` and `jump` fixtures for three steps, with the covariance on and off: both checks held in every stage. With the covariance off, the x1 and x2 fluxes also equalled an independent r_face F_dry. **Not tested:** CUDA, graph capture, the other three settings, and longer runs.
+**How C_s is read.** The model does not store the flux before limiting. The driver runs a one-block copy of the deck beside the scored mesh and calls the copy's tracer transport again on each stage's input with dt = 0. With a zero dt nothing drains, so both limiters have factor 1 (`src/hydro/flux_positivity.cpp:71-79`). **`C_s_pre` is valid only if** `face_flux.through_step.<N>` shows `shadow_equal` and `replay_exact` equal to `stages`. If not, the run is not scored.
 
-## 11. What the seats should check
+**Evidence that the bound limiter acts:** the control run with `--no-bound`. Its `excess` must break the A(N) limit that the bounded run has to keep (section 13). `limiter_hits` is not evidence, because both limiters add to it (`src/scalar/scalar.cpp:210`, `:230`).
+
+**Checked on CPU:** in the four bounded arms and the control, every v2 and v3 field is unchanged, and the copy and the replay are exact at all 300 stages. C + C_s stays at or below 0.071 in every arm. **CUDA was not run;** the driver was read for device use only.
+
+### Commands for the CUDA rerun
+
+These replace group C in the gate 2 note. `TREE` is a source checkout of `6f3a89f136ff49fcbdbc0216d45adf1d74f04b3b`; it is used only for `tests/test_reference_column.yaml`. The imported `snapy` must be a CUDA build of the same commit. Run from this directory.
+
+```bash
+mkdir -p out
+for arm in keyon32 keyon32tr32 keyon64 keyoff64; do
+  python gates_419_v4.py --snapy TREE --arm $arm --device cuda --fixture bound --out out/v4_bound_$arm.json
+done
+python gates_419_v4.py --snapy TREE --arm keyon32 --device cuda --fixture bound --no-bound --out out/v4_bound_control.json
+```
+
+## 12. What the seats should check
 
 1. Section 1: is any operation on s, rho or the bound missing, or in another precision?
-2. Section 2: an excess is not removed, and xi enters once.
+2. Sections 2 and 4: an excess is not removed, xi enters once, and R multiplies S.
 3. Section 3: the three flux sums, the counts in 3a and 3b, and the rk3 sum in 3e.
-4. The definitions of C and C_s, in particular the maximum with b |F_dry|, rho_in and the full dt.
+4. The single definition of C_s, used in K and in the condition.
 5. Section 6: the condition, and that a run which breaks it is not scored.
-6. Section 7: the CUDA comparison, which was read and not run.
+6. Section 7: the per-step limit, and **whether it becomes pass/fail**.
+7. Section 8: the CUDA comparison, which was read and not run.
 
-## 12. Formula to score against, if accepted
+## 13. Formula to score against, if accepted
 
 For FP32 hydro with FP64 tracers in two dimensions (d = 2):
 
-    A(N) = (1 + 2D) u32 + 4 u64 + N R { [3.67 D + 14.5 C] u32 + [5.17 + 3 C + 10.84 C_s] u64 }
+    K    = [3.67 D + 14.5 C] u32 + [5.17 + 3 C + 10.84 C_s] u64
+    S    = (1 + 2D) u32 + 4 u64
+    A(N) = R (S + N K)
 
 The gate passes if all of these hold:
 
-- C + C_s <= 1 - 4096 eps_t, with eps_t = 2^-52. Otherwise the run is not scored.
+- C + C_s <= 1 - 4096 eps_t, with eps_t = 2^-52, and `C_s_pre` is valid (section 11). Otherwise the run is not scored.
 - At every stage through step N, every owned cell has `s <= b*rho*(1 + A(N))`.
-- The bound limiter acted.
+- The `--no-bound` control breaks `s <= b*rho*(1 + A(N))`. This shows that the deck needs the bound limiter and that the limiter acts in the bounded run. (Proposed criterion; not evaluated here.)
+- **Proposed:** E_n <= S + K + 2 u64 in every step through N.
 
 Score N = 1 and N = 100 separately, each with C, C_s, D and R taken through that step.
