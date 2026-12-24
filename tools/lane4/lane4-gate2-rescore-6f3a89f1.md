@@ -1,6 +1,6 @@
 # Gate 2 under the settled rule, at `6f3a89f136ff49fcbdbc0216d45adf1d74f04b3b`
 
-**Result: gate 2 passes on every deck.** For the default setting (FP32 hydro, FP64 tracers) the smallest margin is 40x on the moist deck and 42x on the dry deck. CPU only; CUDA is not run.
+**Result: gate 2 passes on every deck.** For the default setting (FP32 hydro, FP64 tracers) the smallest margin is 40x on the moist deck and 42x on the dry deck. These are the CPU values. **CUDA passes too:** its smallest margin for this setting is 45x (dry deck, 100 steps). See "CUDA results".
 
 **The 10x growth check is withdrawn and stays withdrawn.** The request listed drift(100) <= 10 x drift(1), but the settled note had withdrawn it. Xi Zhang confirmed on 2026-12-24 (Slack ts 1798147387.371829) that it stays withdrawn. The ratios are recorded without a pass or fail: 6.5 (moist), 21.5 (dry) and 11.9 (two-block).
 
@@ -61,6 +61,103 @@ Recorded only:
 | moist | key off, FP64 | 4.4e-16 / 3.9e-15 | 7.11e-15 / 7.11e-14 | 16x / 18x | PASS |
 | dry | key off, FP64 | 4.4e-16 / 4.9e-15 | 7.11e-15 / 7.11e-14 | 16x / 15x | PASS |
 
+## CUDA results
+
+**Gates 1 and 2 and the lower bound s >= 0 pass on CUDA on every deck and setting run.** For the default setting the smallest gate 2 margin is 45x (dry deck, 100 steps). This agrees with the result Sihe posted on 2026-12-24 (Slack ts 1798147859.433319).
+
+**The upper bound s <= b rho (gate 3) is NOT SCORED**, on CPU or CUDA.
+
+**Data.** Runs by Sihe, one L40S card: cshsgy/snapy, commit `06d1feb793eb451075d1c4a509fb4eb3d97c7609`, [`figs/lane4/pr479/gates-cuda-6f3a89f1/`](https://github.com/cshsgy/snapy/tree/06d1feb793eb451075d1c4a509fb4eb3d97c7609/figs/lane4/pr479/gates-cuda-6f3a89f1). All 28 files listed in its `SHA256SUMS.txt` match.
+
+| item | value | where it is recorded |
+|---|---|---|
+| snapy | CUDA build of `6f3a89f136ff49fcbdbc0216d45adf1d74f04b3b` | README; the JSONs give only the package folder name |
+| driver | `8a34f9e7fb7344095f9a1b9ae2ce04897662cd66` | README |
+| kintera | 2.7.8 | the seven `gates_419_v2.py` JSONs |
+| card | one L40S | README |
+| PyTorch and pyharp versions | **not recorded** | - |
+
+**How the tables were made.** Drift, D, inventory and min s are read from the JSONs. Limits and margins are recomputed from them with the rule above, and equal the limits the drivers wrote. The CPU columns come from the same two drivers and commands at `8a34f9e7`, on the build described at the top. The decks (`deck_sha256`, moist and dry) and D are identical on CPU and CUDA.
+
+The JSON fields `drift_pass` and `all_pass` are `false` for the default setting. They use the original #419 drift limit, which the settled rule replaced for this setting, and are not used here.
+
+### Gate 2, uniform-tracer drift
+
+Files: `moist_*.json`, `dry_*.json`, `inv_p10.json`, `inv_m10.json`.
+
+| deck | setting | N | CUDA drift | D | limit | CUDA margin | CPU drift | CPU margin | CUDA - CPU | result |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| moist | FP32 hydro, FP64 tracers | 1 | 3.803e-10 | 1.386e-2 | 5.286e-8 | **139x** | 1.313e-9 | 40x | -9.3e-10 | PASS |
+| moist | FP32 hydro, FP64 tracers | 100 | 9.980e-9 | 1.386e-2 | 5.286e-7 | **53x** | 8.490e-9 | 62x | +1.5e-9 | PASS |
+| dry | FP32 hydro, FP64 tracers | 1 | 4.359e-10 | 1.240e-2 | 4.731e-8 | **109x** | 5.223e-10 | 91x | -8.6e-11 | PASS |
+| dry | FP32 hydro, FP64 tracers | 100 | 1.049e-8 | 1.240e-2 | 4.731e-7 | **45x** | 1.124e-8 | 42x | -7.5e-10 | PASS |
+| block boundary, +10 m/s | FP32 hydro, FP64 tracers | 1 | 4.043e-10 | 1.240e-2 | 4.731e-8 | **117x** | 5.183e-10 | 91x | -1.1e-10 | PASS |
+| block boundary, +10 m/s | FP32 hydro, FP64 tracers | 100 | 8.076e-9 | 1.240e-2 | 4.731e-7 | **59x** | 6.183e-9 | 77x | +1.9e-9 | PASS |
+| block boundary, -10 m/s | FP32 hydro, FP64 tracers | 1 | 4.043e-10 | 1.240e-2 | 4.731e-8 | **117x** | 5.183e-10 | 91x | -1.1e-10 | PASS |
+| block boundary, -10 m/s | FP32 hydro, FP64 tracers | 100 | 8.076e-9 | 1.240e-2 | 4.731e-7 | **59x** | 6.183e-9 | 77x | +1.9e-9 | PASS |
+| moist | FP32 tracers | 1 | 6.048e-8 | - | 3.815e-6 | **63x** | 9.806e-8 | 39x | -3.8e-8 | PASS |
+| moist | FP32 tracers | 100 | 8.599e-7 | - | 3.815e-5 | **44x** | 1.172e-6 | 33x | -3.1e-7 | PASS |
+| dry | FP32 tracers | 1 | 8.062e-8 | - | 3.815e-6 | **47x** | 1.197e-7 | 32x | -3.9e-8 | PASS |
+| dry | FP32 tracers | 100 | 7.258e-7 | - | 3.815e-5 | **53x** | 1.238e-6 | 31x | -5.1e-7 | PASS |
+| moist | key off, FP64 | 1 | 4.441e-16 | - | 7.105e-15 | **16x** | 4.441e-16 | 16x | 0 | PASS |
+| moist | key off, FP64 | 100 | 4.330e-15 | - | 7.105e-14 | **16x** | 3.886e-15 | 18x | +4.4e-16 | PASS |
+| dry | key off, FP64 | 1 | 4.441e-16 | - | 7.105e-15 | **16x** | 4.441e-16 | 16x | 0 | PASS |
+| dry | key off, FP64 | 100 | 5.107e-15 | - | 7.105e-14 | **14x** | 4.885e-15 | 15x | +2.2e-16 | PASS |
+
+- The largest CPU/CUDA ratio is 3.5, on the moist deck at N = 1, where CPU is the larger. Both are far below the limit.
+- The block-boundary rows are supplementary, as on CPU.
+
+Recorded only, without a pass or fail (the 10x growth check is withdrawn):
+
+| deck | setting | CUDA drift(100) / drift(1) | CPU |
+|---|---|---:|---:|
+| moist | FP32 hydro, FP64 tracers | 26.2 | 6.5 |
+| dry | FP32 hydro, FP64 tracers | 24.1 | 21.5 |
+| block boundary, +10 m/s | FP32 hydro, FP64 tracers | 20.0 | 11.9 |
+| block boundary, -10 m/s | FP32 hydro, FP64 tracers | 20.0 | 11.9 |
+| moist | FP32 tracers | 14.2 | 12.0 |
+| dry | FP32 tracers | 9.0 | 10.3 |
+| moist | key off, FP64 | 9.8 | 8.8 |
+| dry | key off, FP64 | 11.5 | 11.0 |
+
+### Gate 1, inventory
+
+Largest |I(N) - I(0)| / I(0) of the two tracers. Limit: 16 u at N = 1 and 160 u at N = 100, with u of the tracer dtype.
+
+| deck | setting | N | CUDA | limit | CUDA margin | CPU | CUDA - CPU | result |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| moist | FP32 hydro, FP64 tracers | 1 | 2.0e-16 | 1.78e-15 | 9x | 0 | +2.0e-16 | PASS |
+| moist | FP32 hydro, FP64 tracers | 100 | 3.3e-16 | 1.78e-14 | 54x | 2.0e-16 | +1.3e-16 | PASS |
+| dry | FP32 hydro, FP64 tracers | 1 | 0 | 1.78e-15 | - | 1.6e-16 | -1.6e-16 | PASS |
+| dry | FP32 hydro, FP64 tracers | 100 | 0 | 1.78e-14 | - | 4.9e-16 | -4.9e-16 | PASS |
+| block boundary, +10 m/s | FP32 hydro, FP64 tracers | 1 | 1.7e-16 | 1.78e-15 | 11x | 2.0e-16 | -3.4e-17 | PASS |
+| block boundary, +10 m/s | FP32 hydro, FP64 tracers | 100 | 1.7e-16 | 1.78e-14 | 105x | 4.1e-16 | -2.4e-16 | PASS |
+| block boundary, -10 m/s | FP32 hydro, FP64 tracers | 1 | 0 | 1.78e-15 | - | 2.0e-16 | -2.0e-16 | PASS |
+| block boundary, -10 m/s | FP32 hydro, FP64 tracers | 100 | 3.4e-16 | 1.78e-14 | 53x | 4.1e-16 | -6.8e-17 | PASS |
+| moist | FP32 tracers | 1 | 1.9e-8 | 9.54e-7 | 49x | 2.6e-8 | -6.8e-9 | PASS |
+| moist | FP32 tracers | 100 | 4.3e-7 | 9.54e-6 | 22x | 1.3e-7 | +3.0e-7 | PASS |
+| dry | FP32 tracers | 1 | 6.3e-9 | 9.54e-7 | 153x | 1.4e-8 | -7.6e-9 | PASS |
+| dry | FP32 tracers | 100 | 4.9e-8 | 9.54e-6 | 195x | 3.2e-7 | -2.7e-7 | PASS |
+| moist | key off, FP64 | 1 | 0 | 1.78e-15 | - | 1.7e-16 | -1.7e-16 | PASS |
+| moist | key off, FP64 | 100 | 6.1e-16 | 1.78e-14 | 29x | 2.0e-16 | +4.1e-16 | PASS |
+| dry | key off, FP64 | 1 | 0 | 1.78e-15 | - | 1.6e-16 | -1.6e-16 | PASS |
+| dry | key off, FP64 | 100 | 4.9e-16 | 1.78e-14 | 36x | 4.9e-16 | 0 | PASS |
+
+A dash means that the change is exactly 0. The five bound-deck runs also keep the inventory within these limits.
+
+### Lower bound, s >= 0
+
+Checked after every RK stage of 100 steps. In all 13 CUDA runs the smallest s is exactly 0 and there are 0 negative cells. The CPU runs give the same. **PASS.**
+
+### Upper bound on the bound deck: not scored
+
+`bound_keyon32.json`, `bound_keyon32tr32.json`, `bound_keyon64.json`, `bound_keyoff64.json` and `bound_control.json` were made with `gates_419_v2.py`. They do not contain the flux sum X or the per-step excess that the gate 3 derivation needs. Scoring waits for two things:
+
+1. Both seats accept the [derivation](lane4-gate3-allowance-derivation.md), as it stands at `41775a9735c1e00b6b978191acb1877ac51a1593`.
+2. The bound deck is rerun on CUDA with `gates_419_v4.py`.
+
+No excess from these files is quoted or compared with the allowance here.
+
 ## CUDA driver check
 
 **`gates_419.py` (sha256 `ce8c4abd...`) was not enough.** It did not record D at step ends, the drift from each cell's own start against the FP64 density, or the inputs of the gate 3 allowance.
@@ -96,7 +193,7 @@ done
 python gates_419_v2.py --snapy TREE --arm keyon32 --device cuda --fixture bound --no-bound --out out/bound_control.json
 ```
 
-Group C can run now. Score it only after the seats accept the allowance.
+All 13 commands have been run (see "CUDA results"). For gate 3, group C is replaced by the `gates_419_v4.py` commands in the gate 3 note.
 
 | file | source | sha256 |
 |---|---|---|
@@ -107,4 +204,4 @@ No deck files are needed as input: both drivers build their decks from `TREE/tes
 
 ## Not run
 
-CUDA. The gate 3 upper bound is not scored here; its allowance is in the separate derivation.
+The bound deck on CUDA with `gates_419_v4.py`. The gate 3 upper bound is not scored here; its allowance is in the separate derivation. The key-on FP64 setting is not scored for gate 2 on CPU or CUDA, and the block-boundary deck was run on CUDA only in the default setting.
