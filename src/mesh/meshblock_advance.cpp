@@ -155,6 +155,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
 
   _state.adopt(vars);  // a rebound hydro_u/scalar_s is copied in
   if (_wall_batch) _wall_batch->begin_stage();
+  if (_scalar_wall_batch) _scalar_wall_batch->begin_stage();
   auto hydro_u = vars.at("hydro_u");
   auto scalar_s =
       vars.count("scalar_s") ? vars.at("scalar_s") : torch::Tensor();
@@ -166,6 +167,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
     // survive into the step
     freg.begin_step();
     if (_wall_batch) _wall_batch->clear();  // a rejected attempt's bookings
+    if (_scalar_wall_batch) _scalar_wall_batch->clear();
     auto splits = phydro->sources.splits();
     for (auto& s : splits) s->begin_split(hydro_u, dt, freg);
     if (!splits.empty()) {
@@ -392,8 +394,9 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   auto& fut_hydro_du = _stage_du;
   auto& fut_scalar_ds = _stage_ds;
 
-  // the stage's prescribed-wall rates, hydro and scalar, in one batch
+  // the stage's prescribed-wall rates, one batch per register
   if (_wall_batch) _wall_batch->flush();
+  if (_scalar_wall_batch) _scalar_wall_batch->flush();
   // the stage total is final: S_d <- w1 S_d + w2 dt T_d
   freg.end_stage(dt);
 

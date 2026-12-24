@@ -758,7 +758,10 @@ no dtype conversion. #482 (R2-5) adds an exception: with the default
 `phase-precision: auto`, when the two species rows are a vapour and its
 own condensate, each stage combines those two rows in FP64 from the
 stored FP32 rows and casts them back (`MeshBlockImpl::rk_stage_pair_rows`).
-The FP64 reference masters stay, read through
+(Since #448 and #479 the all-FP32 statement holds for hydro and for
+`tracer-precision: float32`. By default the tracer state, flux register
+and bookings are FP64, and the FP32 face values are converted when they
+enter that register.) The FP64 reference masters stay, read through
 one-time cast caches. The lane 1 builder supplies the
 cell reference and face pressures. Under A2 it derives x1 face
 density or fallback face enthalpy only when a reader requires it.

@@ -228,10 +228,11 @@ void MeshBlockImpl::reset() {
   // before the executor's save list is taken
   phydro->flux_register().monitor().set_stage_count(
       static_cast<int>(pintg->stages.size()));
-  // V3 S4: one wall batch for the block's registers
+  // a wall batch per register, so that each batch holds one dtype
   _wall_batch = std::make_shared<WallBatch>();
   phydro->flux_register().set_wall_batch(_wall_batch);
-  pscalar->freg.set_wall_batch(_wall_batch);
+  _scalar_wall_batch = std::make_shared<WallBatch>();
+  pscalar->freg.set_wall_batch(_scalar_wall_batch);
   register_flux_storage();
 
   //// ------- (10) stage executor (StageExecutor::mode) ------- ////
@@ -622,6 +623,8 @@ void MeshBlockImpl::register_flux_storage() {
                             pscalar->freg.monitor().count_storage());
   if (_wall_batch && _wall_batch->storage().defined())
     _state.register_storage("wall_batch", _wall_batch->storage());
+  if (_scalar_wall_batch && _scalar_wall_batch->storage().defined())
+    _state.register_storage("scalar_wall_batch", _scalar_wall_batch->storage());
   // V3 C1: the implicit correction's step status, FP64-stage predicate and
   // meters, written in every stage with the solve
   if (phydro->picorr)

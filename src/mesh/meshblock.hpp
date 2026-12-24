@@ -450,6 +450,7 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! V3 S4: the stage's prescribed-wall bookings of the hydro and
   //! scalar registers, flushed once per stage in stage_combine
   std::shared_ptr<WallBatch> _wall_batch;
+  std::shared_ptr<WallBatch> _scalar_wall_batch;
 
   //! registers the flux register's tensors in _state (a moved one bumps
   //! the store generation)

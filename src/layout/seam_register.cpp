@@ -207,10 +207,11 @@ void reconcile_panel_seams(FluxRegister& reg, MeshBlockImpl const* pmb,
     rot.cart_to_face_rows_(momentum_rows(g), panel, grouped(op));
     auto ix = strip_index(s.side);
     auto& side = cache.sides[s.side];
-    // the register's booking dtype: wide, or the FP32 state's under the
-    // FP32 perturbation mode, whose other pushes into the shared wall batch
-    // are FP32. A second dtype re-lays the batch's buffer out at every push,
-    // its storage moves and every captured stage recaptures (lane 5)
+    // the register's booking dtype: wide, or the hydro flux's FP32 under the
+    // FP32 perturbation mode, as its other pushes into its wall batch (the
+    // tracers have a batch of their own). A second dtype re-lays a batch's
+    // buffer out at every push, its storage moves and every captured stage
+    // recaptures
     auto wide = reg.booking_dtype(g);
     // The batch reuses its weights by tensor identity. Refresh them when the
     // area operands, strip bounds, device or register row count change.

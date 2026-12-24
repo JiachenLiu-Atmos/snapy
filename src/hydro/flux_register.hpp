@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -89,10 +90,11 @@ class RegisterMonitor {
   void record_min(std::string const& name, torch::Tensor const& v);
   void flag_retry(std::string const& cause, torch::Tensor const& any);  // OR
 
-  //! R-4: the amounts, FP64 (FP32 on MPS), one (nrows,) per name, in
-  //! amount_names() order: "reconcile.x1", "reconcile.panel" and
-  //! "boundary.prescribed", all AmountKind::flux_correction, then R-5's
-  //! cell_amount names in the order of their first post
+  //! the amounts, FP64 (FP32 on MPS, and for the FP32 registers of the FP32
+  //! perturbation mode), one (nrows,) per name, in amount_names() order:
+  //! "reconcile.x1", "reconcile.panel" and "boundary.prescribed", all
+  //! AmountKind::flux_correction, then the cell_amount names in the order of
+  //! their first post
   void reset_amounts(int nrows);
   std::vector<std::string> const& amount_names() const { return _amount; }
   AmountKind kind(std::string const& name) const;
@@ -171,8 +173,8 @@ class RegisterMonitor {
   std::vector<double> _w1;     // per stage, recorded at end_stage
   std::vector<StepDt> _w2dt;   // per stage, recorded at end_stage
   void place_amounts(torch::Device device);
-  //! amounts in the wide dtype (default) or in float32 (the register books
-  //! in its own dtype under the FP32 perturbation mode)
+  //! amounts in the wide dtype (default, and FP64 tracers) or in float32 (the
+  //! FP32 registers of the FP32 perturbation mode)
   void set_wide(bool wide) { _wide = wide; }
   void grow_slots_(int nstage);
   void zero_attempt_();  // the device slots and pending masks, not the stages
@@ -180,8 +182,9 @@ class RegisterMonitor {
   friend class FluxRegister;
 };
 
-//! V3 S4: the prescribed-wall rates of one stage, hydro and scalar
-//! registers, x1 to x3, booked in one batch at the stage's end
+//! the prescribed-wall rates of one stage of a register (MeshBlock
+//! gives the hydro and the scalar register a batch each, so a batch holds one
+//! dtype), x1 to x3, booked in one batch at the stage's end
 //! (MeshBlock::stage_combine, before end_stage): the gathered wall planes
 //! sit in one fixed device buffer, one slot per register and direction;
 //! the flush is one product with the cached -area weights, one segment sum
@@ -195,11 +198,12 @@ class RegisterMonitor {
 class WallBatch {
  public:
   //! delta_flat: one register and direction's after - before over the faces
-  //! it wrote, [nvar, faces] flattened in the wide dtype, copied into their
-  //! slot; weights_flat: the face areas laid out the same way (the register's
-  //! own tensor: a rebuilt one is a new slot). The slot is registered at its
-  //! first push (eager, before any capture) and the batch books each of the
-  //! nvar rows' weighted sum at the flush
+  //! it wrote, [nvar, faces] flattened in the register's booking dtype (wide,
+  //! or FP32 for an FP32 register of the FP32 perturbation mode), copied into
+  //! their slot; weights_flat: the face areas laid out the same way (the
+  //! register's own tensor: a rebuilt one is a new slot). The slot is
+  //! registered at its first push (eager, before any capture) and the batch
+  //! books each of the nvar rows' weighted sum at the flush
   void push(torch::Tensor const& delta_flat, torch::Tensor const& weights_flat,
             RegisterMonitor* monitor, int amount_index, int64_t nvar);
   //! book every slot's rate and zero the buffer: always the same launches
@@ -243,13 +247,13 @@ class WallBatch {
 
 class FluxRegister {
  public:
-  //! the stage's wall batch, shared by the block's registers (MeshBlock)
+  //! the stage's wall batch, one per register of the block (MeshBlock)
   void set_wall_batch(std::shared_ptr<WallBatch> batch) {
     _wall_batch = std::move(batch);
   }
-  //! the dtype this register books amounts in for a tensor like t: wide,
-  //! or t's own under the FP32 perturbation mode (a pusher into the wall
-  //! batch uses it, so the batch keeps one buffer dtype)
+  //! the dtype this register books amounts in for a tensor like t: wide, or
+  //! t's own for an FP32 register of the FP32 perturbation mode (a pusher into
+  //! the wall batch uses it, so the batch keeps one buffer dtype)
   torch::Dtype booking_dtype(torch::Tensor const& t) const {
     return book_dtype(t);
   }
@@ -262,8 +266,10 @@ class FluxRegister {
   //! R-4: the same, with cells and active directions from coord's options
   //! and kFlux from policy; coord gives the face areas A_f that replace and
   //! apply_prescribed book with, and must outlive the register
+  //! kflux, when given, replaces the policy's kFlux (the FP64 tracer rows)
   void reset(CoordinateImpl const* coord, PrecisionPolicy const& policy,
-             int nvar, RegisterRequest const& req);
+             int nvar, RegisterRequest const& req,
+             std::optional<torch::Dtype> kflux = std::nullopt);
 
   //! a reader asks for S_d; it exists from the next begin_step()
   void request_step_field(int dim);
@@ -313,7 +319,8 @@ class FluxRegister {
   void replace(int dim, torch::Tensor const& faces, torch::Tensor const& peer,
                SeamRule rule);
   //! Copy the owner's mapped total and kept rows onto a single panel edge.
-  //! weights holds one wide face area per total element, in strip order.
+  //! weights holds one face area per total element, in the booking dtype and
+  //! in strip order.
   void replace_panel_strip(int dim,
                            at::ArrayRef<at::indexing::TensorIndex> strip,
                            torch::Tensor const& peer,
@@ -402,12 +409,12 @@ class FluxRegister {
   //! the wall planes as an index tensor on the total's device (built at the
   //! first apply after set_prescribed_walls, so a stage launches no setup)
   std::array<torch::Tensor, 3> _pidx;
-  //! the face areas as overwrite_'s weights, wide dtype on the total's
-  //! device, laid out like the written faces and flattened: the wall planes'
-  //! and the whole field's, each built once
+  //! the face areas as overwrite_'s weights, in the booking dtype on the
+  //! total's device, laid out like the written faces and flattened: the wall
+  //! planes' and the whole field's, each built once
   std::array<torch::Tensor, 3> _pwtflat, _oarea;
-  //! the booking dtype: wide, or the register's own under the FP32
-  //! perturbation mode (lane 2: no conversion inside a stage)
+  //! the booking dtype: wide (FP64 tracers included), or FP32 for the FP32
+  //! registers of the FP32 perturbation mode (no conversion inside a stage)
   bool _book_wide = true;
   torch::Dtype book_dtype(torch::Tensor const& t) const;
   std::shared_ptr<WallBatch> _wall_batch;

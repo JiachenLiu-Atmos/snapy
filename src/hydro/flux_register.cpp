@@ -463,14 +463,18 @@ void FluxRegister::reset(int nvar, std::array<int64_t, 3> const& cells,
 
 void FluxRegister::reset(CoordinateImpl const* coord,
                          PrecisionPolicy const& policy, int nvar,
-                         RegisterRequest const& req) {
+                         RegisterRequest const& req,
+                         std::optional<torch::Dtype> kflux) {
   TORCH_CHECK(coord, "[FluxRegister] reset needs a coordinate");
   auto const& co = coord->options;
   int64_t nc1 = co->nc1(), nc2 = co->nc2(), nc3 = co->nc3();
   reset(nvar, {nc3, nc2, nc1}, {nc1 > 1, nc2 > 1, nc3 > 1},
-        policy.storage(Quantity::kFlux), req);
+        kflux.value_or(policy.storage(Quantity::kFlux)), req);
   _coord = coord;
-  _book_wide = !policy.fp32_perturbation();
+  // a register held wider than the fluxes of the FP32 perturbation mode (the
+  // FP64 tracer rows) books, and keeps its amounts, in that wider dtype
+  _book_wide = !policy.fp32_perturbation() ||
+               kflux.value_or(torch::kFloat32) != torch::kFloat32;
   _monitor.set_wide(_book_wide);
 }
 

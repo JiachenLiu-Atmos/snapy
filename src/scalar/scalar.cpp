@@ -67,8 +67,14 @@ void ScalarImpl::reset() {
   auto nc2 = pcoord->options->nc2();
   auto nc3 = pcoord->options->nc3();
 
-  // Tracer face fluxes use the same precision as their carrier mass flux.
-  freg.reset(pcoord.get(), pmb->policy, nvar(), RegisterRequest());
+  // Tracer face fluxes use the same precision as their carrier mass flux,
+  // except in the FP32 perturbation mode with wide tracers: there the register
+  // keeps the tracer dtype, so the limited flux is not rounded below the
+  // tracer state.
+  auto const& pol = pmb->policy;
+  freg.reset(pcoord.get(), pol, nvar(), RegisterRequest(),
+             pol.fp32_perturbation() ? pol.storage(Quantity::kScalarState)
+                                     : pol.storage(Quantity::kFlux));
   _flux1 = register_buffer("F1", freg.totals()[0]);
   _flux2 = register_buffer("F2", freg.totals()[1]);
   _flux3 = register_buffer("F3", freg.totals()[2]);
@@ -225,8 +231,8 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
         .apply(freg, in, "scalar", "scalar.positivity.withhold");
   }
 
-  // the tendency keeps the tracer state's dtype (R2-1), so FP32 face fluxes
-  // telescope in FP64 when the tracers are wide
+  // the tendency keeps the tracer state's dtype, so face fluxes held in FP32
+  // (precision: float32 without dynamics.perturbation) still telescope in FP64
   put(_div, pcoord->divergence_(_flux1, _flux2, _flux3, _div.scalar_type()));
   auto ds = torch::zeros_like(_div);
   auto dcells = ds.index(cells);  // the product in place, no temporary

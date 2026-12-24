@@ -812,6 +812,8 @@ set_tests_properties(test_lmars_fp32_nocast_python PROPERTIES SKIP_RETURN_CODE 1
 # R2-1: key-on tracers default to FP64 and hold their total; FP32 tracers are the opt-in
 snapy_add_python_test(test_perturbation_tracer_precision TIMEOUT 300
                       LABELS "python;hydro;perturbation;fp32-dynamics")
+snapy_add_python_test(test_perturbation_tracer_register TIMEOUT 300
+                      LABELS "python;scalar;perturbation;fp32-dynamics")
 snapy_add_python_test(test_perturbation_kinetics TIMEOUT 300 LABELS "python;hydro;perturbation;eos")
 # R2-5: a zero density at a reference-cloud level reaches the phase step as an FP64 total of exactly 0
 snapy_add_python_test(test_perturbation_residue_clamp TIMEOUT 300 LABELS "python;hydro;perturbation")

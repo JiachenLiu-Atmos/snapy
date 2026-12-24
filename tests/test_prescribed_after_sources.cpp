@@ -18,6 +18,8 @@
 #include <snap/mesh/meshblock.hpp>
 #include <tuple>
 
+#include "cuda_test_gate.hpp"
+
 using namespace snap;
 
 namespace {
@@ -265,4 +267,207 @@ TEST(FluxRegister, the_written_mark_follows_the_writers) {
     rows.push_back(freg.kept(1, part).clone());   // kept parts'
   freg.replace(1, faces, torch::cat(rows, 0), SeamRule::mean);
   EXPECT_TRUE(freg.written_since_prescribed(1));
+}
+
+// With dynamics.perturbation and precision: float32 the hydro fluxes are FP32
+// and the tracer fluxes FP64, and both registers book their walls through the
+// block's WallBatch storage. Each register's bookings must survive the other's
+// pushes, and no booking buffer may move from stage to stage: a captured stage
+// recaptures when one does. The CUDA cases are skipped without a device.
+char const* kKeyedDeck = R"(
+reference-state: {Tref: 0., Pref: 1.e5}
+species:
+  - {name: dry, composition: {O: 0.42, N: 1.56, Ar: 0.01}, cv_R: 2.5}
+geometry:
+  type: cartesian
+  bounds: {x1min: 0., x1max: 6.4e3, x2min: 0., x2max: 1.7321e3, x3min: 0., x3max: 1.}
+  cells: {nx1: 32, nx2: 4, nx3: 1, nghost: 3}
+distribute: {layout: slab, nb2: 1, nb3: 1, verbose: false}
+dynamics:
+  perturbation: true
+  precision: float32
+  reference-column: {pressure: 1.e5, height: [0., 6.4e3],
+                     potential-temperature: [300., 312.]}
+  equation-of-state: {type: ideal-moist, density-floor: 1.e-10,
+                      pressure-floor: 1.e-10, limiter: false}
+  reconstruct:
+    vertical: {type: weno5, scale: false, shock: false}
+    horizontal: {type: weno5, scale: false, shock: false}
+  riemann-solver: {type: hllc}
+scalar: {nvar: 1, names: [dye]}
+boundary-condition:
+  external: {x1-inner: reflecting, x1-outer: reflecting, x2-inner: periodic,
+             x2-outer: periodic}
+integration: {type: rk3, cfl: 0.9, implicit-scheme: 0, nlim: -1, tlim: 1.e6,
+              ncycle_out: 0}
+forcing:
+  const-gravity: {grav1: -9.8}
+)";
+
+// the reference column at rest with a uniform tracer: every wall flux of the
+// deck itself is zero, so the walls book what a test posts there and no more
+MeshBlock keyed_column(Variables& vars, torch::Device device = torch::kCPU,
+                       std::string const& execution = "eager") {
+  char fname[] = "/tmp/test-prescribed-keyed-XXXXXX";
+  int fd = mkstemp(fname);
+  EXPECT_NE(fd, -1);
+  if (fd != -1) close(fd);
+  std::string deck = kKeyedDeck;
+  std::string const at = "ncycle_out: 0";
+  deck.replace(deck.find(at), at.size(), at + ", execution: " + execution);
+  std::ofstream(fname) << deck;
+  auto block = MeshBlock(MeshBlockOptionsImpl::from_yaml(fname));
+  std::remove(fname);
+  if (device.is_cuda())
+    block->to(device);
+  else
+    block->to(torch::kCPU, torch::kFloat64);
+  auto co = block->pcoord;
+  auto w = torch::zeros({block->phydro->peos->nvar(), co->options->nc3(),
+                         co->options->nc2(), co->options->nc1()},
+                        co->x1v.options().dtype(torch::kFloat64));
+  double const Rd = 8.314462618 / 29.e-3, cp = 3.5 * Rd;
+  auto exner = 1. - 9.8 * co->x1v.view({1, 1, -1}) / (cp * 300.);
+  w[IPR] = (1.e5 * exner.pow(cp / Rd)).expand_as(w[IPR]);
+  w[IDN] = w[IPR] / (Rd * 300. * exner);
+  vars["hydro_w"] = w;
+  vars["scalar_r"] = torch::full_like(w.narrow(0, 0, 1), 1.e-3);
+  block->initialize(vars);
+  return block;
+}
+
+struct KeyedBooking {
+  double hydro;                            // the booked step amount
+  double tracer;                           // the booked stage rate
+  double hydro_expected, tracer_expected;  // formed here in FP64
+  double hydro_quiet;                      // booked without the energy post
+};
+
+// Stage 0 in its parts. The energy post is a source's; no source reaches the
+// tracer register, and a wall without mass flux carries no tracer, so the
+// tracer flux is posted on the wall planes after the tracer forward and
+// prescribed away again, as the hydro register does with a source's post.
+// The tracer total is read as the booked stage rate: the block ends its stages
+// on the hydro register alone, so the tracer's amounts() is always zero.
+KeyedBooking keyed_booking(torch::Device device = torch::kCPU) {
+  double const flux = 0.1, dt = 0.7;  // 0.1 is not an FP32 number
+  auto run = [&](bool post) {
+    Variables vars;
+    auto block = keyed_column(vars, device);
+    EXPECT_EQ(vars.at("hydro_u").scalar_type(), torch::kFloat32);
+    EXPECT_EQ(vars.at("scalar_s").scalar_type(), torch::kFloat64);
+    if (post) block->phydro->sources.add(std::make_shared<WallPoster>());
+    block->stage_advance(vars, dt, 0);
+    auto co = block->pcoord;
+    if (post) {
+      auto& reg = block->pscalar->freg;
+      auto t = reg.total(1);
+      auto f = torch::zeros_like(t);
+      for (int p : {co->il(), co->iu() + 1}) f.select(-1, p).fill_(flux);
+      reg.add(1, "test.wall_tracer", {0}, f);
+      reg.apply_prescribed(1);
+    }
+    block->stage_combine(vars, dt, 0);
+    auto& hydro = block->phydro->flux_register().monitor();
+    auto& tracer = block->pscalar->freg.monitor();
+    int wall = tracer.amount_index("boundary.prescribed");
+    auto rate = tracer.amount_storage()[0][0][wall][0];
+    double area = 0.;
+    for (int p : {co->il(), co->iu() + 1})
+      area += co->face_area1()
+                  .select(-1, p)
+                  .to(torch::kFloat64)
+                  .sum()
+                  .item<double>();
+    double w2dt = block->pintg->stages[0].wght2() * dt;
+    return std::make_tuple(
+        hydro.amounts("boundary.prescribed")[IPR].item<double>(),
+        rate.item<double>(), -w2dt * area, -area * flux);
+  };
+  auto [h, t, he, te] = run(true);
+  auto quiet = std::get<0>(run(false));
+  return {h, t, he, te, quiet};
+}
+
+TEST(FluxRegister, keyed_hydro_wall_bookings_survive_the_tracer) {
+  auto b = keyed_booking();
+  EXPECT_NEAR(b.hydro - b.hydro_quiet, b.hydro_expected,
+              1.e-6 * std::abs(b.hydro_expected))
+      << "booked " << b.hydro << ", without the post " << b.hydro_quiet;
+}
+
+TEST(FluxRegister, keyed_tracer_wall_bookings_survive_the_hydro) {
+  auto b = keyed_booking();
+  EXPECT_NEAR(b.tracer, b.tracer_expected, 1.e-6 * std::abs(b.tracer_expected));
+}
+
+// neither the posted flux nor the total is an FP32 number, so an FP32 flux,
+// product, sum or rate shows
+TEST(FluxRegister, keyed_tracer_wall_bookings_are_fp64) {
+  auto b = keyed_booking();
+  double narrow = static_cast<float>(b.tracer_expected);
+  ASSERT_GT(std::abs(narrow / b.tracer_expected - 1.), 1.e-9);
+  EXPECT_NEAR(b.tracer, b.tracer_expected, 1.e-14 * std::abs(b.tracer_expected))
+      << "relative error " << b.tracer / b.tracer_expected - 1.
+      << "; the expected total rounded to FP32 is off by "
+      << narrow / b.tracer_expected - 1.;
+}
+
+// What a captured stage does at its start: hand the block's booking buffers to
+// the state store, whose generation is part of the graph key. The method is
+// private; an explicit instantiation may name it.
+namespace {
+void register_booking_storage(MeshBlockImpl& block);
+template <auto method>
+struct Reach {
+  friend void register_booking_storage(MeshBlockImpl& block) {
+    (block.*method)();
+  }
+};
+template struct Reach<&MeshBlockImpl::register_flux_storage>;
+}  // namespace
+
+// the CPU form of "no recapture", for one booking buffer or several: after
+// the first stage no registered buffer moves
+TEST(FluxRegister, keyed_booking_buffers_stay_in_place) {
+  Variables vars;
+  auto block = keyed_column(vars);
+  int settled = 0, nstage = block->pintg->stages.size();
+  for (int n = 0; n < 2 * nstage; ++n) {
+    block->forward(vars, 0.7, n % nstage);
+    register_booking_storage(*block);  // it holds the buffer until the next
+    if (n == 0) settled = block->state_generation();
+    EXPECT_EQ(block->state_generation(), settled)
+        << "a booking buffer was laid out again in stage " << n;
+  }
+}
+
+TEST(FluxRegister, keyed_wall_bookings_on_cuda) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CUDA is not available";
+  auto b = keyed_booking(torch::Device(torch::kCUDA, 0));
+  double hydro = b.hydro - b.hydro_quiet;
+  std::printf(
+      "hydro wall total   %.17g analytic %.17g relative error %.3e\n"
+      "tracer stage rate  %.17g analytic %.17g relative error %.3e\n",
+      hydro, b.hydro_expected, hydro / b.hydro_expected - 1., b.tracer,
+      b.tracer_expected, b.tracer / b.tracer_expected - 1.);
+  EXPECT_NEAR(hydro, b.hydro_expected, 1.e-6 * std::abs(b.hydro_expected));
+  EXPECT_NEAR(b.tracer, b.tracer_expected,
+              1.e-14 * std::abs(b.tracer_expected));
+}
+
+// one capture per stage, replayed in every later step
+TEST(FluxRegister, keyed_stages_are_captured_once_on_cuda) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CUDA is not available";
+  Variables vars;
+  auto block = keyed_column(vars, torch::Device(torch::kCUDA, 0), "cuda-graph");
+  int nstage = block->pintg->stages.size();
+  for (int n = 0; n < 4 * nstage; ++n) block->forward(vars, 0.7, n % nstage);
+  auto report = block->execution_report();
+  std::printf("captures %lld replays %lld eager %lld\n",
+              static_cast<long long>(report.at("captures")),
+              static_cast<long long>(report.at("replays")),
+              static_cast<long long>(report.at("eager")));
+  EXPECT_EQ(report.at("captures"), nstage);
+  EXPECT_EQ(report.at("eager"), 0);
 }
