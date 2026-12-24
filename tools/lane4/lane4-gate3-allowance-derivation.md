@@ -28,6 +28,41 @@ Score each owned cell after every RK stage of steps 1..N, in FP64:
 
 **Short reason.** The bound limiter keeps `b*rho - s >= 0` in exact arithmetic. Its safety margin is a fraction of `b*rho - s`, so it vanishes as a cell reaches the bound, while the rounding errors are fractions of `b*rho` and do not. Each stage can therefore add a few roundings. Nothing pulls the excess back, so in the worst case it grows linearly with the number of steps. A fixed 2 or 8 ulp cannot be a worst-case limit for 100 steps.
 
+> **UNTESTED: the donor limiter runs after the bound limiter** (`src/scalar/scalar.cpp:203-219`, then `:221-232`). At large C a cell might therefore end above the bound even in exact arithmetic. The formula excludes that range: it needs 3C below 1 (assumption 3). See section 8.
+
+## Scope: which faces and grids this covers
+
+**What b is.** b is the configured `scalar.upper-bound`, the largest allowed mixing ratio r = s / rho_dry (`src/scalar/scalar.cpp:203-209`). It is 2e-3 in the gate decks. "2b" is twice that ratio. It is an assumption about the face value and not a setting in the code.
+
+**The path of the face value:**
+
+1. s and rho are reconstructed separately along the face normal, with the same scheme and scale-invariant weights: `src/scalar/scalar.cpp:41-57`, `:119-125`. The gate decks use WENO5. Its kernel is `src/recon/recon_point.h:88-103` and `:129-166`.
+2. **No monotone limiter acts on them.** The only limiting is a clamp at zero, which gives r_face >= 0: `src/recon/reconstruct.cpp:239-247`, and `src/recon/recon_faces.hpp:80-83` on CUDA.
+3. r_face is the ratio of the two. Where the reconstructed density is not positive, the cell value is used: `src/scalar/scalar.cpp:121-123`.
+4. The upwind side is multiplied by the dry mass flux: `src/riemann/riemann.cpp:166-173`, `src/scalar/scalar.cpp:141` and `:181-190`.
+5. In x2 and x3 a covariance term is added, on by default: `src/scalar/scalar.cpp:174-191`, `src/hydro/hydro_forward.cpp:287-350`, `src/options/hydro.yaml:40-44`.
+6. The bound limiter and then the donor limiter act on the flux, not on r_face: `src/scalar/scalar.cpp:203-232`.
+
+**How well |r_face| <= 2b is supported.** For cell values 0 <= s <= b rho and the uniform-grid WENO5 table:
+
+- **Uniform density, provable:** the largest candidate stencil gives r_face <= (13/6) b, about 2.17b (`src/recon/recon_point.h:46-54`). This is slightly **above** 2b.
+- **Uniform density, numerical search over the five cell values:** the largest value found is 1.25b. This is evidence, not a proof.
+- **Varying density:** multiply by (largest rho in the stencil) / rho_face.
+
+**OPEN: assumption 2 does not bound the covariance term.** The derivation uses |F_s| <= 2b |F_dry|, which follows from |r_face| <= 2b only for the product r_face F_dry. The x2 and x3 covariance term is not proportional to F_dry on the same face, so it is not covered. The formula has not been changed for this. In a three-step check with the key off on the two-block deck, the term changed x2 fluxes only at round-off level. That does not show it is small elsewhere.
+
+**Coverage:**
+
+| setting | covered? |
+|---|---|
+| 2-D uniform Cartesian, interior faces | yes, under the assumptions and the open point above |
+| Cartesian block boundaries | yes, if both blocks use identical fluxes and theta on the shared face (assumption 5) |
+| 3-D uniform Cartesian | the rounding counts include d = 3, but no gate deck runs it, and the covariance point also applies in x3 |
+| stretched x1 grids | no: they use other WENO5 tables |
+| cubed sphere, interior or seam faces | **no** |
+
+**OPEN: seam faces on the cubed sphere are not covered, and no separate argument has been made for them.** There the two sides of the face value come from different panels and are exchanged (`src/scalar/scalar.cpp:144-172`). The ghost cells behind them, the curved metric and the seam treatment of the dry mass flux (`src/hydro/hydro_forward.cpp:1064`) would all need their own argument. The gate 3 decks have no seam faces.
+
 ## 1. Operations and their precision
 
 "h" is the hydro dtype, "t" the tracer dtype.
@@ -150,7 +185,7 @@ No statistical estimate, such as growth with the square root of N, is used. The 
 ## 7. Assumptions
 
 1. Explicit rk3 on a uniform Cartesian grid. No implicit solve, acoustic filter, embedded boundary, sedimentation or tracer source.
-2. |r_face| <= 2b before limiting.
+2. |r_face| <= 2b before limiting, and no covariance term beyond it. See the open points under "Scope".
 3. **3C <= 1 - 4096 eps_t.** This is needed because the donor limiter runs after the bound limiter; see section 8.
 4. The density floor does not act, and no step is redone.
 5. Neighbouring blocks use identical fluxes and theta on their shared face.

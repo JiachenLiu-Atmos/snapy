@@ -2,7 +2,7 @@
 
 **Result: gate 2 passes on every deck.** For the default setting (FP32 hydro, FP64 tracers) the smallest margin is 40x on the moist deck and 42x on the dry deck. CPU only; CUDA is not run.
 
-**One point differs from the request.** The request also asks for drift(100) <= 10 x drift(1). The settled note says that check was **withdrawn**. It is reported here as a number, not as a condition. If it were a condition, the dry deck would miss it (21.5) and so would the block-boundary deck (11.9).
+**The 10x growth check is withdrawn and stays withdrawn.** The request listed drift(100) <= 10 x drift(1), but the settled note had withdrawn it. Xi Zhang confirmed on 2026-12-24 (Slack ts 1798147387.371829) that it stays withdrawn. The ratios are recorded without a pass or fail: 6.5 (moist), 21.5 (dry) and 11.9 (two-block).
 
 Code: chengcli/snapy tree `ac30a1bb29d511f500bf44bf335171403e7aa529`, the same as main `1c65bf958be6d9eb056224c290fd240d528c24d2`. snapy 3.2.13.dev17+g6f3a89f1 imported from the build of that commit, kintera 2.7.8, torch 2.10.0, macOS arm64.
 
@@ -23,7 +23,7 @@ Differences from the summary in the request:
 
 | point | request | note |
 |---|---|---|
-| growth check | drift(100) <= 10 x drift(1) required | withdrawn; ratio recorded only |
+| growth check | drift(100) <= 10 x drift(1) required | withdrawn; confirmed by Xi Zhang on 2026-12-24; ratio recorded only |
 | D | at the end of each step | maximum over the step ends 0..N, including the initial state |
 | k | not stated | 64 at N=1, 640 at N=100 |
 
@@ -42,11 +42,11 @@ Moist and dry: the branch's own driver, `tools/lane4/gates_l4_rule.py`, unmodifi
 
 Recorded only:
 
-| deck | N=0 offset (against the mean) | drift(100) / drift(1) | against the withdrawn x10 check |
-|---|---:|---:|---|
-| moist | 5.02e-10 | 6.5 | would pass |
-| dry | 3.38e-10 | 21.5 | would miss |
-| block boundary | 3.39e-10 | 11.9 | would miss |
+| deck | N=0 offset (against the mean) | drift(100) / drift(1) |
+|---|---:|---:|
+| moist | 5.02e-10 | 6.5 |
+| dry | 3.38e-10 | 21.5 |
+| block boundary (two blocks) | 3.39e-10 | 11.9 |
 
 - **D over steps 1..N** is 1.369e-2 (moist) and 1.214e-2 (dry and block boundary). Every case passes with it too.
 - **Does the rule cover the block-boundary deck?** Its definitions apply unchanged, because they are stated by dtype and per cell. The note does not name this deck: it adopts the moist deck, with a dry run beside it. So treat these rows as supplementary.
