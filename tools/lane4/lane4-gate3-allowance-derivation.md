@@ -73,7 +73,7 @@ Each is taken for each owned cell in each RK stage, then the largest value over 
 ### How the gate uses A
 
 - **A(N) decides pass or fail** at N = 1 and N = 100.
-- **The per-step limit of section 7 is a second pass/fail check**, agreed by both seats. When it is scored at all follows the proposed control rule in section 13.
+- **The per-step limit of section 7 is a second pass/fail check**, agreed by both seats. When it is scored at all follows the settled control rule in section 13.
 - excess / A(N), the growth of the excess from step 1 to step 100, and the excess at the end of every step are recorded as **information only**.
 
 **Known limits of the gate:**
@@ -490,7 +490,7 @@ For information only: the margin of C + C_s below 0.99.
 - If the control is above A(N), the upper-bound check at that N can tell a working bound limiter from none, and it is scored.
 - If the control is not above A(N), the upper-bound check at that N is **NOT SCORED**. It is not a failure, and not a pass either.
 
-**Same rule for the per-step limit: proposed in the thread by Xinyue and Jiachen, open to objection.** The control's largest E_n is compared with S + K + 2 u64 **of the bounded run**, for the same arm, device and N.
+**Same rule for the per-step limit: settled, agreed by both seats and the author.** Xinyue raised `keyon32tr32` at N = 1. Jiachen added `keyon32` at N = 1, and Xinyue and Sihe then agreed to it (Slack ts 1798151959.862489 and 1798151989.358129; recorded as settled by Cheng, ts 1798152033.367619). The control's largest E_n is compared with S + K + 2 u64 **of the bounded run**, for the same arm, device and N.
 
 - If the control's largest E_n exceeds the limit, the per-step check at that N is scored.
 - If it does not, the per-step check at that N is **NOT SCORED**. It is not a failure, and not a pass either.
@@ -510,7 +510,7 @@ For the FP32-tracer arm, eps_t is 2^-23. S and K of the other arms are in the re
 
 **On CUDA, seven of the eight upper-bound checks are scored, and all seven pass. The eighth, all FP32 at N = 1, is NOT SCORED. Six of the eight per-step checks are scored, and all six pass. The other two, `keyon32` and `keyon32tr32` at N = 1, are NOT SCORED.** All eight bounded runs are within the per-step limit.
 
-The two per-step labels at N = 1 follow the proposed extension of the control rule (section 13), which is open to objection.
+**Per-step rule: a control that stays inside the limit cannot score the per-step check** (settled, section 13). This is why the count is six of eight. Both unscored checks were run, with their controls, so neither is missing work.
 
 **Evidence.** Runs by Sihe: cshsgy/snapy, commit `7eb8d6b39a0f8671abb48ebc440bddc142d5c1be`, [`figs/lane4/pr479/gates-cuda-v4-41775a97/`](https://github.com/cshsgy/snapy/tree/7eb8d6b39a0f8671abb48ebc440bddc142d5c1be/figs/lane4/pr479/gates-cuda-v4-41775a97). All 31 files listed in its `SHA256SUMS.txt` match. Files used: `v4_bound_<arm>.json`, `v4_bound_control.json` (control of `keyon32`) and `v4_bound_control_<arm>.json`.
 
