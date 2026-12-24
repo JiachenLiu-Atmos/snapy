@@ -27,13 +27,16 @@ v3 = gates_419_v2.py plus "face_flux": the tracer flux BEFORE the bound and dono
   finite where F_dry is 0 on a face. x1 wall faces are left out of the x1 check only (their flux is prescribed).
 v4 = gates_419_v3.py plus "gate3_record": what the gate 3 derivation (lane4-gate3-allowance-derivation.md) reads. Raw numbers
   only: no allowance is evaluated and no gate 3 pass or fail is printed. Every v3 field is computed as before.
-  C_s_pre  : max over tracers, owned cells and stages of dt / (V b rho_in) * sum over faces of A max(|F_s|, b|F_dry|), with F_s
-             the replayed flux before both limiters, covariance term included; full step dt; rho_in = density entering the stage
-  C_s_post : the same sum of A |F_s| with the scored mesh's flux after both limiters ("C_s_post_with_max": with the max)
+  Each flux sum is a max over tracers, owned cells and stages of dt / (V b rho_in) * sum over the cell's faces of A * (...),
+  with the full step dt and rho_in = density entering the stage:
+  X          : max(|F_s|, b|F_dry|), F_s the replayed flux before both limiters, covariance term included. Used in K
+  C_s_before : |F_s| before both limiters. Information only: it can be smaller than C_s_after
+  C_s_after  : |F_s| after both limiters, from the scored mesh. Used in the run condition C + C_s_after <= 1 - 4096 eps_t
+  condition_met says only whether the formula may be used for this run; it is not a gate result.
   E_n      : in step n, max over tracers and owned cells of the increase from step start to step end of max(s - b rho, 0),
              divided by b * (that cell's largest rho at the step start and after its three stages); working reference, FP64
   excess   : max over tracers and owned cells of s / (b rho) - 1, working reference
-  The replay is valid only where "face_flux" shows shadow_equal = replay_exact = stages.
+  X and C_s_before are valid only where "face_flux" shows shadow_equal = replay_exact = stages.
   python gates_419_v4.py --snapy TREE --arm keyon32 --device cpu|cuda --wind 10 [--fixture inventory] [--no-bound]"""
 import argparse, json, math, os, tempfile
 from pathlib import Path
@@ -136,17 +139,17 @@ def record_faces(zin, dt):
         if i == 0: ff["x1_recomputed_exact"] += bool(torch.equal(prod[..., 1:-1].to(Fp.dtype), Fp[..., 1:-1]))
         else: ff["covariance_x2_max"] = max(ff["covariance_x2_max"], float((Fp.double() - prod.double()).abs().max()) / (b * M))
 # --- added in v4: the gate 3 record
-g4 = {"C_s_pre": 0., "C_s_post": 0., "C_s_post_with_max": 0., "C_plus_C_s_pre_cell": 0., "limited_over_pre_face_max": 0.}; g4n, E_step, X_step = {}, [], []
+g4 = {"X": 0., "C_s_before": 0., "C_s_after": 0., "max_form_after": 0., "C_plus_C_s_after_cell": 0., "limited_over_max_form_face": 0.}; g4n, E_step, X_step = {}, [], []
 def cell_sum(f):  # f = [x1, x2] fluxes on owned faces, FP64, one block: sum over a cell's faces of |flux| * A / V
     return (f[0][..., :-1] + f[0][..., 1:]) / dx1 + (f[1][..., :-1, :] + f[1][..., 1:, :]) / dx2
 def record_g3(zin, dt, rin, gm, stage):  # stage: the shadow's own fluxes of this stage, copied before any replay
     lim = [inner(t, i).double().abs() for i, t in enumerate(stage)]; pre = [inner(t, i).double().abs() for i, t in enumerate(replay(zin, 0.))]
     bm = [(b * inner(Q.buffer(n), i)[kIDN].double().abs()).unsqueeze(0) for i, n in enumerate(MX)]
-    top = [torch.maximum(p, m) for p, m in zip(pre, bm)]; csp = dt * cell_sum(top) / (b * rin)
-    g4["C_s_pre"] = max(g4["C_s_pre"], float(csp.max())); g4["C_plus_C_s_pre_cell"] = max(g4["C_plus_C_s_pre_cell"], float((csp + dt * gm / rin).max()))
-    g4["C_s_post"] = max(g4["C_s_post"], *[float((dt * gross("scalar.F%d", t) / (b * rin)).max()) for t in (0, 1)])
-    g4["C_s_post_with_max"] = max(g4["C_s_post_with_max"], float((dt * cell_sum([torch.maximum(p, m) for p, m in zip(lim, bm)]) / (b * rin)).max()))
-    g4["limited_over_pre_face_max"] = max(g4["limited_over_pre_face_max"], *[float(torch.where(t > 0, l / t.clamp_min(1e-300), 0.).max()) for l, t in zip(lim, top)])
+    top = [torch.maximum(p, m) for p, m in zip(pre, bm)]; norm = lambda x: dt * x / (b * rin); up = lambda k_, v_: g4.__setitem__(k_, max(g4[k_], float(v_.max())))
+    after = torch.cat([norm(gross("scalar.F%d", t)) for t in (0, 1)])
+    up("X", norm(cell_sum(top))); up("C_s_before", norm(cell_sum(pre))); up("C_s_after", after); up("C_plus_C_s_after_cell", after + dt * gm / rin)
+    up("max_form_after", norm(cell_sum([torch.maximum(p, m) for p, m in zip(lim, bm)])))
+    for l, t in zip(lim, top): up("limited_over_max_form_face", torch.where(t > 0, l / t.clamp_min(1e-300), 0.))
 over = lambda rh: (s_().double() - b * rh).clamp_min(0.)
 hits = lambda: sum(int(q.buffer("scalar.positivity_hits").sum()) for q in B); nhit = 0
 for n in range(1, a.steps + 1):
@@ -180,7 +183,7 @@ for n in range(1, a.steps + 1):
         rule[n] = {"cell_drift": dr, "D_end_of_step": D_end[-1], "D_0_to_N": D0, "D_1_to_N": D1, "limit": lim, "margin": lim / dr if dr else math.inf, "pass": dr <= lim}  # v2
         ffn[n] = json.loads(json.dumps(ff))  # v3
         g3[n] = {"D": D_stage, "C": Cmax, "Cs": Csum_ratio, "R": float((rhi / rlo).max()), "max_s_over_B_minus_1_working_ref": bd["working_ref"]["max_s_over_B_minus_1"]}  # v2
-        g4n[n] = {"C": Cmax, **g4, "C_plus_C_s_pre": Cmax + g4["C_s_pre"], "one_minus_4096_eps_t": 1. - 4096. * 2. * u, "D": D_stage, "R": g3[n]["R"], "r_face_max_over_b": max(ff["r_face_max_over_b"]),
+        g4n[n] = {"C": Cmax, **g4, "C_plus_C_s_after": Cmax + g4["C_s_after"], "one_minus_4096_eps_t": 1. - 4096. * 2. * u, "condition_met": Cmax + g4["C_s_after"] <= 1. - 4096. * 2. * u, "D": D_stage, "R": g3[n]["R"], "r_face_max_over_b": max(ff["r_face_max_over_b"]),
                   "Fpre_minus_2b_Fdry_max": max(ff["Fpre_minus_2b_Fdry_max"]), "excess": bd["working_ref"]["max_s_over_B_minus_1"], "E_max": max(E_step), "E_max_step": 1 + E_step.index(max(E_step))}  # v4
         R[n]["drift_pass"] = R[n]["drift_vs_input_r0"] <= 64 * f * u
 res = {"arm": a.arm, "fixture": a.fixture, "device": a.device, "wind": a.wind, "nb2": a.nb2, "upper_bound_on": not a.no_bound, "hydro": str(S[0]["hydro_u"].dtype), "tracer": str(T),
