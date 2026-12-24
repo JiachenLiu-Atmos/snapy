@@ -37,6 +37,7 @@ enum VicOperand : int {
   kVicWorkLo,
   kVicWorkHi,
   kVicStatus,
+  kVicPivot,  //!< the kept factors' pivots and row scales (VicParams::keep)
   kVicZ0,
   kVicZ1,
   kVicKt0,  //!< the wall slopes' third points, one value per column
@@ -46,6 +47,7 @@ enum VicOperand : int {
 //! a column's layout, the same for every column of the iterator
 struct VicLayout {
   int nlayer, ny, stride1, stride2;
+  bool reflect_lower, reflect_upper;
 };
 
 template <typename T>
@@ -87,17 +89,11 @@ DISPATCH_MACRO void vic_assemble_cell(char* const* p, VicLayout const& L, int i,
     delta[i].setZero();
     return;
   }
-  if constexpr (N == 3) {
-    vic_assemble_partial_impl(a, b, c, w, gamma, area, vol, work_lo, work_hi, i,
-                              0, nlayer - 1, dt, grav, dir, L.ny, L.stride1,
-                              stride2, /*first_block=*/true,
-                              /*last_block=*/true, du, delta);
-  } else {
-    vic_assemble_full_impl(a, b, c, w, gamma, area, vol, work_lo, work_hi, i, 0,
-                           nlayer - 1, dt, grav, dir, L.ny, L.stride1, stride2,
-                           /*first_block=*/true, /*last_block=*/true,
-                           /*periodic=*/false);
-  }
+  vic_assemble_impl<T, N>(a, b, c, w, gamma, area, vol, work_lo, work_hi, i, 0,
+                          nlayer - 1, dt, grav, dir, L.ny, L.stride1, stride2,
+                          /*first_block=*/true, /*last_block=*/true,
+                          /*periodic=*/false, du, delta, L.reflect_lower,
+                          L.reflect_upper);
 }
 
 //! the input screen of one column: du, w (every row) and gamma finite
@@ -146,7 +142,7 @@ DISPATCH_MACRO void vic_woodbury_column(char* const* p, int nlayer, double dt) {
 //! the same factorisation also solves the unit E rows at the two wall cells
 template <typename T, int N, int K>
 DISPATCH_MACRO void vic_solve_column(char* const* p, VicLayout const& L,
-                                     double dt, int dir) {
+                                     double dt, int dir, bool keep) {
   using Matrix = Eigen::Matrix<T, N, N>;
   using Vector = Eigen::Matrix<T, N, 1>;
   auto du = vic_op<T>(p, kVicDu);
@@ -167,11 +163,42 @@ DISPATCH_MACRO void vic_solve_column(char* const* p, VicLayout const& L,
   // partial: delta holds the assembly's m_t right-hand-side term
   if (!ForwardSweep<K>(a, b, c, delta, du, dt, 0, nlayer - 1, dir, L.ny,
                        L.stride1, L.stride2, /*first_block=*/true,
-                       /*last_block=*/true, N == 3, z0, z1, 0, nlayer - 1)) {
+                       /*last_block=*/true, N == 3, z0, z1, 0, nlayer - 1,
+                       keep ? vic_op<T>(p, kVicPivot) : nullptr)) {
+    // kept factors whose own right-hand side failed: finish z0 and z1
+    if (K == 2 && keep && vic_op<T>(p, kVicPivot)[0] >= 0)
+      vic_backward_substitute(a, delta, 0, nlayer - 1, z0, z1);
     status[0] = static_cast<T>(bits | kVicSingular);
     return;
   }
   vic_backward_substitute(a, delta, 0, nlayer - 1, z0, z1);
+  if constexpr (K == 2) vic_woodbury_column<T, N>(p, nlayer, dt);
+  for (int i = 0; i < nlayer; ++i)
+    for (int row = 0; row < N; ++row)
+      if (!std::isfinite(delta[i](row))) bits |= kVicResultNonfinite;
+  status[0] = static_cast<T>(bits);
+}
+
+//! the column solve of another right-hand side with the kept factors; z0 and
+//! z1 are the earlier solve's, already back-substituted
+template <typename T, int N, int K>
+DISPATCH_MACRO void vic_resolve_column(char* const* p, VicLayout const& L,
+                                       double dt, int dir) {
+  using Matrix = Eigen::Matrix<T, N, N>;
+  using Vector = Eigen::Matrix<T, N, 1>;
+  auto delta = vic_op<Vector>(p, kVicDelta);
+  int nlayer = L.nlayer;
+  auto status = vic_op<T>(p, kVicStatus);
+  int32_t bits = static_cast<int32_t>(status[0]);
+  if (bits & kVicSkipColumn) return;
+  if (!vic_column_finite<T>(p, L)) bits |= kVicInputNonfinite;
+  if (!ResolveSweep(vic_op<Matrix>(p, kVicB), vic_op<Matrix>(p, kVicC), delta,
+                    vic_op<T>(p, kVicDu), dt, 0, nlayer - 1, dir, L.ny,
+                    L.stride1, L.stride2, vic_op<T>(p, kVicPivot))) {
+    status[0] = static_cast<T>(bits | kVicSingular);
+    return;
+  }
+  vic_backward_substitute(vic_op<Matrix>(p, kVicA), delta, 0, nlayer - 1);
   if constexpr (K == 2) vic_woodbury_column<T, N>(p, nlayer, dt);
   for (int i = 0; i < nlayer; ++i)
     for (int row = 0; row < N; ++row)
@@ -236,6 +263,7 @@ void vic_stage_run(at::TensorIterator& iter, VicLayout L,
   // so its graph replays with whatever dt the executor wrote there
   double const* dt_device = prm.dt_device;
   int dir = prm.dir;
+  bool keep = prm.keep;
   switch (prm.stage) {
     case VicStage::assemble:
       Launch::template cells<kVicStatus + 1>(
@@ -249,14 +277,32 @@ void vic_stage_run(at::TensorIterator& iter, VicLayout L,
         Launch::template columns<kVicKt1 + 1, 64>(
             iter, [=] DISPATCH_MACRO(char* const* p) {
               double dt = dt_device ? *dt_device : host_dt;
-              vic_solve_column<T, N, 2>(p, L, dt, dir);
+              vic_solve_column<T, N, 2>(p, L, dt, dir, keep);
             });
       else
-        Launch::template columns<kVicStatus + 1, 128>(
+        Launch::template columns<kVicPivot + 1, 128>(
             iter, [=] DISPATCH_MACRO(char* const* p) {
               double dt = dt_device ? *dt_device : host_dt;
-              vic_solve_column<T, N, 0>(p, L, dt, dir);
+              vic_solve_column<T, N, 0>(p, L, dt, dir, keep);
             });
+      break;
+    case VicStage::resolve:
+      if constexpr (N == 5) {
+        if (prm.woodbury)
+          Launch::template columns<kVicKt1 + 1, 128>(
+              iter, [=] DISPATCH_MACRO(char* const* p) {
+                double dt = dt_device ? *dt_device : host_dt;
+                vic_resolve_column<T, N, 2>(p, L, dt, dir);
+              });
+        else
+          Launch::template columns<kVicPivot + 1, 128>(
+              iter, [=] DISPATCH_MACRO(char* const* p) {
+                double dt = dt_device ? *dt_device : host_dt;
+                vic_resolve_column<T, N, 0>(p, L, dt, dir);
+              });
+      } else {
+        TORCH_CHECK(false, "vic_stage: the partial matrix keeps no factors");
+      }
       break;
     case VicStage::redistribute:
       Launch::template redistribute<kVicStatus + 1>(
@@ -281,6 +327,8 @@ void vic_stage(at::TensorIterator& iter, VicParams const& prm) {
     L.ny = at::native::ensure_nonempty_size(iter.output(), 0) - ICY;
     L.stride1 = at::native::ensure_nonempty_stride(iter.output(), 0);
     L.stride2 = at::native::ensure_nonempty_stride(iter.output(), 3);
+    L.reflect_lower = prm.reflect_lower;
+    L.reflect_upper = prm.reflect_upper;
     if (prm.n == 3)
       vic_stage_run<Launch, scalar_t, 3>(iter, L, prm);
     else

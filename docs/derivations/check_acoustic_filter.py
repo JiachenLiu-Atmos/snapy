@@ -111,7 +111,7 @@ def compare(d, n):
         assert min(margins) > 0
 
 
-def vic_step(theta, aspect, cfl):
+def vic_step(theta, aspect, cfl, fraction=1.0):
     """RK3 map for (p'/(rho c), u'_1, ...), with x1 vertical.
 
     Units are horizontal cell width and sound speed. The partial and full
@@ -124,8 +124,11 @@ def vic_step(theta, aspect, cfl):
     r[0] *= aspect
     op = np.zeros((count, d + 1, d + 1), dtype=complex)
     op[:, 0, 0] = r.sum(axis=0)
+    # Only horizontal momentum sees the reduced velocity-jump stress.
+    # The Mach and pressure-jump guards are inactive at rest.
+    beta = min(1.0, 1.2 / cfl)
     for j in range(d):
-        op[:, j + 1, j + 1] = r[j]
+        op[:, j + 1, j + 1] = r[j] if j == 0 else beta * r[j]
         op[:, 0, j + 1] = op[:, j + 1, 0] = 1j * k[j]
 
     # First-order vertical Roe Jacobian in vic_assemble_impl.h. Retain
@@ -144,15 +147,18 @@ def vic_step(theta, aspect, cfl):
 
     # Each solve sees b*dt in the Jacobian and dt on the RHS. Apply
     # the horizontal pressure correction before blending the RK stage.
+    # Clipping the step changes dt in both operators. The filter strength
+    # and stress coefficient above keep their configured CFL.
+    dt = fraction * cfl
     identity = np.eye(d + 1)
     step = identity
     for b in (1, 1 / 4, 2 / 3):
-        change = np.linalg.solve(identity + b * cfl * jac, -cfl * op)
+        change = np.linalg.solve(identity + b * dt * jac, -dt * op)
         change[:, 0, :] *= gain[:, None]
         step = (1 - b) * identity + b * (identity + change) @ step
 
     # With no vertical variation the stage weights must recover explicit RK3.
-    z = -cfl * op[theta[0] == 0]
+    z = -dt * op[theta[0] == 0]
     z[:, 0, :] *= gain[theta[0] == 0, None]
     rk3 = identity + z + z @ z / 2 + z @ z @ z / 6
     np.testing.assert_allclose(step[theta[0] == 0], rk3, atol=1e-13, rtol=1e-13)
@@ -169,16 +175,25 @@ def check_vic(d, n=12):
     theta = np.array([(z, *h) for z in vertical for h in horizontal]).T
     aspects = (0.1, 0.5, 1, 2, 5, 10, 30, 100)
     print(f"VIC {d}D at rest, {theta.shape[1]} angles, dx_h/dx1 {aspects}")
-    for cfl in (BASE[d], 1.2, TARGET):
+    for cfl in (BASE[d], 1.2, 1.35, 1.5, TARGET):
+        fractions = (1.0,)
+        if cfl > 1.2:
+            fractions = (1 / 8, 1 / 4, 1 / 2, 2 / 3, 3 / 4, 0.9, 0.95, 1.0)
         worst = 0
         for aspect in aspects:
-            step = vic_step(theta, aspect, cfl)
-            radius = np.abs(np.linalg.eigvals(step)).max(axis=1)
-            i = radius.argmax()
-            assert radius[i] <= 1 + 1e-11, (d, aspect, cfl, theta[:, i], radius[i])
-            worst = max(worst, radius[i])
+            for fraction in fractions:
+                step = vic_step(theta, aspect, cfl, fraction)
+                radius = np.abs(np.linalg.eigvals(step)).max(axis=1)
+                i = radius.argmax()
+                assert radius[i] <= 1 + 1e-11, (
+                    d, aspect, cfl, fraction, theta[:, i], radius[i]
+                )
+                worst = max(worst, radius[i])
         # Constant states and transverse modes have unit amplification.
-        print(f"  horizontal CFL {cfl:.1f}, max spectral radius {worst:.12f}")
+        print(
+            f"  configured CFL {cfl:g}, step fractions {fractions}, "
+            f"max spectral radius {worst:.12f}"
+        )
 
 
 if __name__ == "__main__":

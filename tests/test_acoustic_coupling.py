@@ -1,6 +1,7 @@
 """Check coupled acoustic transport or select a regression with --case NAME."""
 
 import argparse
+import math
 import os
 import tempfile
 from functools import partial
@@ -14,6 +15,7 @@ from snapy import MeshBlock, MeshBlockOptions, kICY, kIDN, kIPR, kIV1, kIV2
 HERE = Path(__file__).resolve().parent
 INNER = (..., slice(3, -3), slice(3, -3))
 R0 = 0.25
+MAX_CFL = 1.5  # kMaxCfl in src/hydro/acoustic_filter.cpp
 
 
 def make_case(
@@ -140,7 +142,7 @@ def run(device, active, scheme, diffusion, sedimentation, *, steps=1, **options)
 
 def diffusion_limit(device):
     # dx=100 m. Raising the acoustic CFL must preserve the diffusive limit.
-    for cfl in (0.9, 1.8):
+    for cfl in (0.9, MAX_CFL):
         block, state = make_case(
             device,
             True,
@@ -154,6 +156,19 @@ def diffusion_limit(device):
         assert abs(dt - 0.9 * 100**2 / (4 * 50000)) < 1.0e-6, dt
 
 
+def cfl_limit(device):
+    # The filter runs at a configured CFL of MAX_CFL and refuses the next double.
+    run(device, True, 9, False, False, cfl=MAX_CFL)
+    above = math.nextafter(MAX_CFL, 2.0)
+    try:
+        run(device, True, 9, False, False, cfl=above)
+    except RuntimeError as exc:
+        assert f"configured CFL in (0, {MAX_CFL}]" in str(exc), exc
+        assert "aspect ratio of 1.25 or more" in str(exc), exc
+    else:
+        raise AssertionError(f"the filter accepted CFL {above!r}")
+
+
 def settling_limit(device, *, stokes):
     if stokes:
         sed = {
@@ -164,7 +179,7 @@ def settling_limit(device, *, stokes):
         }
     else:
         sed = {"radius": {}, "density": {}, "const-vsed": {"H2O(l)": -1000.0}}
-    for cfl in (0.9, 1.8):
+    for cfl in (0.9, MAX_CFL):
         block, state = make_case(device, True, 1, False, True, cfl=cfl, particles=sed)
         dt = block.max_time_step(state)
         # dz=200 m. The maximum |w| in the test is at most 0.5 m/s.
@@ -246,6 +261,7 @@ def tracer_walls(device, precision):
 
 
 CASES = {
+    "cfl_limit": cfl_limit,
     "diffusion_limit": diffusion_limit,
     "constant_settling_limit": partial(settling_limit, stokes=False),
     "stokes_limit": partial(settling_limit, stokes=True),
@@ -260,7 +276,7 @@ CASES = {
     "bypass_2d": bypass_2d,
 }
 for scheme in (1, 9):
-    for cfl in (1.2, 1.8):
+    for cfl in (1.2, MAX_CFL):
         CASES[f"adaptive_vic{scheme}_cfl{cfl}"] = partial(
             run,
             active=True,

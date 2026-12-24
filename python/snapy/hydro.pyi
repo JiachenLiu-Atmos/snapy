@@ -192,8 +192,12 @@ class HydroOptions:
         """Precision of the phase step's solve under dynamics.perturbation.
         auto solves in FP64; float32 solves in FP32 for the departures
         themselves (kintera's saturation_increments) and needs precision:
-        float32 and one vapor-cloud reaction. Deck key `dynamics/phase-
-        precision`."""
+        float32 and one vapor-cloud reaction. float32 also turns off the
+        water-pair conservation (R2-5): the vapor and its cloud take the
+        plain FP32 updates, whose rounding can change total water. A whole
+        step with float32 therefore differs from one with auto by rounding
+        in the other rows too, not only in the vapor and cloud rows. Deck
+        key `dynamics/phase-precision`."""
         ...
 
     @overload

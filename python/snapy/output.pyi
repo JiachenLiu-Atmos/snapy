@@ -105,8 +105,8 @@ class OutputOptions:
 
     @overload
     def file_type(self) -> str:
-        """Writer: netcdf, pnetcdf, adios2, restart or budget (the budget time
-        series). Deck key `outputs[]/type`."""
+        """Writer: netcdf, pnetcdf, nczarr, adios2, restart or budget (the
+        budget time series). Deck key `outputs[]/type`."""
         ...
 
     @overload

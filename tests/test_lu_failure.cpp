@@ -544,3 +544,133 @@ boundary-condition:
       << "no refusal; got: '" << msg << "'";
   EXPECT_NE(msg.find("implicit-scheme: 0 in YAML"), std::string::npos) << msg;
 }
+
+// #470: with the acoustic filter on, the filter's change goes through the
+// column solve right after the stage's own increment, on the same matrix. The
+// second solve uses the first one's kept factors. It must give, bit for bit,
+// what a rebuild gives (the same calls with the filter off), and each solve
+// must keep its own set of failed columns.
+namespace {
+struct TwoSolves {
+  std::vector<torch::Tensor> out;
+  torch::Tensor failed1, failed2;
+};
+
+TwoSolves two_solves(bool filter, torch::Dtype dtype, torch::Device device) {
+  using namespace snap;
+  auto opts = MeshBlockOptionsImpl::from_yaml("test_mesh_multi_block.yaml");
+  opts->coord()->nx1(8);
+  opts->coord()->nx2(6);
+  opts->coord()->nx3(1);
+  opts->coord()->nghost(3);
+  opts->coord()->global_nx1(8);
+  opts->coord()->global_nx2(6);
+  opts->coord()->global_nx3(1);
+  opts->coord()->x1max(8.e3);
+  opts->coord()->global_x1max(8.e3);
+  opts->coord()->x2max(1.);
+  opts->coord()->x3max(1.);
+  opts->layout()->px(1);
+  opts->layout()->py(1);
+  auto gravity = ConstGravityOptionsImpl::create();
+  gravity->grav1(-9.8);
+  opts->hydro()->grav() = gravity;
+  auto implicit = ImplicitOptionsImpl::create();
+  implicit->scheme(9);
+  opts->hydro()->icorr() = implicit;
+  opts->hydro()->acoustic_filter(filter);
+  auto block = MeshBlock(opts);
+  block->to(device, torch::kFloat64);
+  auto coord = block->pcoord;
+  auto f64 = torch::TensorOptions().dtype(torch::kFloat64).device(device);
+  auto x = torch::arange(coord->options->nc1(), f64);
+  auto y = torch::arange(coord->options->nc2(), f64).unsqueeze(-1);
+  auto w = torch::zeros(
+      {5, coord->options->nc3(), coord->options->nc2(), coord->options->nc1()},
+      f64);
+  w[IPR].copy_(1.e5 * torch::exp(-0.12 * x) * (1. + 0.01 * torch::sin(y)));
+  w[IDN].copy_(w[IPR] / 7.e4);
+  w[IVX].copy_(0.3 * torch::sin(x + y));
+  w[IVY].copy_(20. + torch::cos(x - y));
+  w[IVZ].copy_(5. * torch::sin(y));
+  auto increment = [&](double phase) {
+    auto du = torch::zeros_like(w);
+    for (int n = 0; n < 5; ++n)
+      du[n].copy_(1.e-3 * w[n == IDN ? IDN : IPR] *
+                  (n == IDN || n == IPR ? 1. : 1.e-5) *
+                  torch::sin(phase + n + x + 2. * y));
+    return du;
+  };
+  int j1 = coord->jl() + 1, j2 = coord->jl() + 4;
+  double inf = std::numeric_limits<double>::infinity();
+  auto& ic = block->phydro->picorr;
+  bool narrow = dtype == torch::kFloat32;
+  TwoSolves r;
+  auto keep = [&](torch::Tensor const& t) { r.out.push_back(t.clone()); };
+  // as HydroImpl::_solve_increment: the solve, then the FP64 stage
+  auto solve = [&](torch::Tensor du64, double dt, torch::Tensor base) {
+    auto du = du64.to(dtype, false, /*copy=*/true);
+    auto prim = w.to(dtype, false, /*copy=*/true);
+    auto gamma = torch::full_like(prim[IDN], 1.4);
+    ic->forward_stage(du, prim, gamma, dt, nullptr, 0., {},
+                      base.defined() ? base.to(dtype) : base);
+    auto failed = ic->stage_failed().clone();
+    if (narrow) {
+      auto prim64 = w.clone();
+      ic->forward_stage(du64, prim64, torch::full_like(prim64[IDN], 1.4), dt,
+                        nullptr, 0., failed, base);
+      ic->merge_fp64(failed);
+      keep(du64);
+    }
+    keep(du);
+    keep(ic->correction());
+    keep(ic->mass_correction());
+    keep(ic->col_status());
+    return failed;
+  };
+  // the first right-hand side fails in column j1, the second one in j2
+  auto first = increment(0.), second = increment(1.), base = increment(2.);
+  auto bad1 = first.clone(), bad2 = second.clone();
+  bad1[IPR].select(-2, j1).fill_(inf);
+  bad2[IPR].select(-2, j2).fill_(inf);
+  r.failed1 = solve(bad1, 40., {}).cpu();
+  r.failed2 = solve(bad2, 40., base).cpu();
+  EXPECT_EQ(r.failed1.sum().item<int64_t>(), 1);
+  EXPECT_EQ(r.failed2.sum().item<int64_t>(), 1);
+  EXPECT_TRUE(r.failed1[0][j1].item<bool>());
+  EXPECT_TRUE(r.failed2[0][j2].item<bool>());
+  // the factors serve one second solve: a new state and step build their own
+  solve(first.clone(), 40., {});
+  solve(second.clone(), 40., base);
+  w[IPR].mul_(1.1);
+  solve(second.clone(), 25., base);
+  solve(first.clone(), 90., {});
+  solve(second.clone(), 90., base);
+  return r;
+}
+
+void kept_factors_case(torch::Device device) {
+  for (auto dtype : {torch::kFloat32, torch::kFloat64}) {
+    auto kept = two_solves(true, dtype, device);
+    auto rebuilt = two_solves(false, dtype, device);
+    ASSERT_EQ(kept.out.size(), rebuilt.out.size());
+    for (size_t n = 0; n < kept.out.size(); ++n)
+      EXPECT_TRUE(torch::equal(torch::nan_to_num(kept.out[n]),
+                               torch::nan_to_num(rebuilt.out[n])))
+          << dtype << " output " << n;
+    // the correction of the second solve is not trivially zero
+    EXPECT_GT(
+        kept.out[dtype == torch::kFloat32 ? 7 : 5].abs().max().item<double>(),
+        0.);
+  }
+}
+}  // namespace
+
+TEST(lu_failure, second_solve_on_kept_factors_equals_a_rebuild) {
+  kept_factors_case(torch::kCPU);
+}
+
+TEST(lu_failure, cuda_second_solve_on_kept_factors_equals_a_rebuild) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CPU build or no CUDA device";
+  kept_factors_case(torch::kCUDA);
+}

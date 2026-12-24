@@ -33,9 +33,10 @@ setup_test(test_acoustic_filter_increment)
 add_test(NAME test_acoustic_filter_increment_mp.${buildl}
   COMMAND torchrun --standalone --no-python --nproc-per-node=2
     $<TARGET_FILE:test_acoustic_filter_increment.${buildl}>)
-# a rounding-size change of the initial state must stay at rounding size (#469)
-# and a cloud of rounding size must not close its donor, on the CPU and on CUDA
-foreach(case rounding trace_donor)
+# a rounding-size change of the initial state must stay at rounding size (#469),
+# a trace cloud must not change the pressure with dynamics.perturbation off, and
+# a cloud of rounding size must not close its donor, on the CPU and on CUDA
+foreach(case rounding trace_cloud trace_donor)
   add_test(NAME test_acoustic_filter_increment_${case}.${buildl}
     COMMAND test_acoustic_filter_increment.${buildl} --case ${case})
   add_test(NAME test_acoustic_filter_increment_${case}_cuda.${buildl}
@@ -47,6 +48,7 @@ endforeach()
 set_tests_properties(test_acoustic_filter_increment.${buildl}
   test_acoustic_filter_increment_mp.${buildl}
   test_acoustic_filter_increment_rounding.${buildl}
+  test_acoustic_filter_increment_trace_cloud.${buildl}
   test_acoustic_filter_increment_trace_donor.${buildl}
   PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
   ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
@@ -523,6 +525,24 @@ if(ADIOS2 AND BUILD_EXAMPLES)
   )
 endif()
 
+# lane 2 (nczarr output): per-block Zarr v2 stores written through netCDF-C's
+# NCZarr, opened by zarr-python and xarray and compared bit for bit with the
+# netcdf output of the same run (straka on two processes, the six-panel sphere)
+if(NCZARR AND BUILD_EXAMPLES)
+  add_test(
+    NAME test_nczarr_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_nczarr_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_nczarr_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "nczarr;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+endif()
+
 # Every python ctest that imports snapy goes through this, so it is enrolled for
 # SNAPY_TEST_PYTHONPATH below; the raw add_test ones drive a built binary and import none.
 function(snapy_add_python_test name)
@@ -775,7 +795,7 @@ snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro
 # the probe needs a CUDA build and a visible device; without one it ends with
 # tests/cuda_build.py's SKIP_RETURN_CODE, which ctest then reports as skipped
 set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
-# lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
+# lane 3: a moist FP32 perturbation step converts only in the water pair's FP64 steps (R2-5) and the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
 # R2-3 (#463): the phase step solved in FP32, one case per promise
 foreach(case refusals accuracy restart)
@@ -795,6 +815,8 @@ snapy_add_python_test(test_perturbation_tracer_precision TIMEOUT 300
 snapy_add_python_test(test_perturbation_tracer_register TIMEOUT 300
                       LABELS "python;scalar;perturbation;fp32-dynamics")
 snapy_add_python_test(test_perturbation_kinetics TIMEOUT 300 LABELS "python;hydro;perturbation;eos")
+# R2-5: a zero density at a reference-cloud level reaches the phase step as an FP64 total of exactly 0
+snapy_add_python_test(test_perturbation_residue_clamp TIMEOUT 300 LABELS "python;hydro;perturbation")
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
 # each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
 snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240
@@ -804,16 +826,28 @@ snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
-foreach(case rest pulse coupled vic_precision)
+foreach(case rest pulse coupled vic_precision corner_momentum)
   snapy_add_python_test(test_acoustic_sphere_${case} SCRIPT test_acoustic_sphere.py
     ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation")
 endforeach()
 snapy_add_python_test(test_acoustic_sphere_graph SCRIPT test_acoustic_sphere.py
   ARGS --case graph TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
 set_tests_properties(test_acoustic_sphere_graph_python PROPERTIES SKIP_RETURN_CODE 125)
+# R2-4 (#444): key-on FP32 VIC on the sphere: the #419 gate against key-on
+# FP64 (dry, moist, two ranks) and the refused FP32 column solve
+snapy_add_python_test(test_vic_sphere_fp32 ARGS --case gate TIMEOUT 600
+                      LABELS "python;hydro;implicit;perturbation;parallel")
+set_tests_properties(test_vic_sphere_fp32_python PROPERTIES PROCESSORS 2)
+snapy_add_python_test(test_vic_sphere_fp32_refusal SCRIPT test_vic_sphere_fp32.py
+                      ARGS --case refusal LABELS "python;hydro;implicit;perturbation")
 snapy_add_python_test(test_pert_tracer_walls SCRIPT test_acoustic_coupling.py
   ARGS --case tracer_walls TIMEOUT 120 LABELS "python;scalar;perturbation")
 snapy_add_python_test(test_acoustic_coupling TIMEOUT 300 LABELS "python;hydro;perturbation")
+# #470: a resting stratified column stays at rest with the filter and the vertical solve on
+foreach(case rest band quiet thin)
+  snapy_add_python_test(test_acoustic_filter_rest_${case} SCRIPT test_acoustic_filter_rest.py
+    ARGS --case ${case} TIMEOUT 900 LABELS "python;hydro;implicit")
+endforeach()
 # lane 5 (#436): the perturbation form on the cubed sphere, one case per promise
 foreach(case admission reference rest seam x1face cache gravity_work total_sources graph)
   snapy_add_python_test(test_pert_sphere_${case} SCRIPT test_pert_sphere.py

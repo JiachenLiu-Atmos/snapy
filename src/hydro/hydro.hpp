@@ -230,9 +230,13 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! E+P is then the conserved invariant: E+PE_d checks measure the wrong one
   bool radial_exact_work() const;
   //! Conservative pressure correction after the hydro and tracer transfers.
+  //! With the vertical implicit solve on and the step's dt (> 0) given, the
+  //! exchange goes through the same column solve again (#470)
   void filter_acoustic_increment(torch::Tensor const& w, torch::Tensor& du,
                                  Variables const& vars = {},
-                                 torch::Tensor ds = {});
+                                 torch::Tensor ds = {}, StepDt dt = 0.);
+  //! move the tracers with the dry mass of the last implicit solve
+  void carry_implicit_transfer(Variables const& vars, torch::Tensor& ds) const;
   //! the x1 neighbour blocks {below, above} across a split, non-periodic x1
   //! column, -1 where there is none (as the W reference relay pairs them)
   std::pair<int, int> x1_neighbors() const;
@@ -372,8 +376,17 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   torch::Tensor _apply_implicit_correction(torch::Tensor& du,
                                            torch::Tensor const& w, StepDt dt,
                                            StepDt post_dt = StepDt(0.));
+  //! the same solve for a change du on top of the solved increment base
+  torch::Tensor _solve_increment(torch::Tensor& du, torch::Tensor const& w,
+                                 StepDt dt, StepDt post_dt, torch::Tensor base);
 
  private:
+  //! the implicit solve's dt: the step's, times this RK stage's weight
+  StepDt _implicit_dt(StepDt dt) const;
+  //! #470: du += the filter's change, solved again with the stage's matrix
+  void _add_filter_change(torch::Tensor const& w, torch::Tensor& du,
+                          torch::Tensor const& change, Variables const& vars,
+                          torch::Tensor& ds, StepDt dt);
   friend class MeshBlockImpl;
   //! The mesh's dedicated stage buffer can take the CUDA tendency in place.
   torch::Tensor forward_into(StepDt dt, torch::Tensor hydro_u,

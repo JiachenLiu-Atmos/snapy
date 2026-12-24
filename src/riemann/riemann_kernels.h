@@ -52,13 +52,26 @@ DISPATCH_MACRO constexpr T riemann_tiny() {
   return T(1.0e-10);
 }
 
+// Fade back to the original Riemann stress between 5% and 10% in either
+// normal Mach number or relative pressure jump. Use the pressure departures
+// for the difference even when the two FP32 totals would round together.
+template <typename T>
+DISPATCH_MACRO inline T stress_fraction(T reduction, T ul, T ur, T sound, T dp,
+                                        T pl, T pr) {
+  T mach = std::fmax(std::abs(ul), std::abs(ur)) / sound;
+  T jump = std::abs(dp) / std::fmin(pl, pr);
+  T s = std::fmax(mach, jump);
+  return reduction * std::fmin(T(1), std::fmax(T(0), T(2) - T(20) * s));
+}
+
 template <typename T>
 void DISPATCH_MACRO hllc_impl(T* flx, T* wl, T* wr, T el, T er, T gammal,
                               T gammar, T cl, T cr, int dim, int ny,
                               int stride_w, int stride_f,
                               T* face_pressure = nullptr,
                               T reference_pressure = T(0),
-                              double* u_eff = nullptr) {
+                              double* u_eff = nullptr,
+                              T stress_reduction = T(0)) {
   // With a shared face background, pressure rows and momentum pressure flux
   // are perturbations. Wave speeds and energy transport still use totals.
   // Typed constants keep float instantiations on FP32 arithmetic throughout.
@@ -134,6 +147,12 @@ void DISPATCH_MACRO hllc_impl(T* flx, T* wl, T* wr, T el, T er, T gammal,
   auto am = (tl - tr) / (ml + mr);
   // ...and the pressure at the contact surface
   auto cp = (ml * tr + mr * tl) / (ml + mr);
+  if (stress_reduction > T(0)) {
+    // Only the velocity jump in cp. The same cp enters pressure work below.
+    T r = stress_fraction(stress_reduction, WL(ivx), WR(ivx), ca,
+                          WL(IPR) - WR(IPR), pl, pr);
+    if (r > T(0)) cp -= r * (ml * mr / (ml + mr)) * (WL(ivx) - WR(ivx));
+  }
   cp = shifted ? (cp > -reference_pressure ? cp : -reference_pressure)
                : (cp > T(0.0) ? cp : T(0.0));
   if (face_pressure != nullptr) *face_pressure = cp;
@@ -218,7 +237,8 @@ void DISPATCH_MACRO lmars_impl(T* flx, T* wl, T* wr, T hl, T hr, T gammal,
                                T gammar, int dim, int ny, int stride_w,
                                int stride_f, T* face_pressure = nullptr,
                                T reference_pressure = T(0),
-                               double* u_eff = nullptr) {
+                               double* u_eff = nullptr,
+                               T stress_reduction = T(0)) {
   auto [ivx, ivy, ivz] = face_axes(dim);
 
   T wli[5] = {WL(IDN), WL(ivx), WL(ivy), WL(ivz), WL(IPR)};
@@ -245,6 +265,15 @@ void DISPATCH_MACRO lmars_impl(T* flx, T* wl, T* wr, T hl, T hr, T gammal,
 
   T pbar = T(0.5) * (wli[IPR] + wri[IPR]) +
            T(0.5) * (rhobar * cbar) * (wli[IVX] - wri[IVX]);
+  T dp = T(0);
+  if (stress_reduction > T(0)) {
+    T r = stress_fraction(stress_reduction, wli[IVX], wri[IVX], cbar,
+                          wli[IPR] - wri[IPR], pl, pr);
+    if (r > T(0)) {
+      dp = -r * T(0.5) * (rhobar * cbar) * (wli[IVX] - wri[IVX]);
+      pbar += dp;
+    }
+  }
   if (face_pressure != nullptr) *face_pressure = pbar;
 
   T ubar = T(0.5) * (wli[IVX] + wri[IVX]) +
@@ -282,6 +311,8 @@ void DISPATCH_MACRO lmars_impl(T* flx, T* wl, T* wr, T hl, T hr, T gammal,
     FLX(ivz) = ubar * wri[IDN] * wri[IVZ];
     FLX(IPR) = ubar * wri[IDN] * hr;
   }
+  // LMARS transports the upwind enthalpy, which does not include pbar.
+  if (dp != T(0)) FLX(IPR) += ubar * dp;
 }
 
 template <typename T>
@@ -540,6 +571,7 @@ struct RiemannArgs {
   T const* cv_ratio_m1;
   T const* u0;
   int dir_yz;
+  T stress_reduction = T(0);
 };
 
 //! riemann.central's mass rows at one face (lane-c-notes.md)
@@ -577,7 +609,8 @@ DISPATCH_MACRO void riemann_face(T* const* p, RiemannArgs<T> const& a) {
     auto p0 = a.background ? *p[i + 5] : T(0);
     hllc_impl(p[0], p[i], p[i + 1], *p[i + 2], *(p[i + 2] + s), *p[i + 3],
               *(p[i + 3] + s), *p[i + 4], *(p[i + 4] + s), a.dim, a.ny, s, s,
-              p[1], p0, U ? reinterpret_cast<double*>(p[u]) : nullptr);
+              p[1], p0, U ? reinterpret_cast<double*>(p[u]) : nullptr,
+              a.stress_reduction);
   } else if constexpr (K == RiemannKind::lmars) {
     T hl = *p[i + 2], hr = *(p[i + 2] + s);
     if (a.background) {
@@ -587,7 +620,8 @@ DISPATCH_MACRO void riemann_face(T* const* p, RiemannArgs<T> const& a) {
     }
     lmars_impl(p[0], p[i], p[i + 1], hl, hr, *p[i + 3], *(p[i + 3] + s), a.dim,
                a.ny, s, s, p[1], a.background ? *p[i + 5] : T(0),
-               U ? reinterpret_cast<double*>(p[u]) : nullptr);
+               U ? reinterpret_cast<double*>(p[u]) : nullptr,
+               a.stress_reduction);
   } else if constexpr (K == RiemannKind::roe) {
     roe_impl(p[0], p[i], p[i + 1], *p[i + 2], *(p[i + 2] + s), *p[i + 3],
              *(p[i + 3] + s), *p[i + 4], *(p[i + 4] + s), a.dim, a.ny,

@@ -10,6 +10,7 @@
 
 #include <snap/coord/x1_centroid.hpp>
 #include <snap/eb/geometry.hpp>
+#include <snap/implicit/implicit_dispatch.hpp>
 #include <snap/layout/exchange.hpp>
 #include <snap/mesh/meshblock.hpp>
 #include <snap/sedimentation/sed_hydro_dispatch.hpp>
@@ -515,9 +516,79 @@ void HydroImpl::prepare_implicit(torch::Tensor const& w) {
   picorr->prepare(w.device(), row.compute, w.sizes(), retry);
 }
 
+StepDt HydroImpl::_implicit_dt(StepDt dt) const {
+  if (pmb->pintg->stages.size() < 3) return dt;
+  if (rk_stage >= 0 && rk_stage < pmb->pintg->stages.size())
+    return dt.scaled(pmb->pintg->stages[rk_stage].wght2());
+  // Loud, but not fatal: some callers drive HydroImpl::forward directly
+  // without the stage loop (tests/test_forcing.cpp), and those must keep
+  // working. A silent full-dt operator would be wrong there, so say so.
+  TORCH_WARN_ONCE(
+      "[Hydro] rk_stage was not published before the implicit "
+      "correction, so it is running with the FULL dt -- the operator "
+      "this fix replaces. MeshBlockImpl::advance_local publishes it; a "
+      "caller invoking HydroImpl::forward directly will see this.");
+  return dt;
+}
+
 torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
                                                     torch::Tensor const& w,
                                                     StepDt dt, StepDt post_dt) {
+  return _solve_increment(du, w, dt, post_dt, {});
+}
+
+void HydroImpl::carry_implicit_transfer(Variables const& vars,
+                                        torch::Tensor& ds) const {
+  auto mass_corr = implicit_mass_correction();
+  if (!mass_corr.defined() || mass_corr.numel() == 0 || !vars.count("scalar_r"))
+    return;
+  auto pcoord = pmb->pcoord;
+  // r is per dry air: move it with the clamped dry transfer, not total M
+  auto M = mass_corr[IVY];  // slot IVX+(dir+1)%3 with dir == 0 (x1 only)
+  auto r = vars.at("scalar_r");
+  int nc1 = r.size(-1);
+  // V3 S4: the shifted copies in one pad each, no zero fill
+  auto r_below = torch::constant_pad_nd(r.slice(-1, 0, nc1 - 1), {1, 0});
+  auto P = torch::where(M > 0., r_below, r) * M;
+  // cap each donor at held + inflow below, as in vic_constituent_column
+  auto held = ((vars.at("scalar_s") + ds).clamp_min(0.) * pcoord->cell_volume())
+                  .to(P.options());
+  at::native::donor_cap(P.device().type(), P, held, pcoord->il(), pcoord->iu());
+  auto P_above = torch::zeros_like(P);
+  P_above.slice(-1, 0, nc1 - 1) = P.slice(-1, 1, nc1);
+  auto vol = pcoord->cell_volume();
+  if (pmb->eb_geometry()) vol = torch::where(vol > 0., vol, 1.);
+  ds.add_((P - P_above) / vol);
+}
+
+void HydroImpl::_add_filter_change(torch::Tensor const& w, torch::Tensor& du,
+                                   torch::Tensor const& change,
+                                   Variables const& vars, torch::Tensor& ds,
+                                   StepDt dt) {
+  // The filter changes the pressure after the column solve has set the
+  // vertical momentum for the unfiltered one. Left like that, the mismatch
+  // feeds gravity waves in a stratified column (#470). With X the solved
+  // increment, F the filter and V the solve, take X + V(F(X) - X).
+  auto first = picorr->correction().clone();
+  std::vector<std::pair<torch::Tensor, torch::Tensor>> kept;
+  for (auto const* part : {"vic.mass_total", "vic.mass_dry", "vic.momentum_t"})
+    if (freg.keeps(1, part)) {
+      auto t = freg.kept(1, part);
+      kept.emplace_back(t, t.clone());
+    }
+  auto solved = change.clone();
+  auto correction = _solve_increment(solved, w, _implicit_dt(dt), dt, du);
+  du.add_(change).add_(correction);
+  // the stage's kept transfers and its reported correction cover both solves
+  for (auto& [t, before] : kept) t.add_(before);
+  if (freg.total(1).defined()) freg.apply_prescribed(1);
+  if (ds.defined()) carry_implicit_transfer(vars, ds);
+  picorr->correction().add_(first);
+}
+
+torch::Tensor HydroImpl::_solve_increment(torch::Tensor& du,
+                                          torch::Tensor const& w, StepDt dt,
+                                          StepDt post_dt, torch::Tensor base) {
   if (!picorr) return torch::Tensor();
   // V3 I-4: the solve posts its face transfers into total(1), which the hydro
   // rewrites each stage, its flux on or off
@@ -540,6 +611,13 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   bool boundary = fp32() || solve_float;
   if (boundary) du = du.to(row.storage);
   du[IPR].sub_(peos->internal_energy_offset(du));
+  if (base.defined()) {
+    base = base.to(row.storage, /*non_blocking=*/false, /*copy=*/true);
+    base[IPR].sub_(peos->internal_energy_offset(base));
+  }
+  auto base_as = [&](torch::Tensor const& t) {
+    return base.defined() ? base.to(t.scalar_type()) : base;
+  };
   torch::Tensor rhs_roundoff;
   auto rhs64 = solve_float ? du.clone() : torch::Tensor();
   if (solve_float) {
@@ -551,7 +629,7 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   // block.to(float32) can narrow a block with the default FP64 policy.
   auto wi = w.to(du.scalar_type());
   auto correction = picorr->forward_stage(du, wi, peos->adiabatic_index(wi), dt,
-                                          &freg, post_dt);
+                                          &freg, post_dt, {}, base_as(du));
   // V3 I-6: the predicated FP64 stage, always run with the FP32 solve and
   // its fallback: only the columns whose FP32 solve failed are solved again,
   // from rhs64 and wi64, and no host read decides it; the other columns keep
@@ -561,7 +639,7 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
     retry = picorr->stage_failed();
     auto wi64 = w.to(rhs64.scalar_type());
     picorr->forward_stage(rhs64, wi64, peos->adiabatic_index(wi64), dt, &freg,
-                          post_dt, retry);
+                          post_dt, retry, base_as(rhs64));
     correction = picorr->merge_fp64(retry);
     picorr->count_fp64_columns(retry);
     freg.monitor().count("implicit.fp64_columns", retry);

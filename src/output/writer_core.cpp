@@ -246,6 +246,17 @@ std::vector<OutputTypeSpec> const& output_type_table() {
                    return std::static_pointer_cast<OutputType>(
                        std::make_shared<GriddedWriter>(op));
                  }});
+    // the nczarr sink is the netcdf sink writing per-block Zarr v2 stores
+    t.push_back({"nczarr",
+                 true,
+                 {torch::kFloat64},
+                 {MemorySpace::Host},
+                 false,
+                 {},
+                 [](OutputOptions const& op) {
+                   return std::static_pointer_cast<OutputType>(
+                       std::make_shared<GriddedWriter>(op));
+                 }});
     // the adios2 sink takes the frame as loaded: it accepts both floating
     // dtypes and narrows to the stream precision itself, and Puts from the
     // device when its ADIOS2 has GPU support; time is always float64 in the
@@ -337,6 +348,14 @@ void check_output_keys(OutputOptionsImpl const& op) {
                 "); it is accepted on netcdf only.");
   }
 
+  // an nczarr store is written per block; a combined store is not
+  // implemented (CANOE-118), so an explicit combine: true is refused
+  TORCH_CHECK(type != "nczarr" || !op.given("combine") || !op.combine(),
+              "Output type 'nczarr' does not implement 'combine: true' (",
+              where,
+              "); it writes one store per block. Give combine: false or leave "
+              "it out.");
+
   // both keys on netcdf: accepted when they agree, refused naming both
   if (type == "netcdf" && !op.precision().empty() &&
       (op.given("double_precision") || op.double_precision())) {
@@ -347,6 +366,17 @@ void check_output_keys(OutputOptionsImpl const& op) {
                 "' conflict; give one of them, or both with the same "
                 "precision.");
   }
+}
+
+std::string nczarr_path(OutputOptionsImpl const& op, std::string const& fname) {
+  auto path = std::filesystem::absolute(fname).lexically_normal().string();
+  // netCDF-C 4.8.1 does not decode %23, so escaping is no way around it
+  TORCH_CHECK(path.find('#') == std::string::npos,
+              "Output type 'nczarr' cannot write to '", path, "' (outputs/",
+              op.fid(),
+              "): netCDF-C reads a '#' in the path as the end of the path. "
+              "Use an output directory and a basename without '#'.");
+  return path;
 }
 
 std::shared_ptr<OutputType> make_output_type(OutputOptions const& op) {
@@ -519,6 +549,7 @@ GriddedWriter::GriddedWriter(OutputOptions const& options_,
   if (!sink_)
     sink_ = options->file_type() == "pnetcdf"  ? make_pnetcdf_sink(*options)
             : options->file_type() == "adios2" ? make_adios2_sink(*options)
+            : options->file_type() == "nczarr" ? make_nczarr_sink(*options)
                                                : make_netcdf_sink();
 }
 

@@ -117,6 +117,11 @@ std::shared_ptr<OutputType> make_output_type(OutputOptions const& op);
 //! `precision` / `double_precision` conflict on netcdf (which names both).
 void check_output_keys(OutputOptionsImpl const& op);
 
+//! the absolute path of an nczarr output as it goes into netCDF-C's
+//! `file://<path>#mode=zarr,file` URL; throws, naming the entry and the path,
+//! when it contains '#', which would end the path there (#466)
+std::string nczarr_path(OutputOptionsImpl const& op, std::string const& fname);
+
 //! the resolved precision of a gridded output: true for float64
 bool stream_is_double(OutputOptionsImpl const& op);
 
@@ -227,6 +232,10 @@ void combine_netcdf_blocks_on_root(MeshBlockImpl* pmb,
                                    OutputOptionsImpl const& op,
                                    int file_number);
 std::shared_ptr<Sink> make_pnetcdf_sink(OutputOptionsImpl const& op);
+
+//! the nczarr sink (per-block Zarr v2 stores through netCDF-C's NCZarr), or a
+//! throw when the build has NCZARR=OFF
+std::shared_ptr<Sink> make_nczarr_sink(OutputOptionsImpl const& op);
 
 //! the adios2 sink (BP5 or SST), or a throw when the build has ADIOS2=OFF
 std::shared_ptr<Sink> make_adios2_sink(OutputOptionsImpl const& op);

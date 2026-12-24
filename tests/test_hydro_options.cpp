@@ -370,3 +370,28 @@ TEST(hydro_options, empty_dynamics_still_validates_forcing) {
   EXPECT_ANY_THROW(snap::HydroOptionsImpl::from_yaml(filename));
   std::remove(filename);
 }
+
+// chengcli/snapy#465: clone() must keep the dynamics option-table rows. A copy
+// of options that asked for FP32 tracers came back as the default, auto (FP64
+// tracers under the perturbation key), and a copy with wb-wall-clamp: false
+// came back true, with no message. Both card values differ from the defaults.
+TEST(hydro_options, clone_keeps_tracer_precision_and_wb_wall_clamp) {
+  char const *filename = "test_options_clone_rows.yaml";
+  {
+    std::ofstream file(filename);
+    file << "dynamics:\n"
+            "  equation-of-state:\n"
+            "    type: ideal-gas\n"
+            "  precision: float32\n"
+            "  tracer-precision: float32\n"
+            "  wb-wall-clamp: false\n";
+  }
+  auto op = snap::HydroOptionsImpl::from_yaml(filename);
+  std::remove(filename);
+  ASSERT_EQ(op->tracer_precision(), "float32");
+  ASSERT_FALSE(op->wb_wall_clamp());
+  auto copy = op->clone();
+  EXPECT_EQ(copy->tracer_precision(), "float32")
+      << "clone lost tracer_precision";
+  EXPECT_FALSE(copy->wb_wall_clamp()) << "clone lost wb_wall_clamp";
+}

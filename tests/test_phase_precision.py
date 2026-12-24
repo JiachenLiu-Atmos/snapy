@@ -7,7 +7,11 @@ moist rest, fresh and resumed, in test_perturbation_moist.cpp.
 
   refusals  a deck the FP32 solve does not cover is refused at setup, by name
   accuracy  from the same state, a whole step differs from the one with the
-            FP64 solve only in the species rows, by at most TOL
+            FP64 solve only in the species rows, by at most TOL. float32 also
+            turns off the water-pair conservation (R2-5), whose rounding
+            reaches the other rows within a step, so the FP64 run has it off
+            too (MeshBlock.water_pair); its own checks are in
+            test_perturbation_moist_no_cast.py and test_rk_stage_eager.cpp
   restart   a run resumed from its restart file is bitwise the uninterrupted one
 
   python test_phase_precision.py --case refusals|accuracy|restart
@@ -92,6 +96,7 @@ def accuracy():
     for name in DEVICES:
         dev = torch.device(name)
         a, sa = make_case(dev, tracer=False)
+        a.water_pair(False)  # as phase-precision: float32 has it
         b, sb = make_case(dev, tracer=False, phase="float32")
         worst = moved = 0.0
         for n in range(50):

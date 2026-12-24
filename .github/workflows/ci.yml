@@ -210,3 +210,66 @@ jobs:
           test "${PIPESTATUS[0]}" -eq 0
           # a skip (exit 125: a missing binding or binary) would pass ctest silently
           if grep -q 'Skipped' adios2_ctest.log; then echo "an adios2 test skipped"; exit 1; fi
+
+  # lane 2 (output formats): one leg with the NCZarr option on (CANOE-120), so
+  # the nczarr sink and its configure probe build on every run, and the reader
+  # test opens the per-block Zarr v2 stores with zarr-python and xarray and
+  # compares them bit for bit with the netcdf output of the same run.
+  build-and-test-nczarr:
+    needs: pre-commit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Python dependencies
+        run: |
+          pip install wheel numpy pyyaml pytest netcdf4
+          pip install 'torch==2.10.0'
+          pip install setuptools-scm 'pyharp>=2.7.17' 'kintera==2.7.8'
+          # the readers of the stores, with no netCDF-C involved
+          pip install 'zarr>=3' xarray
+
+      - name: Install NetCDF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnetcdf-dev
+          # the netCDF-C this leg builds against and its NCZarr support
+          nc-config --version
+          echo "has-nczarr: $(nc-config --has-nczarr)"
+          python -c "import zarr, xarray; print('zarr', zarr.__version__, 'xarray', xarray.__version__)"
+
+      - name: Configure CMake
+        run: |
+          cmake -B ${{ github.workspace }}/build \
+                -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+                -DCUDA=OFF \
+                -DNETCDF=ON \
+                -DNCZARR=ON \
+                -DUCX=OFF \
+                -DPNETCDF=OFF \
+                -DBUILD_TESTS=ON \
+                -DBUILD_EXAMPLES=ON \
+                -DFULL_TESTS=OFF \
+                -DSNAPY_TEST_PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+
+      - name: Build the library, the example drivers the nczarr test runs and the key tests
+        run: |
+          cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }} --parallel 4 \
+                --target straka.release shallow_splash.release test_output_stream.release
+
+      - name: Run the nczarr tests
+        run: |
+          cd ${{ github.workspace }}/build/tests
+          ctest -R '^(test_nczarr_python|test_output_stream\.release)$' --no-tests=error \
+                --output-on-failure 2>&1 | tee nczarr_ctest.log
+          test "${PIPESTATUS[0]}" -eq 0
+          # a skip (exit 125: a missing binding or binary) would pass ctest silently
+          if grep -q 'Skipped' nczarr_ctest.log; then echo "an nczarr test skipped"; exit 1; fi

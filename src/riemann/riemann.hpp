@@ -40,6 +40,8 @@ struct RiemannParams {
   //! hllc/lmars: the iterator carries u_eff (a double output after central) and
   //! the energy row is the residual flux (the energy split, lane 2 (b))
   bool ueff = false;
+  //! Fraction of the normal velocity-jump pressure to remove at low Mach.
+  double stress_reduction = 0.;
 };
 
 struct RiemannSolverOptionsImpl {
