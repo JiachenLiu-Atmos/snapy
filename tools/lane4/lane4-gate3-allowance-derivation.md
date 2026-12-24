@@ -1,6 +1,6 @@
 # Gate 3: an allowance for `s <= b*rho` from the rounding in each stage
 
-**Accepted at `41775a9735c1e00b6b978191acb1877ac51a1593` by both seats, Xinyue and Sihe (2026-12-24, Slack ts 1798150385.336449 and 1798151305.000649).** Later commits change wording and gate rules only. No formula, coefficient, driver, deck or example has changed since.
+**Accepted at `41775a9735c1e00b6b978191acb1877ac51a1593` by both seats, Xinyue and Sihe (2026-12-24, Slack ts 1798150385.336449 and 1798151305.000649).** Later commits change wording and gate rules, and add the CUDA results (section 14). No formula, coefficient, driver, deck or example has changed since.
 
 **What this revision changes.** It takes in Xinyue's independent check, item by item, after verifying each one:
 
@@ -10,7 +10,7 @@
 - The `--no-bound` control shows that the bound limiter acts.
 - A limit on the excess gained in a single step is proposed (section 7).
 
-**Disclosure.** Earlier excesses were known when the first version was written. No constant is fitted to them: each one is a count of roundings in the code. The allowance is not evaluated on any deck here and not compared with any measurement.
+**Disclosure.** Earlier excesses were known when the first version was written. No constant is fitted to them: each one is a count of roundings in the code. The allowance was first compared with measured excesses after both seats had accepted it; see section 14.
 
 Code: chengcli/snapy at `6f3a89f136ff49fcbdbc0216d45adf1d74f04b3b`. All `file:line` references are to that commit.
 
@@ -434,7 +434,7 @@ All flux sums use the same normalization, dt / (V b rho_in), and are maxima over
 
 **Evidence that the bound limiter acts:** the control run with `--no-bound`. Its `excess` must be above the A(N) of the bounded run (control rule in section 13). `limiter_hits` is not evidence, because both limiters add to it (`src/scalar/scalar.cpp:210`, `:230`).
 
-**Checked on CPU:** in the four bounded arms and the control, every v2 and v3 field is unchanged, and the copy and the replay are exact at all 300 stages. The condition is met in every arm: C + C_s is at most 0.070. In these runs the plain sum before limiting is slightly smaller than C_s through step 100 (0.03469 against 0.03471, bounded FP32-hydro arm), so the difference between the two also appears in the gate deck. **CUDA was not run;** the driver was read for device use only.
+**Checked on CPU:** in the four bounded arms and the control, every v2 and v3 field is unchanged, and the copy and the replay are exact at all 300 stages. The condition is met in every arm: C + C_s is at most 0.070. In these runs the plain sum before limiting is slightly smaller than C_s through step 100 (0.03469 against 0.03471, bounded FP32-hydro arm), so the difference between the two also appears in the gate deck. For CUDA, see section 14.
 
 ### Commands for the CUDA rerun
 
@@ -501,3 +501,77 @@ python gates_419_v4.py --snapy TREE --arm keyoff64    --device cuda --fixture bo
 ```
 
 For the FP32-tracer arm, eps_t is 2^-23. S and K of the other arms are in the result table.
+
+## 14. CUDA results
+
+**On CUDA, seven of the eight upper-bound checks are scored, and all seven pass. The eighth, all FP32 at N = 1, is NOT SCORED. All eight per-step checks pass.**
+
+**Evidence.** Runs by Sihe: cshsgy/snapy, commit `7eb8d6b39a0f8671abb48ebc440bddc142d5c1be`, [`figs/lane4/pr479/gates-cuda-v4-41775a97/`](https://github.com/cshsgy/snapy/tree/7eb8d6b39a0f8671abb48ebc440bddc142d5c1be/figs/lane4/pr479/gates-cuda-v4-41775a97). All 31 files listed in its `SHA256SUMS.txt` match. Files used: `v4_bound_<arm>.json`, `v4_bound_control.json` (control of `keyon32`) and `v4_bound_control_<arm>.json`.
+
+| item | value | recorded in |
+|---|---|---|
+| driver and examples | `41775a9735c1e00b6b978191acb1877ac51a1593`, stated as unchanged | README, run logs |
+| snapy | CUDA build of `6f3a89f136ff49fcbdbc0216d45adf1d74f04b3b` | README |
+| PyTorch, pyharp, kintera | 2.10.0+cu128, 2.7.17, 2.7.8 | run log; kintera also in the JSONs |
+| card and system | one L40S, CUDA 12.8 toolkit, Python 3.12, Linux x86_64 | README |
+
+**Scoring.** The numbers below were recomputed from the raw JSON fields with S and K taken from the result table (d = 2), independently of Sihe's script. They agree with every value Sihe posted, to the digits given.
+
+### Verdicts
+
+| setting | N | excess | A(N) | excess / A(N) | upper bound | largest E_n | S + K + 2 u64 | ratio | per step |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---|
+| FP32 hydro, FP64 tracers (`keyon32`) | 1 | 3.223e-8 | 8.716e-8 | 0.370 | PASS (marginal control) | 1.886e-8 | 8.713e-8 | 0.22 | PASS |
+| FP32 hydro, FP64 tracers (`keyon32`) | 100 | 5.793e-8 | 3.414e-6 | 0.017 | PASS | 2.287e-8 | 9.416e-8 | 0.24 | PASS |
+| all FP32 (`keyon32tr32`) | 1 | 7.173e-8 | 4.438e-7 | 0.162 | **NOT SCORED** | 5.612e-8 | 4.437e-7 | 0.13 | PASS |
+| all FP32 (`keyon32tr32`) | 100 | 8.596e-7 | 2.835e-5 | 0.030 | PASS | 1.139e-7 | 4.568e-7 | 0.25 | PASS |
+| key on, FP64 (`keyon64`) | 1 | 2.135e-16 | 1.087e-15 | 0.196 | PASS | 2.135e-16 | 1.309e-15 | 0.16 | PASS |
+| key on, FP64 (`keyon64`) | 100 | 3.558e-15 | 6.751e-14 | 0.053 | PASS | 4.355e-16 | 1.328e-15 | 0.33 | PASS |
+| key off, FP64 (`keyoff64`) | 1 | 2.300e-16 | 1.432e-15 | 0.161 | PASS | 2.300e-16 | 1.654e-15 | 0.14 | PASS |
+| key off, FP64 (`keyoff64`) | 100 | 2.419e-15 | 1.247e-13 | 0.019 | PASS | 4.432e-16 | 1.673e-15 | 0.26 | PASS |
+
+- The run condition holds in every arm: C + C_s is at most 0.0699. It is also below 0.99 (information only).
+- `shadow_equal_at_start` is true and X is valid in every run, controls included.
+- No negative tracer cell in any run. All eight runs completed, so no step was redone and the density floor did not act (section 9, item 3).
+
+### Inputs
+
+| arm | N | C | X | C_s | C + C_s | D | R | S | K | copy equal / replay exact / stages |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `keyon32` | 1 | 0.02700 | 0.02700 | 0.02644 | 0.05344 | 1.24e-2 | 1.00026 | 6.108e-8 | 2.605e-8 | 3 / 3 / 3 |
+| `keyon32` | 100 | 0.03514 | 0.03514 | 0.03471 | 0.06985 | 1.24e-2 | 1.01336 | 6.108e-8 | 3.308e-8 | 300 / 300 / 300 |
+| `keyon32tr32` | 1 | 0.02700 | 0.02700 | 0.02644 | 0.05344 | 1.24e-2 | 1.00026 | 1.788e-7 | 2.649e-7 | 3 / 3 / 3 |
+| `keyon32tr32` | 100 | 0.03514 | 0.03514 | 0.03471 | 0.06985 | 1.24e-2 | 1.01336 | 1.788e-7 | 2.780e-7 | 300 / 300 / 300 |
+| `keyon64` | 1 | 0.02700 | 0.02700 | 0.02644 | 0.05344 | 1.24e-2 | 1.00026 | 4.441e-16 | 6.431e-16 | 3 / 3 / 3 |
+| `keyon64` | 100 | 0.03514 | 0.03514 | 0.03471 | 0.06985 | 1.24e-2 | 1.01336 | 4.441e-16 | 6.618e-16 | 300 / 300 / 300 |
+| `keyoff64` | 1 | 0.02702 | 0.02702 | 0.02644 | 0.05345 | 0 | 1.00027 | 2.220e-16 | 1.210e-15 | 3 / 3 / 3 |
+| `keyoff64` | 100 | 0.03514 | 0.03514 | 0.03472 | 0.06986 | 0 | 1.01335 | 2.220e-16 | 1.229e-15 | 300 / 300 / 300 |
+
+### Controls (`--no-bound`)
+
+| arm | N | control excess | A(N) of the bounded run | ratio | above A(N)? | control's largest E_n | above the per-step limit? (information) |
+|---|---:|---:|---:|---:|---|---:|---|
+| `keyon32` | 1 | 9.015e-8 | 8.716e-8 | 1.034 | yes | 5.977e-8 | no |
+| `keyon32` | 100 | 2.047e-2 | 3.414e-6 | 6.0e3 | yes | 4.006e-4 | yes |
+| `keyon32tr32` | 1 | 1.238e-7 | 4.438e-7 | 0.279 | **no** | 6.983e-8 | no |
+| `keyon32tr32` | 100 | 2.047e-2 | 2.835e-5 | 7.2e2 | yes | 4.006e-4 | yes |
+| `keyon64` | 1 | 6.043e-8 | 1.087e-15 | 5.6e7 | yes | 6.043e-8 | yes |
+| `keyon64` | 100 | 2.047e-2 | 6.751e-14 | 3.0e11 | yes | 4.006e-4 | yes |
+| `keyoff64` | 1 | 6.043e-8 | 1.432e-15 | 4.2e7 | yes | 6.043e-8 | yes |
+| `keyoff64` | 100 | 2.047e-2 | 1.247e-13 | 1.6e11 | yes | 4.006e-4 | yes |
+
+- **All FP32, N = 1: not scored.** Its control stays inside A(1), so the check cannot tell a working limiter from none. The bounded run itself is below A(1).
+- **FP32 hydro with FP64 tracers, N = 1: scored, but marginal.** The control is only 3.4 % above A(1). The two FP64 controls show what one step without the limiter does apart from FP32 rounding: 6.04e-8, which is 0.69 of this arm's A(1). So this control passes the limit only together with FP32 rounding, and its largest E_n stays inside the per-step limit. The N = 100 check is the evidence for this setting.
+- At N = 100 every control is far above A(N) and above the per-step limit.
+
+### Examples of section 6 on CUDA
+
+`keyon32`, `keyon64` and `keyoff64` give the values of section 6: full cell, C_s 0 before and 0.3 after, no excess; donor cut, C + C_s = 2.6, excess 0.111.
+
+### Not covered
+
+- Stretched x1 grids, all cubed-sphere faces, and 3-D grids.
+- Decks other than the bound deck: 32 x 8 cells, two blocks in x2, 100 steps, explicit rk3, wind 10 m/s.
+- Runs with C + C_s above the limit.
+- Repeats: each run was made once.
+- CPU scoring of these four arms.
