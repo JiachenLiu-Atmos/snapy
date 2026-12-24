@@ -33,9 +33,10 @@ setup_test(test_acoustic_filter_increment)
 add_test(NAME test_acoustic_filter_increment_mp.${buildl}
   COMMAND torchrun --standalone --no-python --nproc-per-node=2
     $<TARGET_FILE:test_acoustic_filter_increment.${buildl}>)
-# a rounding-size change of the initial state must stay at rounding size (#469)
-# and a cloud of rounding size must not close its donor, on the CPU and on CUDA
-foreach(case rounding trace_donor)
+# a rounding-size change of the initial state must stay at rounding size (#469),
+# a trace cloud must not change the pressure with dynamics.perturbation off, and
+# a cloud of rounding size must not close its donor, on the CPU and on CUDA
+foreach(case rounding trace_cloud trace_donor)
   add_test(NAME test_acoustic_filter_increment_${case}.${buildl}
     COMMAND test_acoustic_filter_increment.${buildl} --case ${case})
   add_test(NAME test_acoustic_filter_increment_${case}_cuda.${buildl}
@@ -47,6 +48,7 @@ endforeach()
 set_tests_properties(test_acoustic_filter_increment.${buildl}
   test_acoustic_filter_increment_mp.${buildl}
   test_acoustic_filter_increment_rounding.${buildl}
+  test_acoustic_filter_increment_trace_cloud.${buildl}
   test_acoustic_filter_increment_trace_donor.${buildl}
   PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
   ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
@@ -830,6 +832,11 @@ set_tests_properties(test_acoustic_sphere_graph_python PROPERTIES SKIP_RETURN_CO
 snapy_add_python_test(test_pert_tracer_walls SCRIPT test_acoustic_coupling.py
   ARGS --case tracer_walls TIMEOUT 120 LABELS "python;scalar;perturbation")
 snapy_add_python_test(test_acoustic_coupling TIMEOUT 300 LABELS "python;hydro;perturbation")
+# #470: a resting stratified column stays at rest with the filter and the vertical solve on
+foreach(case rest band quiet thin)
+  snapy_add_python_test(test_acoustic_filter_rest_${case} SCRIPT test_acoustic_filter_rest.py
+    ARGS --case ${case} TIMEOUT 900 LABELS "python;hydro;implicit")
+endforeach()
 # lane 5 (#436): the perturbation form on the cubed sphere, one case per promise
 foreach(case admission reference rest seam x1face cache gravity_work total_sources graph)
   snapy_add_python_test(test_pert_sphere_${case} SCRIPT test_pert_sphere.py

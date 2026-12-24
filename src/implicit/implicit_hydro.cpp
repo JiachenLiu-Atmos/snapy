@@ -148,11 +148,17 @@ void ImplicitHydroImpl::reset() {
       register_buffer("dry_clamp_step", torch::zeros({1}, torch::kFloat64));
 }
 
+bool ImplicitHydroImpl::keeps_factors() const {
+  return phydro->options->acoustic_filter() &&
+         options->matrix() == VicMatrix::full;
+}
+
 void ImplicitHydroImpl::prepare(torch::Device device, torch::Dtype dtype,
                                 at::IntArrayRef shape,
                                 std::optional<torch::Dtype> retry_dtype) {
   auto opts = torch::TensorOptions().dtype(dtype).device(device);
   ensure_workspace(shape, opts);
+  if (keeps_factors()) ensure_factors_();
   if (retry_dtype) {  // the FP64 stage's scratch, swapped in as in its call
     swap_scratch_();
     ensure_workspace(shape, opts.dtype(*retry_dtype));
@@ -196,6 +202,7 @@ void ImplicitHydroImpl::ensure_workspace(at::IntArrayRef wshape,
     }
   };
 
+  if (needs_reset(_a, abc_shape)) _factored = false;
   maybe_resize(_a, abc_shape);
   maybe_resize(_b, abc_shape);
   maybe_resize(_c, abc_shape);
@@ -220,6 +227,22 @@ void ImplicitHydroImpl::ensure_workspace(at::IntArrayRef wshape,
   if (!_stage_failed.defined() || _stage_failed.sizes().vec() != st_shape ||
       _stage_failed.device() != wopts.device())
     _stage_failed = torch::zeros(st_shape, b8);
+}
+
+void ImplicitHydroImpl::ensure_factors_() {
+  auto fits = [&](torch::Tensor const& t, int64_t n) {
+    return t.defined() && t.dtype() == _delta.dtype() &&
+           t.device() == _delta.device() && t.size(1) == _delta.size(1) &&
+           t.size(2) == _delta.size(2) && t.size(3) == n;
+  };
+  int64_t n = _delta.size(3);
+  if (!fits(_pivot, 2 * n))
+    _pivot = torch::empty({1, _delta.size(1), _delta.size(2), 2 * n},
+                          _delta.options());
+  if (!fits(_z0, n)) {
+    _z0 = torch::empty_like(_delta);
+    _z1 = torch::empty_like(_delta);
+  }
 }
 
 torch::Tensor ImplicitHydroImpl::col_status() const { return _status; }
@@ -311,7 +334,8 @@ torch::Tensor ImplicitHydroImpl::forward(torch::Tensor du, torch::Tensor w,
 
 torch::Tensor ImplicitHydroImpl::forward_stage(
     torch::Tensor du, torch::Tensor w, torch::Tensor gamma, StepDt dt,
-    FluxRegister* reg, StepDt post_dt, torch::Tensor const& retry) {
+    FluxRegister* reg, StepDt post_dt, torch::Tensor const& retry,
+    torch::Tensor const& base) {
   auto eb = phydro->pmb->eb_geometry();
   TORCH_CHECK(eb || phydro->options->grav(),
               "[ImplicitHydro] forcing does not have const-gravity");
@@ -334,6 +358,11 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
   } swap{this, retry.defined()};
   if (swap.on) swap_scratch_();
   ensure_workspace(w.sizes(), w.options());
+  // one use per kept factorisation: the second solve of the same stage
+  bool keep = !retry.defined() && !base.defined() && keeps_factors();
+  bool reuse = !retry.defined() && base.defined() && _factored;
+  if (keep) ensure_factors_();
+  if (!retry.defined()) _factored = keep;
   _du0.copy_(du);
   _mass_corr.zero_();
 
@@ -401,7 +430,8 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
         .add_input(_delta)
         .add_owned_input(face_lo.index(interior))
         .add_owned_input(face_hi.index(interior))
-        .add_owned_input(per_column(status_in));  // written per column
+        .add_owned_input(per_column(status_in))  // written per column
+        .add_input(keep || reuse ? _pivot : _delta);
     return cfg;
   };
   auto iter = vic_config().build();
@@ -456,9 +486,11 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     auto entry = [&](torch::Tensor const& t) {
       return t.view({nx3, nx2, nx1, m, m}).select(-2, 0).select(-1, m - 1);
     };
-    entry(_a).sub_(dt.divide(rx_mid));
-    entry(_b).sub_(dt.divide(rx_lo));
-    entry(_c).sub_(dt.divide(rx_hi));
+    if (!reuse) {
+      entry(_a).sub_(dt.divide(rx_mid));
+      entry(_b).sub_(dt.divide(rx_lo));
+      entry(_c).sub_(dt.divide(rx_hi));
+    }
     rx_mass0 = _du0[IDN].index(in3).clone();
     if (du.size(0) > ICY)
       rx_mass0 += _du0.narrow(0, ICY, du.size(0) - ICY).sum(0).index(in3);
@@ -472,6 +504,7 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     prm.stage = s;
     prm.n = options->size();
     prm.woodbury = woodbury;
+    prm.keep = keep;
     // V3 C4: a device dt is read by the kernels (vic_stage_run); a host dt
     // is passed by value
     if (dt.on_device()) {
@@ -490,7 +523,9 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     }
     return prm;
   };
-  at::native::vic_stage(du.device().type(), iter, stage(VicStage::assemble, 0));
+  if (!reuse)
+    at::native::vic_stage(du.device().type(), iter,
+                          stage(VicStage::assemble, 0));
   torch::Tensor grad, wall_vector, explicit_tangent, lower_pressure, wall_rate;
   int m = options->size();
   auto cellshape = std::vector<int64_t>{
@@ -545,13 +580,15 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
   // x = y - Z (I + V^T Z)^{-1} V^T y, T y = r, T Z = U. One factorisation of
   // T per column solves y and both columns of Z (they depend on T only)
   bool woodbury = radial_exact && nx1 >= 3;
+  auto solve = reuse ? VicStage::resolve : VicStage::solve;
   if (!woodbury) {
-    at::native::vic_stage(du.device().type(), iter, stage(VicStage::solve, 0));
+    at::native::vic_stage(du.device().type(), iter, stage(solve, 0));
   } else {
     // the 2x2 correction runs in the kernel, after the back substitution of
     // each column (V3 I-5), with its wall coefficients one value per column
     int nx2 = pcoord->options->nx2(), nx3 = pcoord->options->nx3();
-    auto z0 = torch::empty_like(_delta), z1 = torch::empty_like(_delta);
+    auto z0 = keep || reuse ? _z0 : torch::empty_like(_delta);
+    auto z1 = keep || reuse ? _z1 : torch::empty_like(_delta);
     auto it = vic_config()
                   .add_input(z0)
                   .add_input(z1)
@@ -559,7 +596,28 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
                   .add_owned_input(per_column(rx_t1.expand({nx3, nx2})))
                   .build();
     at::native::vic_stage(du.device().type(), it,
-                          stage(VicStage::solve, 0, /*woodbury=*/true));
+                          stage(solve, 0, /*woodbury=*/true));
+  }
+
+  // #470: the solve is linear in its right-hand side, so the solution for
+  // base + du is base plus the solution for du. Shifting the solution and the
+  // right-hand side together leaves the requested transfers those of du, and
+  // the clamps below see what a donor really holds.
+  if (base.defined()) {
+    auto shift = base.clone();
+    coord_vec_raise_(shift.narrow(0, IVX, 3), cos_theta);
+    pcoord->prim2local1_(shift);
+    auto cells = shift.index(interior);
+    auto total = cells[IDN].clone();
+    if (du.size(0) > ICY)
+      total += cells.narrow(0, ICY, du.size(0) - ICY).sum(0);
+    auto solved = vectors(_delta);
+    solved[0].add_(total);
+    solved.narrow(0, 1, m - 2).add_(cells.narrow(0, IVX, m - 2));
+    solved[m - 1].add_(cells[IPR]);
+    if (rx_mass0.defined()) rx_mass0 += total;
+    du.add_(shift);
+    _du0.add_(base);
   }
 
   if (eb) {

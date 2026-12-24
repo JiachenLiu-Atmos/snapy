@@ -3,7 +3,7 @@
 Examples (build the same Straka and Bryan example drivers in both trees)::
 
     python docs/derivations/acoustic_cases.py --case straka --cfl 0.9 --output runs/main/straka/straka.yaml --build build-main
-    python docs/derivations/acoustic_cases.py --case straka --cfl 1.8 --acoustic-filter --output runs/filtered/straka/straka.yaml --build build
+    python docs/derivations/acoustic_cases.py --case straka --cfl 1.5 --acoustic-filter --output runs/filtered/straka/straka.yaml --build build
 """
 
 import argparse

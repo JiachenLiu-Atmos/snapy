@@ -7,9 +7,11 @@
 //
 // --case rounding, one rank: a rounding-size change of the initial pressure
 // must stay at rounding size over five cycles (#469).
+// --case trace_cloud: with dynamics.perturbation off, a cloud far below the
+// rounding level of the cell's mass must not change the pressure (#469).
 // --case trace_donor: the library's kernel must give the same transfer with
 // and without a rounding-level cloud, in FP64 and FP32.
-// Both run on the device named by DEVICE and exit with 125 without CUDA.
+// All run on the device named by DEVICE and exit with 125 without CUDA.
 #include <snap/snap.h>
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
@@ -40,7 +42,8 @@ constexpr double gravity = -9.8;
 
 // The case the #453 measurement used: six cubed-sphere panels, the implicit
 // column solve, FP64 data and a CFL that activates the filter.
-Mesh build(int processes, torch::Device device = torch::kCPU) {
+Mesh build(int processes, torch::Device device = torch::kCPU,
+           bool perturbation = true) {
   auto cfg = YAML::Load(R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -75,6 +78,10 @@ sedimentation: {radius: {}, density: {}, const-vsed: {H2O(l): -2.}}
 forcing: {const-gravity: {grav1: -9.8}, diffusion: {nu_iso: 2., kappa_iso: 1.}}
 )");
   cfg["distribute"]["blocks_per_process"] = 6 / processes;
+  if (!perturbation) {
+    cfg["dynamics"]["perturbation"] = false;
+    cfg["dynamics"].remove("reference-column");
+  }
 
   char path[] = "/tmp/snapy-acoustic-increment-XXXXXX";
   int fd = mkstemp(path);
@@ -105,7 +112,9 @@ torch::Tensor uniform_dyes() {
 }
 
 // nudge is a relative change of the initial pressure, with a varying sign.
-MeshVariables initial(Mesh mesh, double nudge = 0.) {
+// A nonnegative trace replaces the cloud: this share in every fifth cell
+// along each axis, none in the others.
+MeshVariables initial(Mesh mesh, double nudge = 0., double trace = -1.) {
   MeshVariables state(mesh->blocks.size());
   for (size_t i = 0; i < state.size(); ++i) {
     auto block = mesh->blocks[i];
@@ -132,6 +141,10 @@ MeshVariables initial(Mesh mesh, double nudge = 0.) {
     w[IVZ].copy_(.3 * (.5 * phase).cos());
     w[ICY].copy_(.01 + .0002 * phase.cos());
     w[ICY + 1].copy_(.001 + .0001 * phase.sin());
+    if (trace >= 0.) {
+      auto cell = x + y + line(0, co->nc1()).view({1, 1, -1}) + panel;
+      w[ICY + 1].copy_(trace * (cell.remainder(5.) == 0.));
+    }
     auto dye = (.02 + .01 * phase.sin()).unsqueeze(0);
     state[i]["scalar_r"] = torch::cat(
         {dye, uniform_dyes().expand({4, co->nc3(), co->nc2(), co->nc1()})});
@@ -256,9 +269,16 @@ bool require_equal(torch::Tensor const &local, torch::Tensor const &split,
 }
 
 // The owned pressure of every block after each of five RK3 cycles.
-std::vector<torch::Tensor> pressures(double nudge, torch::Device device) {
-  auto mesh = build(1, device);
-  auto state = initial(mesh, nudge);
+std::vector<torch::Tensor> pressures(torch::Device device, bool perturbation,
+                                     double nudge, double trace = -1.) {
+  auto mesh = build(1, device, perturbation);
+  TORCH_CHECK(mesh->blocks.front()->phydro->options->perturbation() ==
+              perturbation);
+  auto state = initial(mesh, nudge, trace);
+  if (trace > 0.) {
+    auto cloud = state[0]["hydro_w"][ICY + 1].max().item<double>();
+    TORCH_CHECK(cloud > .5 * trace && cloud < 2. * trace, "cloud ", cloud);
+  }
   std::vector<torch::Tensor> result;
   for (int cycle = 1; cycle <= 5; ++cycle) {
     mesh->set_cycle(cycle);
@@ -275,20 +295,37 @@ std::vector<torch::Tensor> pressures(double nudge, torch::Device device) {
   return result;
 }
 
-// The cloud evaporates in the first cycle and leaves residues of about
-// 1e-19 in cells that rounding selects. They must not steer the filter.
-void rounding(torch::Device device) {
-  auto a = pressures(0., device);
-  auto b = pressures(std::numeric_limits<double>::epsilon(), device);
+// The largest pressure difference over the five cycles.
+double largest(std::vector<torch::Tensor> const &a,
+               std::vector<torch::Tensor> const &b) {
   double worst = 0.;
   for (size_t c = 0; c < a.size(); ++c) {
     TORCH_CHECK(a[c].isfinite().all().item<bool>());
+    TORCH_CHECK(b[c].isfinite().all().item<bool>());
     auto d = (a[c] - b[c]).abs().max().item<double>();
     std::cout << "cycle " << c + 1 << " max |dp| = " << d << " Pa" << std::endl;
     worst = std::max(worst, d);
   }
+  return worst;
+}
+
+// The cloud evaporates in the first cycle and leaves residues of about
+// 1e-19 in cells that rounding selects. They must not steer the filter.
+void rounding(torch::Device device) {
+  auto worst =
+      largest(pressures(device, true, 0.),
+              pressures(device, true, std::numeric_limits<double>::epsilon()));
   TORCH_CHECK(worst > 0., "the initial pressure change was lost");
   TORCH_CHECK(worst < 1.e-6, "a rounding-size change grew to ", worst, " Pa");
+}
+
+// The full state holds the cloud itself here, not a departure. A few cells
+// lose all of theirs within a stage, which must not close them as donors.
+void trace_cloud(torch::Device device) {
+  auto worst = largest(pressures(device, false, 0., 0.),
+                       pressures(device, false, 0., 1.e-19));
+  TORCH_CHECK(worst < 1.e-6, "a trace cloud moved the pressure by ", worst,
+              " Pa");
 }
 
 // Eight owned donors with cloud y and increment d inside a ghost layer that
@@ -382,7 +419,9 @@ int main(int argc, char **argv) {
   torch::set_num_interop_threads(1);
   if (argc == 3 && std::string(argv[1]) == "--case") {
     std::string name = argv[2];
-    TORCH_CHECK(name == "rounding" || name == "trace_donor", "no case ", name);
+    TORCH_CHECK(
+        name == "rounding" || name == "trace_cloud" || name == "trace_donor",
+        "no case ", name);
     TORCH_CHECK(get_world_size() == 1, "run one case with one rank");
     auto wanted = std::getenv("DEVICE");
     auto device = torch::Device(wanted ? wanted : "cpu");
@@ -392,13 +431,16 @@ int main(int argc, char **argv) {
     }
     if (name == "rounding") {
       rounding(device);
+    } else if (name == "trace_cloud") {
+      trace_cloud(device);
     } else {
       trace_donor<double>(device);
       trace_donor<float>(device);
     }
     return 0;
   }
-  TORCH_CHECK(argc == 1, "usage: ", argv[0], " [--case rounding|trace_donor]");
+  TORCH_CHECK(argc == 1, "usage: ", argv[0],
+              " [--case rounding|trace_cloud|trace_donor]");
   TORCH_CHECK(get_world_size() == 1 || get_world_size() == 2,
               "run with one or two ranks");
   bool ok = true;

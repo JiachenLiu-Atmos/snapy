@@ -10,9 +10,9 @@ still propagate. If the result depends on acoustic arrival times, shocks or
 small-scale symmetry, check the error against an unfiltered run.
 
 The filter is **off by default**. A configured CFL of 0.9 or less in a
-plane, or 0.7 or less in a 3D box, bypasses the correction. At 1.8 the
-correction has full strength.
-This doubles the requested acoustic step relative to a run at 0.9 for the
+plane, or 0.7 or less in a 3D box, bypasses the correction. The largest
+accepted CFL is 1.5 (see :ref:`acoustic-filter-limit`). This lengthens the
+requested acoustic step by a factor of 1.67 relative to a run at 0.9 for the
 same state. Explicit diffusion and particle transport retain their own limits.
 The linear stability limit, the number of accepted steps and elapsed
 time are separate measurements.
@@ -42,7 +42,7 @@ boundary conditions. The benchmark commands below generate complete decks.
      implicit-scheme: 0
      execution: eager
      redo: true
-     cfl: 1.8
+     cfl: 1.5
    forcing:
      const-gravity: {grav1: -9.8}
 
@@ -196,14 +196,45 @@ Here :math:`F_{if}` is outward and includes the horizontal stress
 correction described below when VIC and filtering are active at large CFL.
 The mass exchange reads the completed native increment after flux limiting,
 diffusion, sedimentation and any vertical implicit correction. With
-tracers it waits for the matching scalar increment. User stage forcings
-and RK combination follow the filter. The last stage then applies
-saturation adjustment and any registered kinetics.
+tracers it waits for the matching scalar increment.
+
+With the vertical implicit correction on, the filter's exchange goes through
+the same column solve again. Let :math:`X` be the increment after the solve,
+:math:`\mathcal F` the filter and :math:`\mathcal V` the solve with this
+stage's matrix. The stage uses
+
+.. math::
+
+   X + \mathcal V\left(\mathcal F(X) - X\right) .
+
+Without the second solve the vertical momentum still matches the pressure
+before filtering, and in a stratified column that mismatch feeds short
+gravity waves at every step. The second solve moves tracers and species with
+its vertical mass transfer, and its transfers, clamps and failures are booked
+like those of the first. Coriolis and metric terms use the first solve's mass
+transfer only.
+
+Each filtered stage therefore solves every column twice, with the same matrix.
+With ``implicit-scheme: 9`` the first solve keeps its factors, and the second
+only substitutes its own right-hand side. With ``implicit-scheme: 1`` the
+second solve assembles and factors the matrix again. Each solve decides on its
+own which columns need the FP64 retry of an FP32 solve, and a retried column
+always builds its own factors.
+
+User stage forcings and RK combination follow the filter. The last stage
+then applies saturation adjustment and any registered kinetics.
 Each RK stage uses its own current primitive state.
 The stage's Euler candidate becomes :math:`U'_i+\delta U_i+\Delta U_i`,
-with the additional exchange :math:`\Delta U_i` defined below. The method
-uses no elliptic solve. It leaves registered face fluxes unchanged, so a
-regional budget based only on face fluxes misses the extra transfers.
+with the additional exchange :math:`\Delta U_i` defined below. With the
+vertical implicit correction on, :math:`\mathcal V(\Delta U)_i` replaces
+:math:`\Delta U_i`. The method uses no elliptic solve.
+
+The filter's own exchange is not added to the registered face fluxes in any
+direction, so a regional budget based only on face fluxes misses it. The
+second column solve does change the registered :math:`x_1` flux. It adds its
+vertical transfers of dry air, species and tangential momentum to those of the
+first solve. Its changes in vertical momentum and energy are recorded as cell
+sources, like the first solve's.
 
 For the ideal-moist EOS, let :math:`Y_s=\rho_s/\rho`,
 :math:`\rho=\sum_s\rho_s`, :math:`\boldsymbol u=\boldsymbol m/\rho`
@@ -281,15 +312,101 @@ the conservative exchange. The ideal uniform-grid operator on :math:`r` is
 
    a(C)=\begin{cases}
       0 & 0<C\le C_0,\\
-      \dfrac{1-(C_0/C)^2}{1-(C_0/1.8)^2} & C_0<C\le1.8,
+      \dfrac{1-(C_0/C)^2}{1-(C_0/1.8)^2} & C_0<C\le1.5,
    \end{cases}
    \qquad \mathcal S=I+a(\mathcal T-I).
 
 The ramp follows the inverse square of the desired step since the wave
 frequency scales as the square root of the pressure response. A shorter
-last step or a retry retains the configured strength. The code rejects a
-configured CFL above 1.8. Reduce the CFL if retries or solution differences
-grow. Set ``acoustic-filter: false`` for an unfiltered control.
+last step or a retry retains the configured strength. The 1.8 in the ramp
+sets the strength and is not a limit. At the largest accepted CFL of 1.5 the
+strength is 0.85 in a plane and 0.92 in a box. Set ``acoustic-filter: false``
+for an unfiltered control.
+
+.. _acoustic-filter-limit:
+
+Limit on the configured CFL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The code rejects a configured CFL above 1.5, at every aspect ratio. This is an
+interim limit, see `#483 <https://github.com/chengcli/snapy/issues/483>`_ and
+`#486 <https://github.com/chengcli/snapy/issues/486>`__. The aspect ratio is the
+horizontal cell size divided by the vertical one, :math:`N` is the buoyancy
+frequency, and rates are factors per step.
+
+**Tested range.** At 1.5 the limit is tested for an aspect ratio of 1.25 or
+more, in uniform diagonal wind at a total Mach number of 0.5 to 0.64, with
+:math:`N\Delta t` of 0.05 and 0.2, on CPU in FP64. This does not cover
+:math:`N\Delta t` above 0.2 or faster wind. The code does not check the aspect
+ratio.
+
+**Below 1.25.** With VIC, a wave of three cells can grow at the limit. At a CFL
+of 1.5, Mach 0.64 and :math:`N\Delta t=0.2` its rate is:
+
+============ ===== =======
+Aspect ratio Rate  Result
+============ ===== =======
+0.5          1.037 grows
+0.7          1.035 grows
+1            1.008 grows
+1.1          0.995 decays
+1.25         0.973 decays
+============ ===== =======
+
+Without the second column solve of
+`#480 <https://github.com/chengcli/snapy/pull/480>`_ (main ``26c5f0c8``) the wave
+decays in all three growing cases. An earlier check had put the lowest onset
+found at low aspect ratio at a CFL of 1.51, just above the limit. The table shows
+that the wave can already grow at 1.5. An aspect ratio of 0.25 at
+:math:`N\Delta t=0.2` has not been measured, because that column does not stay
+steady.
+
+**Wide cells.** At rest, in a column of 26 levels with cells 20 times wider than
+high and :math:`N\Delta t\approx0.2`, a wave of three cells along each horizontal
+direction grows by 6% per step at a CFL of 1.8 and decays at 1.7.
+
+**Growth in uniform wind, on both codes.** The limit of 1.5 is set by the wave of
+three cells. It does not remove a second growth, mostly in waves of about 6 cells,
+which occurs with the second column solve (#480) and without it (main).
+
+Setup: aspect ratio 20, :math:`N\Delta t=0.2`, uniform wind, dry isothermal
+column, CPU, FP64, #480 at ``68685e3e`` against main ``26c5f0c8``, the same step
+on both codes. Each rate is the growth per step (the factor minus 1) of the
+fastest wave over the winds run. At 144 and 192 levels only the three fastest
+winds were run. The layer thickness depends on the wind; the depth is for the
+wind of the #480 column.
+
+====== ========== ====== ====== =====
+Levels Depth (km) #480   main   Ratio
+====== ========== ====== ====== =====
+48     8.3        0.0090 0.0087 1.03
+60     9.2        0.021  0.0081 2.63
+72     11.1       0.033  0.016  2.12
+96     14.8       0.049  0.035  1.40
+144    22.1       0.062  0.055  1.14
+192    29.5       0.067  0.063  1.07
+====== ========== ====== ====== =====
+
+In columns of 60 and 72 levels (9 to 11 km) the second column solve makes the
+fastest wave grow more than twice as fast. At 192 levels both codes reach 6 to 7%
+per step and the rates were still rising, so this is not an upper bound. Only the
+ratio has converged, to about 1.07. At rest, in the same columns of 48, 72 and 96
+levels, only main grows, by 0.0012 to 0.0018 per step. The cause is unknown. The
+winds were along x2 and at 45 degrees, up to Mach 0.6, see
+`this comment on #486 <https://github.com/chengcli/snapy/issues/486#issuecomment-8019233617>`__.
+
+**Slow growth at rest.** On a C24 sphere with 8 levels at rest,
+:math:`N\Delta t` about 28 and a CFL of 1.5, a small pressure pulse grows by a
+factor of 1.033 per step with the second column solve, against 1.019 on main
+before it, see `#485 <https://github.com/chengcli/snapy/issues/485>`_.
+
+**Not tested.** Other wind angles, wind at an aspect ratio above 20, wind or
+temperature that varies with height, columns from real decks, moisture, rotation,
+the sphere with wind, and FP32 and CUDA with wind. Reduce the CFL if retries or
+solution differences grow.
+
+Results at a CFL of 1.8 on this page were measured before the limit was
+lowered from 1.8 to 1.5. The current code rejects that setting.
 
 Vertical plane
 ~~~~~~~~~~~~~~
@@ -374,9 +491,11 @@ linearized column update is
 
 Only the matrix uses the weighted time step. The filter projects the
 completed increment, including the column update and subsequent native
-sources, and exchanges mass **at fixed height**. The RK combination
-then weights the result. This ordering preserves the native vertical
-transport, its work and its tracer correction.
+sources, and exchanges mass **at fixed height**. A second column solve with
+the same matrix then takes this exchange as its right-hand side, so that the
+vertical momentum follows the filtered pressure. The RK combination weights
+the result. The first solve's vertical transport, its work and its tracer
+correction stay in the increment, and the second solve adds its own.
 
 In a vertical plane, sum the coefficients over the vertical offsets.
 Writing :math:`L` for a shift by one horizontal cell gives
@@ -389,8 +508,9 @@ Writing :math:`L` for a shift by one horizontal cell gives
 In 3D, restrict :math:`Q` and the final pair transfers to the four
 horizontal face neighbors. The original strength ramp still applies.
 The response to any purely vertical wave is unity, and a single
-column bypasses the filter. No vertical packet exchange or additional
-vertical gravity work is needed in this mode.
+column bypasses the filter. The filter itself needs no vertical packet
+exchange or gravity work in this mode. The second column solve accounts for
+the work of the mass it moves vertically.
 
 Horizontal momentum at large CFL
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -431,14 +551,14 @@ pressure. The full reduction applies through :math:`s=0.05`. The original
 stress is recovered at :math:`s\geq0.10`, on vertical faces and for
 :math:`C\leq1.2`. This empirical cap leaves a margin below the observed
 onset of alternating growth near CFL 1.32 in the C48 test. It gives
-:math:`\beta_0=0.8` at CFL 1.5 and :math:`2/3` at CFL 1.8.
+:math:`\beta_0=0.8` at CFL 1.5, the largest accepted value.
 
 The filter strength and :math:`\beta_0` stay fixed across ranks, RK stages
 and retries. A shorter step due to vertical advection, settling, an output
 time or a retry reduces the impulse, but retains the same fraction of the
-velocity-jump stress. For example, with :math:`C=1.8` and an actual
+velocity-jump stress. For example, with :math:`C=1.5` and an actual
 horizontal acoustic Courant number :math:`C_h=0.9`, the low-Mach stress
-contributes :math:`\beta_0 C_h=0.6`. Configuring :math:`C=0.9` instead
+contributes :math:`\beta_0 C_h=0.72`. Configuring :math:`C=0.9` instead
 would retain the full stress at the same step. For a timestep refinement
 study, record the configured CFL and the accepted steps separately.
 Holding the CFL fixed while clipping the timestep isolates time integration
@@ -502,7 +622,11 @@ and FP64. An FP32 threshold at the FP32 epsilon would also release cells with
 a thin real cloud. The floor therefore does not cover larger FP32 residues:
 when the reference column itself holds cloud, the saturation write-back of a
 ``perturbation`` run can leave fractions near :math:`10^{-10}`, about one
-FP32 rounding step of the reference cloud.
+FP32 rounding step of the reference cloud. Nor does it cover a share just
+above :math:`\varepsilon`, in FP64 as well as FP32. If such a species is
+decreasing, it can still limit :math:`B_i` to a small part of
+:math:`\rho_i`, or to zero, and so close the cell as a donor. A share of
+:math:`5.9\times10^{-16}` has been observed to do so in FP64.
 
 Take the sign of the weight **before** selecting the donor. A positive
 :math:`M_{ij}` uses donor :math:`d=j`, a negative one uses :math:`d=i`.
@@ -855,12 +979,12 @@ to its FP64 perturbation solver. The nonlinear FP32 benchmarks below use HLLC.
    3D, LMARS, 0.10, 0.7577, 1.9091
    3D, LMARS, 0.15, 0.7463, 1.8364
 
-At rest in 2D the ratio of the sampled ceilings is 1.88. The target
-of 1.8 uses margin relative to the unfiltered working CFL of 0.9. The
-script also samples intermediate configured CFLs along the ramp. These
-periodic estimates omit gravity, unequal spacing, panel geometry, nonlinear
-weights, clipping and phase changes. They give no universal stability bound
-for realistic meshes.
+At rest in 2D the ratio of the sampled ceilings is 1.88. The CFL of full
+strength, 1.8, uses margin relative to the unfiltered working CFL of 0.9.
+The script also samples intermediate configured CFLs along the ramp. These
+periodic estimates omit gravity, unequal spacing, panel geometry,
+nonlinear weights, clipping and phase changes. They give no universal
+stability bound for realistic meshes.
 
 With VIC, the three stage matrices differ. The script evaluates their
 RK combination directly for a dry resting fluid. It samples 389,376
@@ -872,6 +996,9 @@ At configured CFL 1.35, 1.5 and 1.8 it also checks steps shortened to
 filter coefficients fixed. The maximum spectral radius was one to
 within :math:`10^{-11}`. This separate calculation omits
 wind, explicit diffusion, particle transport and passive tracers.
+It also applies the filter after a single column solve and leaves out the
+second one, so its result does not cover the current stage with VIC. With the
+second solve, thin cells do grow at 1.8 (see :ref:`acoustic-filter-limit`).
 
 Horizontal momentum regression
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -882,6 +1009,8 @@ The initial condition adds uniform random velocity perturbations between
 0 and 0.01 m/s to the radial and second velocity components (seed 446).
 Saturation adjustment runs on the last RK3 stage. Kinetics and settling
 are off. Each run stops at the first retry or its specified step count.
+The C48 results in this section and the next were measured before the
+second column solve was added, and have not been repeated with it.
 
 .. csv-table:: Moist C48 test on a Quadro RTX 4000
    :header: "CFL", "Before the correction", "With the correction", "Initial step (s)"
@@ -900,8 +1029,8 @@ horizontal momentum component divided by the reference density, take
 over both components and the four 4-by-4 corners of each panel fell
 from 0.001269 to 0.000636 m/s in 16 steps at CFL 1.5 on CPU and CUDA.
 The original solver exceeded twice its initial RMS on step nine. The
-regression also runs 30 steps at CFL 1.8, where the RMS fell to
-0.000596 m/s on both devices. Both runs must take the
+regression runs 30 steps at this CFL, after which the RMS is
+0.000598 m/s on CPU. The run must take the
 expected acoustic step, stay below twice the initial RMS throughout
 and end below the initial RMS.
 
@@ -947,7 +1076,7 @@ At CFL 1.35 the two water errors agree to the displayed precision.
 Raising the configured CFL to 1.8 saves 16 steps but increases the water
 error by 40% and the ammonia error by 35%. For moisture-sensitive runs,
 start at 1.35 and check the quantities of interest against a smaller step
-before adopting 1.8.
+before adopting a larger one.
 
 To separate the timestep from the configured filter, a second test
 advanced the timing benchmark's restart from hour 24 to hour 27. Both
@@ -1390,7 +1519,7 @@ from the checkout containing the filter.
        python docs/derivations/acoustic_cases.py --case "$c" --build build-main \
            --cfl 0.9 --output "runs/main/$c/$c.yaml"
        python docs/derivations/acoustic_cases.py --case "$c" --build build \
-           --cfl 1.8 --acoustic-filter --output "runs/filtered/$c/$c.yaml"
+           --cfl 1.5 --acoustic-filter --output "runs/filtered/$c/$c.yaml"
        python docs/derivations/compare_acoustic.py --case "$c" \
            --reference runs/main/"$c"/*.00001.nc \
            --candidate runs/filtered/"$c"/*.00001.nc
@@ -1399,8 +1528,10 @@ from the checkout containing the filter.
    python docs/derivations/check_acoustic_filter.py
    python docs/derivations/plot_acoustic_filter.py
 
-Each run writes the deck, ``run.log``, ``run.json`` and the initial and
-final snapshots together. To repeat the bypass check, run the filtered
+The filtered runs reported above used ``--cfl 1.8``, which is now rejected.
+At 1.5 these commands take about 20% more filtered steps. Each run writes the
+deck, ``run.log``, ``run.json`` and the initial and final snapshots
+together. To repeat the bypass check, run the filtered
 Straka command at ``--cfl 0.9`` in a separate folder. To repeat the short
 two-block tests add ``--blocks 2 --tlim 8`` and select ``--solver lmars``
 or ``--solver hllc`` together with ``--recon weno5`` or ``--recon wenoz``.
@@ -1435,7 +1566,9 @@ Implementation map
   ``src/mesh/meshblock_advance.cpp`` applies it once both increments
   are complete. ``src/hydro/acoustic_filter.cpp`` selects the
   operator, exchanges fields, transforms velocities and adds gravity work.
-* ``src/hydro/hydro.cpp`` combines the acoustic and source step limits.
+* ``src/hydro/hydro.cpp`` passes the exchange through the second column solve
+  and combines the acoustic and source step limits.
+  ``src/implicit/implicit_hydro.cpp`` keeps the first solve's factors for it.
   ``src/sedimentation/sed_hydro.cpp`` supplies the terminal speed bound.
 * ``src/hydro/acoustic_filter.h`` defines ``AcousticFilter<Real>`` once for
   both precisions and devices. The host selects ``float`` or ``double``

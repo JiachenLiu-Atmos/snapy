@@ -555,7 +555,7 @@ int main(int argc, char **argv) {
   // mass transfer contribute to the filtered-minus-unfiltered budget.
   if (name == "conservation" || name == "partition") {
     for (auto solver : {"hllc", "lmars"})
-      test({Grid::sphere, solver, "wenoz", 9, "float64"}, name, true, 1.8);
+      test({Grid::sphere, solver, "wenoz", 9, "float64"}, name, true, 1.5);
   }
   if (name == "partition") {
     // Split x1 as well as x2 and x3. The filter needs all six faces

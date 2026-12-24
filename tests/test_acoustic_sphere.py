@@ -105,7 +105,7 @@ def graph():
             split=split,
             hydro_precision=precision,
             perturbation=perturbation,
-            cfl=1.8 if scheme and active else 1.2,
+            cfl=1.5 if scheme and active else 1.2,
         )
         assert state[0]["hydro_u"].dtype == getattr(torch, precision)
         frames = []
@@ -291,7 +291,7 @@ def corner_momentum(device, cfl, steps):
         mesh.set_cycle(cycle)
         dt = mesh.max_time_step(state)
         # A smaller step can mask the instability. The crossing time is
-        # about 1838 s, giving 2757 s at CFL 1.5 and 3308 s at CFL 1.8.
+        # about 1838 s, giving 2757 s at CFL 1.5.
         assert 1800 < dt / cfl < 1867, (device, cfl, cycle, dt)
         step(mesh, state, dt)
         rms = corner_rms()
@@ -302,8 +302,7 @@ def corner_momentum(device, cfl, steps):
 
 def check(device, case):
     if case == "corner_momentum":
-        corner_momentum(device, 1.5, 16)
-        corner_momentum(device, 1.8, 30)
+        corner_momentum(device, 1.5, 30)
         return
     if case == "coupled":
         for precision in ("float32", "float64"):

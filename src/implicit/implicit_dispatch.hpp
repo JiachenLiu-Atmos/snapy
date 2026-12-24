@@ -9,8 +9,10 @@
 
 namespace snap {
 
-//! the three stages of the VIC column solve
-enum class VicStage : int { assemble, solve, redistribute };
+//! the stages of the VIC column solve
+//! resolve: the column solve of another right-hand side with the factors that
+//! a solve with VicParams::keep left behind
+enum class VicStage : int { assemble, solve, redistribute, resolve };
 //! Bits of each column's status (I.rst section 7; skeleton
 //! vertical_implicit.hpp), written by the column's own thread, no atomics
 enum VicStatusBit : int32_t {
@@ -35,6 +37,7 @@ struct VicParams {
   VicStage stage = VicStage::assemble;
   int n = 3;
   bool woodbury = false;
+  bool keep = false;  //!< solve: keep the factors for a resolve
   double dt = 0., grav = 0.;
   //! V3 C4: a captured stage's device dt (a 0-dim FP64 tensor's data on the
   //! iterator's device), which the kernels read in place of dt, so one graph

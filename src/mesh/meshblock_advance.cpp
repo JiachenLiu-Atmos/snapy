@@ -213,28 +213,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
   if (pscalar->nvar() > 0) {
     keep_stage_tendency("stage.ds", _stage_ds,
                         pscalar->forward(dt, scalar_s, vars));
-    auto mass_corr = phydro->implicit_mass_correction();
-    if (mass_corr.defined() && mass_corr.numel() > 0 &&
-        vars.count("scalar_r")) {
-      // r is per dry air: move it with the clamped dry transfer, not total M
-      auto M = mass_corr[IVY];  // slot IVX+(dir+1)%3 with dir == 0 (x1 only)
-      auto r = vars.at("scalar_r");
-      int nc1 = r.size(-1);
-      // V3 S4: the shifted copies in one pad each, no zero fill
-      auto r_below = torch::constant_pad_nd(r.slice(-1, 0, nc1 - 1), {1, 0});
-      auto P = torch::where(M > 0., r_below, r) * M;
-      // cap each donor at held + inflow below, as in vic_constituent_column
-      auto held =
-          ((scalar_s + fut_scalar_ds).clamp_min(0.) * pcoord->cell_volume())
-              .to(P.options());
-      at::native::donor_cap(P.device().type(), P, held, pcoord->il(),
-                            pcoord->iu());
-      auto P_above = torch::zeros_like(P);
-      P_above.slice(-1, 0, nc1 - 1) = P.slice(-1, 1, nc1);
-      auto vol = pcoord->cell_volume();
-      if (_eb) vol = torch::where(vol > 0., vol, 1.);
-      fut_scalar_ds.add_((P - P_above) / vol);
-    }
+    phydro->carry_implicit_transfer(vars, fut_scalar_ds);
   }
   if (_eb) {
     auto const& weight = pintg->stages[stage];
@@ -265,7 +244,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
                      fut_scalar_ds);
     if (phydro->options->acoustic_filter())
       phydro->filter_acoustic_increment(vars.at("hydro_w"), fut_hydro_du, vars,
-                                        fut_scalar_ds);
+                                        fut_scalar_ds, dt);
   }
 }
 

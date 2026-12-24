@@ -110,7 +110,7 @@ PR merges and start from Zoey’s §3.3b.
 Skip exact-zero species increments and write NaN increments.
 The SNAPy lane 3 test must show a stored −0.0 survives a full
 step in an unchanged cell. CANOE-89 set Kintera v2.7.0 as
-SNAPy’s planned floor; main now requires `kintera>=2.7.4`
+SNAPy’s planned floor; main now requires `kintera>=2.7.8`
 (Kintera §3.7). Xinyue owns the dependency bump in lane 1.
 [CANOE-89](https://fridica.atlassian.net/browse/CANOE-89) ·
 [Xi’s floor confirmation](https://app.slack.com/archives/C0C2D3PCW20/p1796784419989689)
@@ -1682,9 +1682,12 @@ departures, it returns the cached saturation residual $S_h$.
 The source check below explains the distinction between a
 reference-relative residual and subtracting a cached transfer.
 B’s increment bound is $4096\,\epsilon_{64}$ for FP32 and FP64
-solves alike (`kReferenceIncrementBound`). The reference treatment,
-phase bounds, and energy-closure validation for B belong to the
-follow-up.
+solves alike (`kReferenceIncrementBound`). B’s reference
+treatment and phase bounds are in kintera 2.7.8 and
+[#464](https://github.com/chengcli/snapy/pull/464), under
+`dynamics.phase-precision: float32`. The reference rows are built
+in FP64 at setup and at restart, then cast once. The reviews of
+#464 record the energy-closure check.
 
 ##### SNAPy 3.3 Sedimentation: potential energy enters the face work once
 

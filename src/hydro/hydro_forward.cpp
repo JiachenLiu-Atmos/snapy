@@ -1530,22 +1530,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     // V3 C4: dt_corr and the posts' dt are StepDt; in a captured stage they
     // are the block's device dt (scaled on the device, bitwise the host
     // product), so the solve reads no host dt and a dt change replays
-    StepDt dt_corr = dt;
-    if (pmb->pintg->stages.size() >= 3) {
-      if (rk_stage >= 0 && rk_stage < pmb->pintg->stages.size()) {
-        dt_corr = dt.scaled(pmb->pintg->stages[rk_stage].wght2());
-      } else {
-        // Loud, but not fatal: some callers drive HydroImpl::forward directly
-        // without the stage loop (tests/test_forcing.cpp), and those must keep
-        // working. A silent fallback here would restore the full-dt operator
-        // this commit exists to remove, so say so.
-        TORCH_WARN_ONCE(
-            "[Hydro] rk_stage was not published before the implicit "
-            "correction, so it is running with the FULL dt -- the operator "
-            "this fix replaces. MeshBlockImpl::advance_local publishes it; a "
-            "caller invoking HydroImpl::forward directly will see this.");
-      }
-    }
+    StepDt dt_corr = _implicit_dt(dt);
     // face work in the operator: the solve also sees the explicit face
     // correction, so the energy it inverts is the face-form energy
     if (gravity_energy_correction.defined()) {
@@ -1615,7 +1600,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   // When tracers ride on dry mass the filter needs their provisional
   // increments too. The mesh runs it after the matching tracer transfers.
   if (options->acoustic_filter() && !has_scalars)
-    filter_acoustic_increment(w, du);
+    filter_acoustic_increment(w, du, {}, {}, dt);
   return du;
 }
 

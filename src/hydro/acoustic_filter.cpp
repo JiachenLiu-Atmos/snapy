@@ -322,7 +322,8 @@ acoustic_filter_capture() {
 }
 
 void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
-                                          Variables const &vars, Tensor ds) {
+                                          Variables const &vars, Tensor ds,
+                                          StepDt dt) {
   auto coord = pmb->pcoord;
   auto co = coord->options;
   int nz = co->nx1(), nx = co->nx2(), ny = co->nx3(), ng = co->nghost();
@@ -330,6 +331,9 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
   bool sphere = co->type() == "gnomonic-equiangle";
   double cfl = pmb->pintg->options->cfl();
   double start = box ? .7 : .9;
+  constexpr double kMaxCfl = 1.5;  // the largest configured CFL accepted
+  // Sets the filter strength, which is full at this CFL. It is not a limit.
+  constexpr double kFullStrengthCfl = 1.8;
   bool horizontal_only = static_cast<bool>(picorr);
   bool polar = co->type() == "spherical-polar";
   auto *moist = dynamic_cast<IdealMoistImpl *>(peos.get());
@@ -352,8 +356,12 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
       ng >= 3 && nz >= 3 && (nx == 1 || nx >= 3) && (ny == 1 || ny >= 3),
       "acoustic-filter requires three halo cells and at least three "
       "owned cells per active direction");
-  TORCH_CHECK(cfl > 0. && cfl <= 1.8 && pmb->options->intg()->type() == "rk3",
-              "acoustic-filter requires RK3 and a configured CFL in (0, 1.8]");
+  TORCH_CHECK(
+      cfl > 0. && cfl <= kMaxCfl && pmb->options->intg()->type() == "rk3",
+      "acoustic-filter requires RK3 and a configured CFL in (0, ", kMaxCfl,
+      "]. The limit of ", kMaxCfl,
+      " is tested for cells with a horizontal-to-vertical aspect ratio of "
+      "1.25 or more. See docs/user_guide/acoustic_filter.rst");
   if (cfl <= start || (horizontal_only && nx == 1 && ny == 1)) return;
 
   auto w = w_in.contiguous();
@@ -419,7 +427,7 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
   packet[nv + 1].copy_(coord->cell_volume_as(w));
   packet[nv + 2].copy_(-g * (coord->x1v - co->global_x1min()));
   double rate = (1. - (start / cfl) * (start / cfl)) /
-                (1. - (start / 1.8) * (start / 1.8));
+                (1. - (start / kFullStrengthCfl) * (start / kFullStrengthCfl));
   auto run = [&](auto strength) {
     using Real = decltype(strength);
     using Op = AcousticFilter<Real>;
@@ -508,11 +516,15 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
     sph_cart_to_contra_(change.narrow(0, IVX, 3), alpha, beta);
   }
   // All transfers stay on one height when x1 is implicit. The column
-  // solver has already accounted for the vertical mass and its work.
+  // solver has accounted for its own vertical mass and work, and it solves
+  // the exchange again so that the vertical momentum follows the new pressure.
   if (horizontal_only || !radial_exact_work()) {
     if (auto &sink = acoustic_filter_capture(); sink)
       sink(pmb, change, tracer_change);
-    du.add_(change);
+    if (picorr && (dt.on_device() || dt.value() > 0.))
+      _add_filter_change(w_in, du, change, vars, ds, dt);
+    else
+      du.add_(change);
     return;
   }
   // Each pair carries the cell potential. Match the parent's higher moment
