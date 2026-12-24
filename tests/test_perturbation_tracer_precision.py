@@ -16,7 +16,9 @@ combine, which does not telescope, and the total moves by ~1e-8 relative.
   default  dynamics.tracer-precision unset: hydro_u FP32, scalar_s FP64 and
            |dM|/M <= TOL
   opt-in   dynamics.tracer-precision: float32: scalar_s FP32, and the total
-           does not hold (the defect the remedy removes)
+           does not hold (the defect the remedy removes): max |dM|/M over the
+           steps > TOL. The rounding can cancel at any one step, so the last
+           step alone does not show it
 
   python test_perturbation_tracer_precision.py
 """
@@ -82,30 +84,31 @@ def total(state, cfg):
 def run(label, tracer_precision=None):
     block, state, cfg = make_case(tracer_precision)
     before = total(state, cfg)
+    worst = 0.0
     nst = len(block.intg.stages)
     for _ in range(STEPS):
         dt = block.max_time_step(state)
         for s in range(nst):
             block.forward(state, dt, s)
         assert block.check_redo(state) == 0
-    after = total(state, cfg)
-    defect = abs(after - before) / abs(before)
+        defect = abs(total(state, cfg) - before) / abs(before)
+        worst = max(worst, defect)
     print(f"{label}: hydro_u {state['hydro_u'].dtype}, "
           f"scalar_s {state['scalar_s'].dtype}, {STEPS} steps, "
-          f"|dM|/M = {defect:.3e}", flush=True)
-    return state, defect
+          f"|dM|/M = {defect:.3e}, max {worst:.3e}", flush=True)
+    return state, defect, worst
 
 
 def main():
-    state, defect = run("default")
+    state, defect, _ = run("default")
     assert defect <= TOL, f"default tracers: |dM|/M = {defect:.3e} > {TOL:.1e}"
     assert state["hydro_u"].dtype == torch.float32, state["hydro_u"].dtype
     assert state["scalar_s"].dtype == torch.float64, state["scalar_s"].dtype
 
-    state, defect = run("opt-in ", tracer_precision="float32")
+    state, _, worst = run("opt-in ", tracer_precision="float32")
     assert state["scalar_s"].dtype == torch.float32, state["scalar_s"].dtype
-    assert defect > TOL, (
-        f"opt-in FP32 tracers held the total to {defect:.3e}; the FP32 "
+    assert worst > TOL, (
+        f"opt-in FP32 tracers held the total to {worst:.3e}; the FP32 "
         "divergence and delta-form combine no longer telescope")
 
 

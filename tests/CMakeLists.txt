@@ -795,7 +795,7 @@ snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro
 # the probe needs a CUDA build and a visible device; without one it ends with
 # tests/cuda_build.py's SKIP_RETURN_CODE, which ctest then reports as skipped
 set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
-# lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
+# lane 3: a moist FP32 perturbation step converts only in the water pair's FP64 steps (R2-5) and the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
 # R2-3 (#463): the phase step solved in FP32, one case per promise
 foreach(case refusals accuracy restart)
@@ -813,6 +813,8 @@ set_tests_properties(test_lmars_fp32_nocast_python PROPERTIES SKIP_RETURN_CODE 1
 snapy_add_python_test(test_perturbation_tracer_precision TIMEOUT 300
                       LABELS "python;hydro;perturbation;fp32-dynamics")
 snapy_add_python_test(test_perturbation_kinetics TIMEOUT 300 LABELS "python;hydro;perturbation;eos")
+# R2-5: a zero density at a reference-cloud level reaches the phase step as an FP64 total of exactly 0
+snapy_add_python_test(test_perturbation_residue_clamp TIMEOUT 300 LABELS "python;hydro;perturbation")
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
 # each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
 snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240
@@ -829,6 +831,13 @@ endforeach()
 snapy_add_python_test(test_acoustic_sphere_graph SCRIPT test_acoustic_sphere.py
   ARGS --case graph TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
 set_tests_properties(test_acoustic_sphere_graph_python PROPERTIES SKIP_RETURN_CODE 125)
+# R2-4 (#444): key-on FP32 VIC on the sphere: the #419 gate against key-on
+# FP64 (dry, moist, two ranks) and the refused FP32 column solve
+snapy_add_python_test(test_vic_sphere_fp32 ARGS --case gate TIMEOUT 600
+                      LABELS "python;hydro;implicit;perturbation;parallel")
+set_tests_properties(test_vic_sphere_fp32_python PROPERTIES PROCESSORS 2)
+snapy_add_python_test(test_vic_sphere_fp32_refusal SCRIPT test_vic_sphere_fp32.py
+                      ARGS --case refusal LABELS "python;hydro;implicit;perturbation")
 snapy_add_python_test(test_pert_tracer_walls SCRIPT test_acoustic_coupling.py
   ARGS --case tracer_walls TIMEOUT 120 LABELS "python;scalar;perturbation")
 snapy_add_python_test(test_acoustic_coupling TIMEOUT 300 LABELS "python;hydro;perturbation")

@@ -754,7 +754,11 @@ With `dynamics.perturbation: true` and `precision: float32`,
 RK backups, primitives and flux register: every state row is FP32,
 the grid masters and the reference are cast once into FP32 buffers,
 the flux register books in the flux dtype, and an FP32 stage performs
-no dtype conversion. The FP64 reference masters stay, read through
+no dtype conversion. #482 (R2-5) adds an exception: with the default
+`phase-precision: auto`, when the two species rows are a vapour and its
+own condensate, each stage combines those two rows in FP64 from the
+stored FP32 rows and casts them back (`MeshBlockImpl::rk_stage_pair_rows`).
+The FP64 reference masters stay, read through
 one-time cast caches. The lane 1 builder supplies the
 cell reference and face pressures. Under A2 it derives x1 face
 density or fallback face enthalpy only when a reader requires it.
@@ -1129,7 +1133,8 @@ once at setup from the deck, equilibrated through kintera’s
 `equilibrate_reference`, stored in FP64 and read through one-time cast caches;
 the #367 restart contract with the saved column; FP32 storage of every state
 row, with the flux register in the flux dtype and no dtype conversion inside an
-FP32 stage; the fused CUDA RK stage instantiated per scalar type with the delta
+FP32 stage (since #482, except the FP64 combine of a vapour and its condensate,
+L2.1); the fused CUDA RK stage instantiated per scalar type with the delta
 combine `u0 + w1 (u1 − u0) + w2 du` whenever `w0 + w1 = 1`, under the key only,
 and the same branch on the eager CPU path (`MeshBlockImpl::rk_stage_delta`);
 initial departures formed from the FP64 primitives, within one ulp32 at t = 0;
@@ -1387,7 +1392,12 @@ in its key.
 
 SNAPy skips every exact-zero returned increment, including signed
 zeros, and writes any NaN increment. An all-zero cell therefore
-has no writes. Moist Gate 1 compares the stored rows bitwise.
+has no writes. For the pair that #482 (R2-5) writes under
+`phase-precision: auto` in FP32 (SNAPy §3.2), both rules apply to the
+condensate’s increment only: the vapour takes minus the condensate’s
+stored change, so an unchanged condensate leaves the vapour’s bits
+unchanged and a NaN in the condensate reaches both rows.
+Moist Gate 1 compares the stored rows bitwise.
 Zoey’s SNAPy PR must test a stored −0.0 through one full step in an
 unchanged cell. Kintera closure (ii) and its exact-rest return test
 stay as ruled. The merged call site is `apply_phase_increments_`
@@ -1660,6 +1670,11 @@ The Newton step on δ is scalar: F′(δ) = −1 − ρ_sat,h·e^D·D′(τ)·�
 ```
 rho_v' -= delta,   rho_l' += delta     (the same T_w value of delta in both rows)
 ```
+
+This is the write-back of option B (`phase-precision: float32`). With
+the default `auto` and FP32 storage, #482 (R2-5) writes a vapour and its
+own condensate as a pair: ρ_l′ takes its increment, and ρ_v′ takes minus
+the change actually stored in ρ_l′ (`apply_phase_increments_pair_`).
 
 **Round 1 call and write-back (CANOE-79).** SNAPy uses
 Kintera option A with closure (ii). The existing FP64 solve runs
@@ -1976,7 +1991,7 @@ momentum, IPR, species) changes by exactly 0. The decks are FP64:
 `make_block` casts the block to `torch::kFloat64` (`:54-59`). The P32
 coverage that landed is the moist no-cast/capture test
 (`tests/test_perturbation_moist_no_cast.py`, 0 / 0 / 3 cross-dtype ops
-per stage, four captured steps in 3 captures bitwise with eager) and
+per stage, 6 / 6 / 13 since #482, four captured steps in 3 captures bitwise with eager) and
 the limiter write-back test
 (`PerturbationMoist.limiter_write_back_of_a_repair`, FP64 and FP32
 storage, CPU and CUDA), not a P32 rest gate. The −0.0 and NaN
@@ -2302,7 +2317,7 @@ key-on rest; `PhaseWriteBack.skips_exact_zero_writes_nan`,
 `PerturbationMoist.minus_zero_departure_survives_the_adjustment` and
 `PerturbationMoist.nan_increment_is_written` for option (b), RED/GREEN at
 `95135712` on CPU and CUDA; `test_perturbation_moist_no_cast.py` for the
-0 / 0 / 3 cross-dtype ops per stage and four captured steps taking 3
+0 / 0 / 3 cross-dtype ops per stage (6 / 6 / 13 since #482) and four captured steps taking 3
 captures bitwise with eager; `Gate1/MoistRest.*/clear_with_fallout` for
 §3.3a; and `PerturbationMoist.limiter_write_back_of_a_repair` for the limiter
 write-back, in FP64 and FP32 storage on CPU and CUDA. At `a20bc6aa`, whose

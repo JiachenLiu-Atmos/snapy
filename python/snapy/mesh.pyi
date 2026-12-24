@@ -194,6 +194,10 @@ class MeshBlock:
         """Test hook: with False, conserve-axial-momentum: exact runs without
         its closure (the flux-form Coriolis torque only)."""
         ...
+    def water_pair(self, on: bool) -> None:
+        """Test hook: with False, the vapor and its cloud take the plain FP32
+        updates, without the water-pair conservation (R2-5)."""
+        ...
     def stored_u(self, u_total: torch.Tensor) -> torch.Tensor:
         """The stored representation of a full-block state given in totals."""
         ...

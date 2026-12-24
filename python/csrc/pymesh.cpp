@@ -282,6 +282,9 @@ in totals (a new tensor): the inverse of total_u.)doc")
           py::arg("on"),
           R"doc(Test hook: with False, conserve-axial-momentum: exact runs
 without its closure (the flux-form Coriolis torque only).)doc")
+      .def("water_pair", &snap::MeshBlockImpl::set_water_pair, py::arg("on"),
+           R"doc(Test hook: with False, the vapor and its cloud take the plain
+FP32 updates, without the water-pair conservation (R2-5).)doc")
       .def("get_layout", &snap::MeshBlockImpl::get_layout)
       .def("print_cycle_info", &snap::MeshBlockImpl::print_cycle_info)
       .def("finalize", &snap::MeshBlockImpl::finalize)
