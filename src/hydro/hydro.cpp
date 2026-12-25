@@ -550,9 +550,12 @@ void HydroImpl::carry_implicit_transfer(Variables const& vars,
   // V3 S4: the shifted copies in one pad each, no zero fill
   auto r_below = torch::constant_pad_nd(r.slice(-1, 0, nc1 - 1), {1, 0});
   auto P = torch::where(M > 0., r_below, r) * M;
-  // cap each donor at held + inflow below, as in vic_constituent_column
-  auto held = ((vars.at("scalar_s") + ds).clamp_min(0.) * pcoord->cell_volume())
-                  .to(P.options());
+  // cap each donor at what it holds plus what it receives, as in
+  // vic_constituent_column: the content is passed SIGNED, so a cell the
+  // explicit update left short fills its shortfall from the inflow before it
+  // passes anything on (the cut at zero is made inside donor_cap)
+  auto held =
+      ((vars.at("scalar_s") + ds) * pcoord->cell_volume()).to(P.options());
   at::native::donor_cap(P.device().type(), P, held, pcoord->il(), pcoord->iu());
   auto P_above = torch::zeros_like(P);
   P_above.slice(-1, 0, nc1 - 1) = P.slice(-1, 1, nc1);

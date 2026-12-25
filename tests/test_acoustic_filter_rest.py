@@ -119,7 +119,10 @@ def run(
     block = mesh.blocks[0]
     z = block.module("coord").buffer("x1v").double().cpu()
     if column:
-        inner = [torch.tensor([float(x) for x in c.split()]) for c in column]
+        inner = [
+            torch.tensor([float(x) for x in c.split()], dtype=torch.float64)
+            for c in column
+        ]
         p, rho = (torch.nn.functional.pad(c.double(), (3, 3)) for c in inner)
         for c in (p, rho):  # the walls refill the ghosts
             c[:3], c[-3:] = c[3], c[-4]

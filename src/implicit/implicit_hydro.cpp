@@ -471,7 +471,7 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     // the stencil and work factors of corrected_pe_work, which the
     // post-solve remainder reads from the same object. The slope is
     // one-sided only at the column's two physical walls: an implicit scheme
-    // refuses an x1 split (HydroImpl::_apply_implicit_correction), so a VIC
+    // refuses an x1 split (HydroImpl::_solve_increment), so a VIC
     // block has no internal x1 seam and this per-block slope is the
     // one-block slope
     _gw.update_rows(key, w, nx1);

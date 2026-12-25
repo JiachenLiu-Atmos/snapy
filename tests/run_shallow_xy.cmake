@@ -26,7 +26,7 @@ configure_file("${build_dir}/bin/shallow_xy.yaml"
                "${work_dir}/shallow_xy.yaml" COPYONLY)
 
 execute_process(
-  COMMAND torchrun --no-python --nproc-per-node=4 "${build_dir}/bin/shallow_xy.${buildl}"
+  COMMAND torchrun --standalone --local-addr=127.0.0.1 --no-python --nproc-per-node=4 "${build_dir}/bin/shallow_xy.${buildl}"
   WORKING_DIRECTORY "${work_dir}"
   RESULT_VARIABLE res
 )

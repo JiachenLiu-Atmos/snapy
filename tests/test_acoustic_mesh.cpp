@@ -397,6 +397,51 @@ void horizontal_vic() {
   }
 }
 
+// The cap acts above CFL 1.2 in total-state runs as well. The filter and
+// VIC run after the horizontal face solves, so at a fixed state and step
+// the x2 and x3 fluxes of a full stage isolate the cap.
+void stress_cap() {
+  for (auto solver : {"hllc", "lmars"}) {
+    Case c{Grid::box, solver, "weno5", 9, "float64", false};
+    auto fluxes = [&](bool filter, double cfl) {
+      auto mesh = build(c, 1, 1, filter, cfl);
+      auto state = initial(mesh);
+      mesh->set_cycle(1);
+      mesh->forward(state, .15, 0);
+      auto block = mesh->blocks.front();
+      auto owned = [&](torch::Tensor flux, int dim) {
+        auto pc = block->pcoord;
+        return flux.slice(1, pc->kl(), pc->ku() + 1 + (dim == 3))
+            .slice(2, pc->jl(), pc->ju() + 1 + (dim == 2))
+            .slice(3, pc->il(), pc->iu() + 1)
+            .clone();
+      };
+      return std::vector<torch::Tensor>{owned(block->phydro->flux2(), 2),
+                                        owned(block->phydro->flux3(), 3)};
+    };
+    auto off = fluxes(false, 1.2), below = fluxes(true, 1.2);
+    auto mid = fluxes(true, 1.35), high = fluxes(true, 1.5);
+    for (int d : {0, 1}) {
+      // the normal momentum flux the cap removes
+      auto removed = [&](std::vector<torch::Tensor> const &on) {
+        return off[d][IVY + d] - on[d][IVY + d];
+      };
+      auto size = [](torch::Tensor x) { return x.abs().max().item<double>(); };
+      std::cout << c << " x" << d + 2 << " flux change in Pa at CFL 1.2, 1.35, "
+                << "1.5: " << size(removed(below)) << " " << size(removed(mid))
+                << " " << size(removed(high)) << std::endl;
+      TORCH_CHECK(torch::equal(off[d], below[d]), c,
+                  " the cap changed a flux at CFL 1.2");
+      TORCH_CHECK(size(removed(high)) > .1, c,
+                  " the cap did not act at CFL 1.5");
+      // At low Mach number the cap removes 1 - 1.2 / CFL of the stress.
+      TORCH_CHECK(torch::allclose(removed(mid) / (1. - 1.2 / 1.35),
+                                  removed(high) / (1. - 1.2 / 1.5), 0., 1.e-8),
+                  c, " the removed stress does not follow 1 - 1.2 / CFL");
+    }
+  }
+}
+
 // The difference at stage zero isolates the conservative exchange. Volume
 // weighting matters on the sphere. Use the same discrete potential as gravity.
 void budgets(Case const &c, Mesh mesh, torch::Tensor delta,
@@ -533,6 +578,10 @@ int main(int argc, char **argv) {
   }
   if (name == "horizontal_vic") {
     horizontal_vic();
+    return 0;
+  }
+  if (name == "stress_cap") {
+    stress_cap();
     return 0;
   }
   TORCH_CHECK(name == "partition" || name == "conservation" || name == "seam",

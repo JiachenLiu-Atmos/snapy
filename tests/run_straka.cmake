@@ -30,7 +30,7 @@ endif()
 file(WRITE "${work_dir}/straka.yaml" "${config}")
 
 execute_process(
-  COMMAND torchrun --no-python --nproc-per-node=2 "${build_dir}/bin/straka.${buildl}"
+  COMMAND torchrun --standalone --local-addr=127.0.0.1 --no-python --nproc-per-node=2 "${build_dir}/bin/straka.${buildl}"
   WORKING_DIRECTORY "${work_dir}"
   RESULT_VARIABLE res
 )

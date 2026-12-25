@@ -201,7 +201,7 @@ def main() -> int:
   edited = dict(fast, dt=SLOW_DT)  # its schedule key becomes the slow block's
   if fast["dt"] == slow["dt"]:
     raise AssertionError("the two netcdf blocks already collide in leg 1: test defused")
-  launch = [torchrun, "--master-port=" + env.get("MASTER_PORT", "29500"),
+  launch = [torchrun, "--standalone", "--local-addr=127.0.0.1",
             "--no-python", "--nproc-per-node=1", str(exe)]
   if args.old_exe is not None:
     args.old_exe = args.old_exe.resolve()

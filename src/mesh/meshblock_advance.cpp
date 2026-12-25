@@ -175,6 +175,23 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
       exchange_ghost_zones(vars);
     }
     _state.backup();
+    // the tracer check of check_redo (#489): each tracer's largest ratio over
+    // this block's interior at the step's start; covered cells count as 0
+    if (vars.count("scalar_r") && pscalar->nvar() > 0) {
+      auto interior = part({0, 0, 0}, PartOptions().exterior(false));
+      auto r = vars.at("scalar_r").index(interior);
+      if (_eb) {
+        auto fluid = _eb->flags.ne(2).index(
+            part({0, 0, 0}, PartOptions().exterior(false).ndim(3)));
+        r = torch::where(fluid.unsqueeze(0), r, torch::zeros({}, r.options()));
+      }
+      // fixed slots: a captured stage rewrites the same memory on replay
+      keep_stage_tendency("tracer.r_max0", _tracer_r_max0, r.amax({1, 2, 3}));
+      keep_stage_tendency("tracer.r_min0", _tracer_r_min0, r.amin({1, 2, 3}));
+    } else {
+      _tracer_r_max0 = torch::Tensor();
+      _tracer_r_min0 = torch::Tensor();
+    }
     // the EfStatus meters too: a rejected attempt's census is dropped
     for (int s = EfStatus::kPosHits; s < EfStatus::kNumSlots; ++s)
       if (pefs->slot(EfStatus::Slot(s)).defined())

@@ -52,7 +52,8 @@ def main() -> int:
   restart = {"type": "restart", "dt": RESTART_DT}
   disabled = {"type": "netcdf", "variables": ["prim"], "dt": DISABLED_DT}
   enabled = {"type": "netcdf", "variables": ["prim"], "dt": FRAME_DT}
-  launch = [torchrun, "--no-python", "--nproc-per-node=1", str(exe)]
+  launch = [torchrun, "--standalone", "--local-addr=127.0.0.1", "--no-python",
+            "--nproc-per-node=1", str(exe)]
 
   base_dir = tests_dir / "restart_dt_change_base"
   base_yaml_run = write_case(base_yaml, base_dir, BASE_TLIM, [restart, disabled])

@@ -12,7 +12,7 @@ endforeach()
 # The mesh executable defaults to the partition comparison.
 setup_test(test_acoustic_mesh)
 set(acoustic_mesh_tests test_acoustic_mesh.${buildl})
-foreach(case conservation seam bypass_3d horizontal_vic)
+foreach(case conservation seam bypass_3d horizontal_vic stress_cap)
   add_test(NAME test_acoustic_mesh_${case}.${buildl}
     COMMAND test_acoustic_mesh.${buildl} --case ${case})
   list(APPEND acoustic_mesh_tests test_acoustic_mesh_${case}.${buildl})
@@ -99,6 +99,8 @@ if(CUDA)
   setup_test(test_species_sum_cuda)
 endif()
 setup_test(test_backward_substitution)
+setup_test(test_vic_clamp_inflow)
+setup_test(test_donor_cap)
 setup_test(test_lu_failure)
 setup_test(test_redo_causes)
 setup_test(test_scalar)
@@ -244,7 +246,8 @@ endif()
 setup_parallel_test(test_x1_seam_split_mp 2)
 function(seam_arm_mp name env)
   set(_n test_x1_seam_split_mp${name}.${buildl})
-  add_test(NAME ${_n} COMMAND torchrun --no-python --nproc-per-node=2
+  add_test(NAME ${_n} COMMAND torchrun --standalone --local-addr=127.0.0.1
+                              --no-python --nproc-per-node=2
                               $<TARGET_FILE:test_x1_seam_split_mp.${buildl}>)
   set_tests_properties(${_n} PROPERTIES ENVIRONMENT "${env}")
 endfunction()
@@ -381,16 +384,24 @@ set_tests_properties(test_conservation_budget_cuda.${buildl} PROPERTIES
   ENVIRONMENT "SNAP_BUDGET_CUDA=1" SKIP_REGULAR_EXPRESSION "no CUDA")
 # E2: the budget of a Cartesian slab split in x2 over three ranks (periodic)
 add_test(NAME test_conservation_budget_mp.${buildl}
-         COMMAND torchrun --no-python --nproc-per-node=3
+         COMMAND torchrun --standalone --local-addr=127.0.0.1
+                 --no-python --nproc-per-node=3
                  $<TARGET_FILE:test_conservation_budget.${buildl}>)
 set_tests_properties(test_conservation_budget_mp.${buildl} PROPERTIES
   ENVIRONMENT "SNAP_BUDGET_MP=1;BACKEND=gloo" TIMEOUT 120)  # a mispaired edge hangs
+# every torchrun launch takes a port of its own, so ctest -j may overlap them (#467)
+add_test(NAME test_launch_port
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_launch_port.py
+                 --ctest ${CMAKE_CTEST_COMMAND} --build-dir ${CMAKE_BINARY_DIR}
+                 --source-dir ${CMAKE_SOURCE_DIR})
+set_tests_properties(test_launch_port PROPERTIES
+  TIMEOUT 120 SKIP_RETURN_CODE 125 LABELS "parallel")
 setup_parallel_test(test_exchange 2)
 setup_parallel_test(test_output_barrier 2)
 # The Gloo device must honor the selected interface rather than resolve the host.
 add_test(NAME test_gloo_invalid_interface.${buildl}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/expect_gloo_invalid_interface.py
-    torchrun --local-addr=127.0.0.1 --no-python --nproc-per-node=2
+    torchrun --standalone --local-addr=127.0.0.1 --no-python --nproc-per-node=2
     $<TARGET_FILE:test_output_barrier.${buildl}>)
 set_tests_properties(test_gloo_invalid_interface.${buildl}
   PROPERTIES ENVIRONMENT "BACKEND=gloo;GLOO_SOCKET_IFNAME=snapy_no_such_interface"
@@ -419,7 +430,8 @@ endif()
 setup_parallel_test(test_parentless_cloud_nb1_mp 2)
 if(UCX_FOUND)  # the same two ranks on Gloo, which Linux (UCX) would not reach
   add_test(NAME test_parentless_cloud_nb1_mp_gloo
-           COMMAND torchrun --no-python --nproc-per-node=2
+           COMMAND torchrun --standalone --local-addr=127.0.0.1
+                   --no-python --nproc-per-node=2
                    $<TARGET_FILE:test_parentless_cloud_nb1_mp.${buildl}>)
   set_tests_properties(test_parentless_cloud_nb1_mp_gloo PROPERTIES
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
@@ -431,6 +443,8 @@ if(UCX_FOUND)
   add_test(
     NAME test_exchange_ucx
     COMMAND torchrun
+            --standalone
+            --local-addr=127.0.0.1
             --no-python
             --nproc-per-node=2
             $<TARGET_FILE:test_exchange.${buildl}>
@@ -675,6 +689,7 @@ endif()
 snapy_add_python_test(test_outflow_stale_ghosts TIMEOUT 120
                       LABELS "python;boundary;implicit;cubed-sphere")
 snapy_add_python_test(test_tracer_dry_convention TIMEOUT 120 LABELS "python;scalar;implicit;forcing")
+snapy_add_python_test(test_tracer_shortfall TIMEOUT 300 LABELS "python;scalar;implicit;positivity")
 snapy_add_python_test(test_mps_matches_cpu TIMEOUT 300 LABELS "python;mps")
 set_tests_properties(test_mps_matches_cpu_python PROPERTIES SKIP_RETURN_CODE 125)
 snapy_add_python_test(test_cpu_vic_dtype SCRIPT test_mps_matches_cpu.py
@@ -945,6 +960,9 @@ if(CUDA)
   snapy_add_python_test(test_tracer_dry_convention_cuda
     SCRIPT test_tracer_dry_convention.py ARGS --device cuda
     TIMEOUT 120 LABELS "python;scalar;implicit;forcing;cuda")
+  snapy_add_python_test(test_tracer_shortfall_cuda
+    SCRIPT test_tracer_shortfall.py ARGS --device cuda
+    TIMEOUT 300 LABELS "python;scalar;implicit;positivity;cuda")
   set_tests_properties(
     test_anomaly_storage_cuda_python
     test_fix_vapor_reports_failure_cuda_python
@@ -1130,6 +1148,18 @@ if (NOT APPLE)
       TIMEOUT 300
       SKIP_RETURN_CODE 125
       LABELS "output;examples"
+    )
+
+    # and that test fails, not skips, when its launch dies (#467)
+    add_test(
+      NAME test_combine_root_throw_launch
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/test_combine_root_throw_launch.py
+    )
+    set_tests_properties(test_combine_root_throw_launch PROPERTIES
+      TIMEOUT 60
+      SKIP_RETURN_CODE 125
+      LABELS "output"
     )
 
     set(restart_tests

@@ -53,7 +53,6 @@ import argparse
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -268,12 +267,6 @@ def kill_tree(pid):
         pass
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def launch(out, tag, case, execution, strict=False, bpp=1, device="cuda",
            eager_rank=-1, bump_rank=-1, bare=False, nranks=2, split=1,
            nb1=1, timeout=TIMEOUT, refusal=None):
@@ -294,22 +287,18 @@ def launch(out, tag, case, execution, strict=False, bpp=1, device="cuda",
     if bare:
         args.append("--bare")
     print("+", " ".join(args[1:]), flush=True)
-    for attempt in range(3):
-        # a free port now; another process may take it before torchrun binds
-        cmd = [shutil.which("torchrun"), f"--master-port={free_port()}",
-               f"--nproc-per-node={nranks}"] + args
-        proc = subprocess.Popen(cmd, env=env, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        try:
-            stdout, _ = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc.pid)  # torchrun and its ranks, which hold the pipe
-            proc.communicate()
-            raise AssertionError(
-                f"{tag}: the ranks did not finish within {timeout} s: they hung "
-                "(their in-stage exchanges never met)") from None
-        if proc.returncode == 0 or "EADDRINUSE" not in stdout:
-            break
+    cmd = [shutil.which("torchrun"), "--standalone", "--local-addr=127.0.0.1",
+           f"--nproc-per-node={nranks}"] + args
+    proc = subprocess.Popen(cmd, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc.pid)  # torchrun and its ranks, which hold the pipe
+        proc.communicate()
+        raise AssertionError(
+            f"{tag}: the ranks did not finish within {timeout} s: they hung "
+            "(their in-stage exchanges never met)") from None
     if refusal is not None:
         assert proc.returncode != 0 and refusal in stdout, (
             tag, "the ranks should have refused:", refusal, proc.returncode,

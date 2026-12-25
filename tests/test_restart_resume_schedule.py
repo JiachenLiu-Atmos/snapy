@@ -72,7 +72,8 @@ def main() -> int:
     raise FileNotFoundError("torchrun not found in PATH")
   env = os.environ.copy()
   env["BACKEND"] = "gloo"
-  launch = [torchrun, "--no-python", "--nproc-per-node=1", str(exe)]
+  launch = [torchrun, "--standalone", "--local-addr=127.0.0.1", "--no-python",
+            "--nproc-per-node=1", str(exe)]
 
   base_dir = build_dir / "tests" / "restart_resume_schedule_base"
   base_yaml = write_case(repo_root / "examples" / "straka.yaml", base_dir)

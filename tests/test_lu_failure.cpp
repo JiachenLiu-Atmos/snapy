@@ -6,6 +6,7 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <snap/implicit/implicit_dispatch.hpp>
 #include <snap/mesh/mesh.hpp>
 #include <snap/mesh/meshblock.hpp>
@@ -554,6 +555,7 @@ namespace {
 struct TwoSolves {
   std::vector<torch::Tensor> out;
   torch::Tensor failed1, failed2;
+  std::vector<bool> reused;  // per second solve: did it use the kept factors
 };
 
 TwoSolves two_solves(bool filter, torch::Dtype dtype, torch::Device device) {
@@ -607,13 +609,28 @@ TwoSolves two_solves(bool filter, torch::Dtype dtype, torch::Device device) {
   bool narrow = dtype == torch::kFloat32;
   TwoSolves r;
   auto keep = [&](torch::Tensor const& t) { r.out.push_back(t.clone()); };
+  // as HydroImpl::prepare_implicit. Without it the first FP64 stage allocates
+  // its scratch, which drops the factors the FP32 solve has just kept
+  ic->prepare(device, dtype, w.sizes(),
+              narrow ? std::optional(torch::kFloat64) : std::nullopt);
+  // A solve on kept factors does not read the first cell's lower block b, as
+  // that cell has no row above it, but every assembly writes it. A mark put
+  // there before a second solve is still there afterwards only if that solve
+  // did not build a new matrix.
+  double const mark = 12345.;
+  auto first_lower_block = [&] {
+    return ic->named_buffers(/*recurse=*/false)["b"].narrow(-1, 0, 25);
+  };
   // as HydroImpl::_solve_increment: the solve, then the FP64 stage
   auto solve = [&](torch::Tensor du64, double dt, torch::Tensor base) {
     auto du = du64.to(dtype, false, /*copy=*/true);
     auto prim = w.to(dtype, false, /*copy=*/true);
     auto gamma = torch::full_like(prim[IDN], 1.4);
+    if (base.defined()) first_lower_block().fill_(mark);
     ic->forward_stage(du, prim, gamma, dt, nullptr, 0., {},
                       base.defined() ? base.to(dtype) : base);
+    if (base.defined())
+      r.reused.push_back((first_lower_block() == mark).all().item<bool>());
     auto failed = ic->stage_failed().clone();
     if (narrow) {
       auto prim64 = w.clone();
@@ -653,6 +670,11 @@ void kept_factors_case(torch::Device device) {
   for (auto dtype : {torch::kFloat32, torch::kFloat64}) {
     auto kept = two_solves(true, dtype, device);
     auto rebuilt = two_solves(false, dtype, device);
+    // all second solves use the kept factors, except the third: its state and
+    // step are new, with no first solve before it. The filter off keeps none.
+    EXPECT_EQ(kept.reused, (std::vector<bool>{true, true, false, true}))
+        << dtype;
+    EXPECT_EQ(rebuilt.reused, std::vector<bool>(4, false)) << dtype;
     ASSERT_EQ(kept.out.size(), rebuilt.out.size());
     for (size_t n = 0; n < kept.out.size(); ++n)
       EXPECT_TRUE(torch::equal(torch::nan_to_num(kept.out[n]),

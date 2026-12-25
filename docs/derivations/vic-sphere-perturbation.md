@@ -70,7 +70,7 @@ an FP64 column solve on the sphere (`MeshBlockImpl::_reset_policy`). The
 FP32 primitives are widened into it, and the areas and volumes follow the
 solve dtype.
 
-An FP32 column solve is refused off Cartesian (`HydroImpl::_apply_implicit_correction`).
+An FP32 column solve is refused off Cartesian (`HydroImpl::_solve_increment`).
 The FP64 per-column retry follows only an FP32 solve, so it never runs on
 the sphere. A failed FP64 column still asks for a redo.
 

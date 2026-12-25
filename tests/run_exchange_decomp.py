@@ -70,6 +70,8 @@ def main() -> int:
         run(
             [
                 torchrun,
+                "--standalone",
+                "--local-addr=127.0.0.1",
                 "--no-python",
                 f"--nproc-per-node={ranks}",
                 str(exe),

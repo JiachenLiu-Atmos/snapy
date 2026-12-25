@@ -71,7 +71,8 @@ def main():
     cfg["outputs"] = [{"type": "adios2", "dt": 1.0e-3, "variables": ["prim"]}]
     deck = work / "shallow_splash.yaml"
     deck.write_text(yaml.safe_dump(cfg))
-    cmd = [torchrun, "--no-python", "--nproc-per-node=1", str(exe), str(deck)]
+    cmd = [torchrun, "--standalone", "--local-addr=127.0.0.1", "--no-python",
+           "--nproc-per-node=1", str(exe), str(deck)]
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=work, check=True)
 

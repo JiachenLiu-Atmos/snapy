@@ -127,6 +127,8 @@ def main() -> int:
     run(
         [
             torchrun,
+            "--standalone",
+            "--local-addr=127.0.0.1",
             "--no-python",
             "--nproc-per-node=1",
             str(exe),
@@ -148,6 +150,8 @@ def main() -> int:
     run(
         [
             torchrun,
+            "--standalone",
+            "--local-addr=127.0.0.1",
             "--no-python",
             "--nproc-per-node=1",
             str(exe),

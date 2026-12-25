@@ -76,7 +76,8 @@ def run(exe: Path, torchrun: str, case_dir: Path, deck: Path, inject: Path,
   env.pop("NCFAULT_NTH", None)
   if fault:
     env["NCFAULT_FUNC"], env["NCFAULT_NTH"] = fault[0], str(fault[1])
-  cmd = [torchrun, "--no-python", "--nproc-per-node=1", str(exe), str(deck)]
+  cmd = [torchrun, "--standalone", "--local-addr=127.0.0.1", "--no-python",
+         "--nproc-per-node=1", str(exe), str(deck)]
   print(f"+ (cd {case_dir} && NCFAULT_FUNC={env.get('NCFAULT_FUNC', '')} "
         f"NCFAULT_NTH={env.get('NCFAULT_NTH', '')} {' '.join(cmd)})")
   return subprocess.run(cmd, cwd=case_dir, env=env, stdout=subprocess.PIPE,

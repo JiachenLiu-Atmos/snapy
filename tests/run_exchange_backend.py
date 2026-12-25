@@ -75,7 +75,8 @@ def main() -> int:
         }
     )
     subprocess.run(
-        [torchrun, "--no-python", "--nproc-per-node=2", str(executable)],
+        [torchrun, "--standalone", "--local-addr=127.0.0.1", "--no-python",
+         "--nproc-per-node=2", str(executable)],
         cwd=build_dir / "tests",
         env=env,
         check=True,

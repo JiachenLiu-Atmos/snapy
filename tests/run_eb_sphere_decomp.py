@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -9,22 +10,16 @@ import tempfile
 
 
 def run_pair(command, env):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = str(sock.getsockname()[1])
-    children = []
+    # --standalone: torchrun holds a port of its own for the two ranks (#467)
+    child = subprocess.Popen(
+        [shutil.which("torchrun"), "--standalone", "--local-addr=127.0.0.1",
+         "--no-python", "--nproc-per-node=2"] + command, env=env)
     try:
-        for rank in range(2):
-            rank_env = dict(env, WORLD_SIZE="2", RANK=str(rank),
-                            LOCAL_RANK=str(rank), MASTER_PORT=port)
-            children.append(subprocess.Popen(command, env=rank_env))
-        for child in children:
-            if child.wait(timeout=90):
-                raise RuntimeError("distributed cubed-sphere comparison failed")
+        if child.wait(timeout=90):
+            raise RuntimeError("distributed cubed-sphere comparison failed")
     finally:
-        for child in children:
-            if child.poll() is None:
-                child.kill()
+        if child.poll() is None:
+            child.terminate()  # torchrun stops its ranks
             child.wait()
 
 

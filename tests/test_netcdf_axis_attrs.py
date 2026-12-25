@@ -58,8 +58,8 @@ def cubed_sphere(config, out_type) -> int:
 
 def run_case(exe: Path, case_yaml: Path, nproc: int, env) -> bool:
   """Run one case; False if this build has no pnetcdf output."""
-  cmd = [shutil.which("torchrun"), "--no-python", f"--nproc-per-node={nproc}", str(exe),
-         str(case_yaml)]
+  cmd = [shutil.which("torchrun"), "--standalone", "--local-addr=127.0.0.1", "--no-python",
+         f"--nproc-per-node={nproc}", str(exe), str(case_yaml)]
   print(f"+ (cd {case_yaml.parent} && {' '.join(cmd)})")
   proc = subprocess.run(cmd, cwd=case_yaml.parent, env=env, capture_output=True, text=True)
   print(proc.stdout[-2000:], proc.stderr[-2000:])

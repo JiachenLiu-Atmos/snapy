@@ -1407,7 +1407,7 @@ stay as ruled. The merged call site is `apply_phase_increments_`
 (`src/mesh/meshblock_advance.cpp:502-507` at `0a080867`):
 `rows.copy_(torch::where(inc.eq(0), rows, rows + inc))`, so a stored
 −0.0 survives and a NaN increment is written. SNAPy’s floor is
-Kintera 2.7.4 (§3.7).
+Kintera 2.7.8 (§3.7).
 [Merged increment and flush](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L349-L412) ·
 [Sihe’s rev 3 option (b)](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L60-L72)
 
@@ -1471,11 +1471,12 @@ GitHub resolves `v2.7.0` to
 the #165 merge and whose grandparent is the #164 merge.
 Cheng’s agent verified the PyPI publication of 2.7.0 and recorded
 it in CANOE-89 comment 10313. CANOE-89 set 2.7.0 as the dependency
-floor. The floor at main is now 2.7.4: `CMakeLists.txt:127` at
-`0a080867` has `find_package(Kintera 2.7.4 REQUIRED)` and
-`pyproject.toml:7` has `kintera>=2.7.4`, both for the per-species
-`eval_const_cv_pressure_delta` of kintera #174 (CANOE-137).
-Rebuild SNAPy consumers against v2.7.4 or
+floor. The floor at main is now 2.7.8: `CMakeLists.txt:131` has
+`find_package(Kintera 2.7.8 REQUIRED)` and `pyproject.toml:7` has
+`kintera>=2.7.8`, for `saturation_reference()` and
+`saturation_increments()` of kintera #179, used by
+`dynamics.phase-precision: float32` (#463).
+Rebuild SNAPy consumers against v2.7.8 or
 the corresponding pinned source because the private Kintera
 layout changed.
 [Verified v2.7.0 tag](https://github.com/chengcli/kintera/tree/v2.7.0) ·
@@ -2050,8 +2051,8 @@ Not counted (tests, examples, docs): a Bryan perturbation deck and test script, 
   FP32-vs-FP64 unit tests under CANOE-74. SNAPy’s use of the
   new API and option (b) use the planned v2.7.0 floor. Captured
   `forward_increments` still depends on the merge and release
-  of #170 (§3.7). **As merged**, main requires `kintera>=2.7.4`
-  (`CMakeLists.txt:127`, `pyproject.toml:7` at `0a080867`), which carries
+  of #170 (§3.7). **As merged**, main requires `kintera>=2.7.8`
+  (`CMakeLists.txt:131`, `pyproject.toml:7`), which carries
   #170 as `v2.7.3` and the per-species overload as kintera #174; #437 ran
   its Bryan rows on kintera 2.7.4 and records four captured steps taking
   3 captures, bitwise with eager, so the capture is no longer gated on a
@@ -3155,7 +3156,7 @@ remaining lane PRs supply their ruled counts.
   CANOE-89. Run the two CANOE-78 moist Gate 1 variants with the
   option (b) −0.0 case. Keep captured `forward_increments`
   gated on #170’s merge and release. **Merged:** the floor at main is
-  `kintera>=2.7.4` (`CMakeLists.txt:127`, `pyproject.toml:7` at `0a080867`),
+  `kintera>=2.7.8` (`CMakeLists.txt:131`, `pyproject.toml:7`),
   which carries #170 as `v2.7.3`; #437 ran both CANOE-78 Gate 1 variants and
   the −0.0 case on CPU and CUDA, and four captured steps take 3 captures
   bitwise with eager, so the capture is no longer gated. What remains is the

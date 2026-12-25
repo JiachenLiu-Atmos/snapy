@@ -1,6 +1,11 @@
 # A small macro used for setting up the build of a test.
 #
-# Usage: setup_parallel_test(name)
+# Usage: setup_parallel_test(name cores)
+#
+# --standalone gives each launch a port of its own, which the kernel picks and
+# torchrun holds, so ctest -j can run launches side by side (#467). Without it
+# they all take torchrun's default, 29500. --local-addr keeps the ranks on the
+# loopback address instead of the host name.
 
 string(TOLOWER ${CMAKE_BUILD_TYPE} buildl)
 string(TOUPPER ${CMAKE_BUILD_TYPE} buildu)
@@ -35,6 +40,8 @@ macro(setup_parallel_test namel cores)
 
   add_test(NAME ${namel}.${buildl}
            COMMAND torchrun
+                   --standalone
+                   --local-addr=127.0.0.1
                    --no-python
                    --nproc-per-node=${cores}
                    $<TARGET_FILE:${namel}.${buildl}>)

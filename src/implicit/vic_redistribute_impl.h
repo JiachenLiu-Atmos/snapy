@@ -73,7 +73,8 @@ void DISPATCH_MACRO vic_backward_substitute(
 // Dry gas and every species then move by M * y_donor per face
 // (donor-upwinded, compositionally active), with exact sequential availability
 // clamping: a face never moves more than the donor holds after the explicit
-// update. Conservation is exact by construction: every face's transfer is
+// update plus what the face above delivers to it (#484).
+// Conservation is exact by construction: every face's transfer is
 // added to one cell and subtracted from its neighbour.
 //
 // Writes ONLY the mass_fix buffer (never du), so vic_redistribute_cell stays
@@ -116,7 +117,42 @@ void DISPATCH_MACRO vic_constituent_column(T* du, T* w, T* mass_fix,
   }
   // (M here is the top-face transfer: exactly zero up to roundoff)
 
-  // pass 3a: donor-upwinded dry-gas transfer with sequential availability
+  // pass 3a: donor-upwinded dry-gas transfer with sequential availability.
+  // The requested dry transfer of a face is Mf times the dry fraction of the
+  // donor cell (the lower cell for Mf > 0); it may carry the opposite sign of
+  // Mf when that fraction is negative. Transfers that move dry gas DOWN are
+  // limited top-down, so that a cell's inflow through the face above (what
+  // that face delivers after its own limit, not what it asks to send) is
+  // counted before its outflow through the face below is limited (#484).
+  // Transfers that move dry gas up are limited bottom-up as before. The
+  // transfers are then applied in the original bottom-up order, so a step in
+  // which no clamp acts is unchanged to the bit. The precomputed transfer of
+  // face f is parked in MASS(IVX+(dir+1)%3, f), which the application loop
+  // overwrites with the final value.
+  {
+    T inflow = 0;  // delivered downward inflow into the upper cell of face f
+    T dryfrac_up = 1;
+    for (int n = 0; n < ny; ++n) dryfrac_up -= W(ICY + n, nlayer - 1);
+    for (int f = nlayer - 1; f >= 1; --f) {
+      T dryfrac_lo = 1;
+      for (int n = 0; n < ny; ++n) dryfrac_lo -= W(ICY + n, f - 1);
+      T Mf = MASS(IVX + dir, f);
+      T q = Mf > 0 ? Mf * dryfrac_lo : Mf * dryfrac_up;
+      if (q < 0) {
+        T avail_dn = (W(IDN, f) * dryfrac_up + DU(IDN, f)) * VOL(f) + inflow;
+        if (avail_dn < 0) avail_dn = 0;
+        if (q < -avail_dn) {
+          q = -avail_dn;
+          MASS(IPR, f) = 1;
+        }
+        inflow = -q;
+      } else {
+        inflow = 0;
+      }
+      MASS(IVX + (dir + 1) % 3, f) = q;
+      dryfrac_up = dryfrac_lo;
+    }
+  }
   T dryfrac = 1;
   for (int n = 0; n < ny; ++n) dryfrac -= W(ICY + n, 0);
   T avail = (W(IDN, 0) * dryfrac + DU(IDN, 0)) * VOL(0);
@@ -127,15 +163,10 @@ void DISPATCH_MACRO vic_constituent_column(T* du, T* w, T* mass_fix,
     T avail_up = (W(IDN, i + 1) * dryfrac_up + DU(IDN, i + 1)) * VOL(i + 1);
     if (avail_up < 0) avail_up = 0;
 
-    T Mf = MASS(IVX + dir, i + 1);
-    T q = Mf > 0 ? Mf * dryfrac : Mf * dryfrac_up;
+    T q = MASS(IVX + (dir + 1) % 3, i + 1);  // limited above if it moves down
     if (q > avail) {
       q = avail;
       MASS(IPR, i) = 1;
-    }
-    if (q < -avail_up) {
-      q = -avail_up;
-      MASS(IPR, i + 1) = 1;
     }
 
     MASS(IDN, i) -= q / VOL(i);
@@ -143,7 +174,6 @@ void DISPATCH_MACRO vic_constituent_column(T* du, T* w, T* mass_fix,
     MASS(IVX + (dir + 1) % 3, i + 1) = q;
     MASS(IVX + (dir + 2) % 3, i + 1) = q;
     avail = avail_up + q;
-    dryfrac = dryfrac_up;
   }
 
   // pass 3b: donor-upwinded species transfer with sequential availability
@@ -152,20 +182,42 @@ void DISPATCH_MACRO vic_constituent_column(T* du, T* w, T* mass_fix,
   // flux_positivity_theta holds back: rho * y from the primitives can exceed
   // the conserved density by an ulp, so a clamp to exactly zero left -1 ulp,
   // which the column repair then re-mixed with the cell below (#260).
+  // Downward transfers are limited top-down with the delivered inflow
+  // counted, as for the dry gas (#484): the limited transfer of face f is
+  // parked in the still-zero increment slot MASS(ICY+n, f) of its upper cell
+  // and taken out again (slot reset to zero) before that cell's increment is
+  // accumulated, so the bottom-up application below is unchanged to the bit.
   T const keep = 1 - T(4096) * std::numeric_limits<T>::epsilon();
   for (int n = 0; n < ny; ++n) {
+    {
+      T inflow = 0;
+      for (int f = nlayer - 1; f >= 1; --f) {
+        T Mf = MASS(IVX + dir, f);
+        T q = Mf > 0 ? Mf * W(ICY + n, f - 1) : Mf * W(ICY + n, f);
+        if (q < 0) {
+          T avail_dn =
+              (W(IDN, f) * W(ICY + n, f) * keep + DU(ICY + n, f)) * VOL(f) +
+              inflow;
+          if (avail_dn < 0) avail_dn = 0;
+          if (q < -avail_dn) q = -avail_dn;
+          inflow = -q;
+        } else {
+          inflow = 0;
+        }
+        MASS(ICY + n, f) = q;
+      }
+    }
     avail = (W(IDN, 0) * W(ICY + n, 0) * keep + DU(ICY + n, 0)) * VOL(0);
     if (avail < 0) avail = 0;
     for (int i = 0; i + 1 < nlayer; ++i) {
-      T Mf = MASS(IVX + dir, i + 1);  // face between cells i and i+1
       T avail_up =
           (W(IDN, i + 1) * W(ICY + n, i + 1) * keep + DU(ICY + n, i + 1)) *
           VOL(i + 1);
       if (avail_up < 0) avail_up = 0;
 
-      T q = Mf > 0 ? Mf * W(ICY + n, i) : Mf * W(ICY + n, i + 1);
-      if (q > avail) q = avail;          // draining cell i upward
-      if (q < -avail_up) q = -avail_up;  // draining cell i+1 downward
+      T q = MASS(ICY + n, i + 1);  // limited above if it moves down
+      MASS(ICY + n, i + 1) = 0;
+      if (q > avail) q = avail;  // draining cell i upward
 
       MASS(ICY + n, i) -= q / VOL(i);
       MASS(ICY + n, i + 1) += q / VOL(i + 1);

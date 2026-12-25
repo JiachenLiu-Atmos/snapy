@@ -95,7 +95,8 @@ def run_case(
     else:
         if torchrun is None:
             raise FileNotFoundError("torchrun not found in PATH")
-        cmd = [torchrun, "--no-python", f"--nproc-per-node={nproc}", str(exe)]
+        cmd = [torchrun, "--standalone", "--local-addr=127.0.0.1", "--no-python",
+               f"--nproc-per-node={nproc}", str(exe)]
     if example == "run_hydro":
         cmd.extend(["-i", yaml_name])
     else:

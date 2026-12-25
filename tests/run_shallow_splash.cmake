@@ -30,7 +30,7 @@ endif()
 file(WRITE "${work_dir}/shallow_splash.yaml" "${config}")
 
 execute_process(
-  COMMAND torchrun --no-python --nproc-per-node=6 "${build_dir}/bin/shallow_splash.${buildl}"
+  COMMAND torchrun --standalone --local-addr=127.0.0.1 --no-python --nproc-per-node=6 "${build_dir}/bin/shallow_splash.${buildl}"
   WORKING_DIRECTORY "${work_dir}"
   RESULT_VARIABLE res
 )

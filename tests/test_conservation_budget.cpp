@@ -62,8 +62,11 @@ std::string card(Case const& c) {  // the in-tree deck, closed and small
     cells["nx2"] = 6;
   d["integration"] = YAML::Load("{type: rk3, cfl: 0.5}");
   d["integration"]["implicit-scheme"] = c.scheme;
-  std::string path = std::string("budget_") + c.name +  // one per rank
-                     (getenv("RANK") ? getenv("RANK") : "") + ".yaml";
+  // one per rank, and one per ctest entry: the CPU and _cuda entries share a
+  // directory and may run together (#467)
+  std::string path = std::string("budget_") + c.name +
+                     (getenv("RANK") ? getenv("RANK") : "") +
+                     (getenv("SNAP_BUDGET_CUDA") ? "_cuda" : "") + ".yaml";
   std::ofstream(path) << d;
   return path;
 }
@@ -228,3 +231,19 @@ INSTANTIATE_TEST_SUITE_P(Decks, Budget, testing::ValuesIn(kDecks),
                          [](auto const& p) {
                            return std::string(p.param.name);
                          });
+// Neither entry may rewrite a deck the other is reading (#467). No GPU needed.
+TEST(BudgetDeck, the_cpu_and_cuda_entries_write_different_files) {
+  if (kMp) GTEST_SKIP() << "not mp";
+  Case c{"deck_name", A, 0};  // a name no Budget case reads
+  auto* entry = getenv("SNAP_BUDGET_CUDA");
+  std::string saved = entry ? entry : "";
+  unsetenv("SNAP_BUDGET_CUDA");
+  auto cpu = card(c);
+  setenv("SNAP_BUDGET_CUDA", "1", 1);
+  auto cuda = card(c);
+  if (!entry)
+    unsetenv("SNAP_BUDGET_CUDA");
+  else
+    setenv("SNAP_BUDGET_CUDA", saved.c_str(), 1);
+  EXPECT_NE(cpu, cuda);
+}
