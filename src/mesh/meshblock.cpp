@@ -224,10 +224,10 @@ void MeshBlockImpl::reset() {
   register_buffer("u0", _state.u0());
   register_buffer("s0", _state.s0());
   for (auto &output_type : output_types) output_type->bind(this);
-  // V3 S4: the monitor's per-stage amount slots, sized for the integrator
+  // V3 S4: the monitors' per-stage amount slots, sized for the integrator
   // before the executor's save list is taken
-  phydro->flux_register().monitor().set_stage_count(
-      static_cast<int>(pintg->stages.size()));
+  for (auto *reg : {&phydro->flux_register(), &pscalar->freg})
+    reg->monitor().set_stage_count(static_cast<int>(pintg->stages.size()));
   // a wall batch per register, so that each batch holds one dtype
   _wall_batch = std::make_shared<WallBatch>();
   phydro->flux_register().set_wall_batch(_wall_batch);
@@ -611,6 +611,13 @@ void MeshBlockImpl::register_flux_storage() {
       if (amounts[i].device() == mon.counters.device())
         _state.register_storage(names[i], amounts[i]);
   }
+  // the tracer register's amounts likewise (none without tracers)
+  auto tracer = pscalar->freg.monitor().amount_storage();
+  char const *slots[] = {"sreg.amount.rate", "sreg.amount.post",
+                         "sreg.amount.step"};
+  for (size_t i = 0; i < tracer.size(); ++i)
+    if (tracer[i].device() == _state.s0().device())
+      _state.register_storage(slots[i], tracer[i]);
   // V3 S4: the stage's count masks and the wall planes sit in fixed storage
   // that the advance writes and the combine reduces, then zeroes; a warm-up
   // of the combine leaves them zeroed, so they are restored like the amounts
@@ -635,6 +642,8 @@ void MeshBlockImpl::register_flux_storage() {
 void MeshBlockImpl::place_flux_storage() {
   auto &mon = phydro->flux_register().monitor();
   if (mon.counters.defined()) mon.place_amount_storage(mon.counters.device());
+  if (pscalar->nvar() > 0)
+    pscalar->freg.monitor().place_amount_storage(_state.s0().device());
 }
 
 std::shared_ptr<kintera::ThermoYImpl> MeshBlockImpl::thermo() const {
