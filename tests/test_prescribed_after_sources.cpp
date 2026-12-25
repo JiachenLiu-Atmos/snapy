@@ -307,7 +307,8 @@ forcing:
 // the reference column at rest with a uniform tracer: every wall flux of the
 // deck itself is zero, so the walls book what a test posts there and no more
 MeshBlock keyed_column(Variables& vars, torch::Device device = torch::kCPU,
-                       std::string const& execution = "eager") {
+                       std::string const& execution = "eager",
+                       bool key = true) {
   char fname[] = "/tmp/test-prescribed-keyed-XXXXXX";
   int fd = mkstemp(fname);
   EXPECT_NE(fd, -1);
@@ -315,6 +316,10 @@ MeshBlock keyed_column(Variables& vars, torch::Device device = torch::kCPU,
   std::string deck = kKeyedDeck;
   std::string const at = "ncycle_out: 0";
   deck.replace(deck.find(at), at.size(), at + ", execution: " + execution);
+  if (!key) {  // the same column on the total state, in FP64
+    auto from = deck.find("  perturbation: true");
+    deck.erase(from, deck.find("  equation-of-state:") - from);
+  }
   std::ofstream(fname) << deck;
   auto block = MeshBlock(MeshBlockOptionsImpl::from_yaml(fname));
   std::remove(fname);
@@ -338,7 +343,7 @@ MeshBlock keyed_column(Variables& vars, torch::Device device = torch::kCPU,
 
 struct KeyedBooking {
   double hydro;                            // the booked step amount
-  double tracer;                           // the booked stage rate
+  double tracer;                           // the booked step amount
   double hydro_expected, tracer_expected;  // formed here in FP64
   double hydro_quiet;                      // booked without the energy post
 };
@@ -347,8 +352,6 @@ struct KeyedBooking {
 // tracer register, and a wall without mass flux carries no tracer, so the
 // tracer flux is posted on the wall planes after the tracer forward and
 // prescribed away again, as the hydro register does with a source's post.
-// The tracer total is read as the booked stage rate: the block ends its stages
-// on the hydro register alone, so the tracer's amounts() is always zero.
 KeyedBooking keyed_booking(torch::Device device = torch::kCPU) {
   double const flux = 0.1, dt = 0.7;  // 0.1 is not an FP32 number
   auto run = [&](bool post) {
@@ -370,8 +373,6 @@ KeyedBooking keyed_booking(torch::Device device = torch::kCPU) {
     block->stage_combine(vars, dt, 0);
     auto& hydro = block->phydro->flux_register().monitor();
     auto& tracer = block->pscalar->freg.monitor();
-    int wall = tracer.amount_index("boundary.prescribed");
-    auto rate = tracer.amount_storage()[0][0][wall][0];
     double area = 0.;
     for (int p : {co->il(), co->iu() + 1})
       area += co->face_area1()
@@ -382,7 +383,8 @@ KeyedBooking keyed_booking(torch::Device device = torch::kCPU) {
     double w2dt = block->pintg->stages[0].wght2() * dt;
     return std::make_tuple(
         hydro.amounts("boundary.prescribed")[IPR].item<double>(),
-        rate.item<double>(), -w2dt * area, -area * flux);
+        tracer.amounts("boundary.prescribed")[0].item<double>(), -w2dt * area,
+        -w2dt * area * flux);
   };
   auto [h, t, he, te] = run(true);
   auto quiet = std::get<0>(run(false));
@@ -425,7 +427,123 @@ struct Reach {
   }
 };
 template struct Reach<&MeshBlockImpl::register_flux_storage>;
+
+// the tracer tendency between a stage's advance and its combine
+torch::Tensor stage_tracer_tendency(MeshBlockImpl& block);
+template <auto member>
+struct ReachTendency {
+  friend torch::Tensor stage_tracer_tendency(MeshBlockImpl& block) {
+    return block.*member;
+  }
+};
+template struct ReachTendency<&MeshBlockImpl::_stage_ds>;
+
+// a source that, once the hydro walls are prescribed, puts a dry mass flux on
+// every x1 face, the walls included, of the part the tracer rides on: the
+// tracer solve then carries tracer through the walls, and the tracer's own
+// prescription removes and books it. The hydro total is not touched.
+struct WallCarrier : SourceTerm {
+  explicit WallCarrier(FluxRegister& reg) : reg_(reg) {
+    decl_.name = "test.wall_carrier";
+    decl_.rows = kEnergy;
+  }
+  void add(torch::Tensor, StageState const&) override {
+    reg_.keep(1, "mass.dry.limited",
+              torch::full_like(reg_.total(1)[IDN], 1.e-3));
+  }
+  FluxRegister& reg_;  // the block's hydro register
+};
 }  // namespace
+
+// The tracer's step amounts against the tracer itself: a different flux
+// enters through the lower wall in every stage of steps of different size, and
+// what amounts() reports for a step is what the column gained in it. A total
+// that keeps an earlier step's (or an abandoned attempt's) rates, or drops a
+// stage's weight, misses the gain. The flux is posted on the interior rows
+// only: the register books the wall planes with their ghost rows.
+TEST(FluxRegister, tracer_step_amounts_equal_the_inventory_change) {
+  for (bool key : {false, true}) {
+    SCOPED_TRACE(key ? "perturbation, FP32" : "total state, FP64");
+    Variables vars;
+    auto block = keyed_column(vars, torch::kCPU, "eager", key);
+    auto co = block->pcoord;
+    auto cells = block->part({0, 0, 0}, PartOptions().exterior(false));
+    auto volume = co->cell_volume().to(torch::kFloat64).unsqueeze(0);
+    auto area = co->face_area1().select(-1, co->il()).to(torch::kFloat64);
+    auto inventory = [&] {
+      return (vars.at("scalar_s") * volume).index(cells).sum().item<double>();
+    };
+    auto& reg = block->pscalar->freg;
+    int nstage = block->pintg->stages.size();
+    auto stage = [&](double dt, double influx, int s) {
+      block->exchange_ghost_zones(vars);
+      block->stage_advance(vars, dt, s);
+      auto f = torch::zeros_like(reg.total(1));
+      f.index(cells).select(-1, 0).fill_(influx);
+      auto wall = torch::zeros_like(f, torch::kBool);
+      wall.select(-1, co->il()).fill_(true);
+      reg.set_prescribed(1, wall, f);
+      reg.apply_prescribed(1);
+      // the same flux enters the state through the wall cells
+      auto cell = stage_tracer_tendency(*block)[0].select(-1, co->il());
+      cell.add_(dt * influx * area / volume[0].select(-1, co->il()));
+      block->stage_combine(vars, dt, s);
+    };
+    auto amount = [&] {
+      return reg.monitor().amounts("boundary.prescribed")[0].item<double>();
+    };
+    double const dts[] = {0.1, 0.25, 0.07};
+    for (int n = 0; n < 3; ++n) {
+      double start = inventory();
+      for (int s = 0; s < nstage; ++s)
+        stage(dts[n], 1.e2 * (1 + n) * (1 + s), s);
+      double gained = inventory() - start;
+      ASSERT_GT(gained, 1.e-6 * start);
+      EXPECT_NEAR(amount(), gained, 1.e-12 * gained)
+          << "step " << n << ": booked " << amount() << ", gained " << gained;
+      std::printf("key %d step %d booked %.17g gained %.17g\n", key, n,
+                  amount(), gained);
+    }
+    // an attempt that is rejected leaves nothing, and its redo books alone
+    double start = inventory();
+    for (int s = 0; s < nstage; ++s) stage(0.2, 7.e2, s);
+    ASSERT_EQ(block->apply_redo(vars, 1), 1);
+    EXPECT_EQ(amount(), 0.) << "after the rollback";
+    EXPECT_NEAR(inventory(), start, 1.e-12 * start);
+    for (int s = 0; s < nstage; ++s) stage(0.1, 3.e2, s);
+    double gained = inventory() - start;
+    EXPECT_NEAR(amount(), gained, 1.e-12 * gained) << "after the redo";
+  }
+}
+
+// the rates of one step do not reach the next: every step books the same
+// constant flux, so after s stages of any step the slots hold s equal rates
+TEST(FluxRegister, tracer_stage_rates_start_from_zero_in_every_step) {
+  Variables vars;
+  auto block = keyed_column(vars);
+  auto& reg = block->pscalar->freg;
+  auto co = block->pcoord;
+  double area = co->face_area1()
+                    .select(-1, co->il())
+                    .to(torch::kFloat64)
+                    .sum()
+                    .item<double>();
+  int wall = reg.monitor().amount_index("boundary.prescribed");
+  int nstage = block->pintg->stages.size();
+  for (int n = 0; n < 3; ++n)
+    for (int s = 0; s < nstage; ++s) {
+      block->stage_advance(vars, 0.1, s);
+      auto f = torch::zeros_like(reg.total(1));
+      f.select(-1, co->il()).fill_(0.5);
+      reg.add(1, "test.wall_tracer", {0}, f);
+      reg.apply_prescribed(1);
+      block->stage_combine(vars, 0.1, s);
+      auto rates = reg.monitor().amount_storage()[0].sum(0);
+      EXPECT_NEAR(rates[wall][0].item<double>(), -0.5 * area * (s + 1),
+                  1.e-12 * area)
+          << "step " << n << " stage " << s;
+    }
+}
 
 // the CPU form of "no recapture", for one booking buffer or several: after
 // the first stage no registered buffer moves
@@ -448,7 +566,7 @@ TEST(FluxRegister, keyed_wall_bookings_on_cuda) {
   double hydro = b.hydro - b.hydro_quiet;
   std::printf(
       "hydro wall total   %.17g analytic %.17g relative error %.3e\n"
-      "tracer stage rate  %.17g analytic %.17g relative error %.3e\n",
+      "tracer wall total  %.17g analytic %.17g relative error %.3e\n",
       hydro, b.hydro_expected, hydro / b.hydro_expected - 1., b.tracer,
       b.tracer_expected, b.tracer / b.tracer_expected - 1.);
   EXPECT_NEAR(hydro, b.hydro_expected, 1.e-6 * std::abs(b.hydro_expected));
@@ -470,4 +588,55 @@ TEST(FluxRegister, keyed_stages_are_captured_once_on_cuda) {
               static_cast<long long>(report.at("eager")));
   EXPECT_EQ(report.at("captures"), nstage);
   EXPECT_EQ(report.at("eager"), 0);
+}
+
+// a captured stage books the tracer's walls as an eager one does: the passes
+// that warm a stage up and capture it leave no booking behind, and a redo and
+// the steps after it replay with the right stage weights
+void tracer_amounts_match_eager(torch::Device device, std::string const& mode) {
+  Variables gvars, evars;
+  auto graph = keyed_column(gvars, device, mode);
+  auto eager = keyed_column(evars, device);
+  for (auto* b : {graph.get(), eager.get()})
+    b->phydro->sources.add(
+        std::make_shared<WallCarrier>(b->phydro->flux_register()));
+  int nstage = eager->pintg->stages.size();
+  auto step = [&](double dt) {
+    for (int s = 0; s < nstage; ++s) {
+      graph->forward(gvars, dt, s);
+      eager->forward(evars, dt, s);
+    }
+  };
+  auto same = [&](char const* when) {
+    auto g = graph->pscalar->freg.monitor().amounts("boundary.prescribed");
+    auto e = eager->pscalar->freg.monitor().amounts("boundary.prescribed");
+    EXPECT_LT(e[0].item<double>(), 0.) << when << ": nothing was booked";
+    EXPECT_TRUE(torch::equal(g, e))
+        << when << ": " << g.cpu() << " vs " << e.cpu();
+  };
+  for (int n = 0; n < 4; ++n) {
+    step(0.1 * (1. + 0.3 * n));
+    same("a step");
+  }
+  step(0.2);
+  ASSERT_EQ(graph->apply_redo(gvars, 1), 1);
+  ASSERT_EQ(eager->apply_redo(evars, 1), 1);
+  step(0.1);
+  same("a redo");
+  graph->pintg->current_redo = eager->pintg->current_redo = 0;
+  step(0.12);
+  same("the step after a redo");
+  if (mode == "eager") return;
+  auto report = graph->execution_report();
+  EXPECT_EQ(report.at("captures"), nstage);
+  EXPECT_EQ(report.at("eager"), 0);
+}
+
+TEST(FluxRegister, tracer_amounts_of_a_block_step) {
+  tracer_amounts_match_eager(torch::kCPU, "eager");
+}
+
+TEST(FluxRegister, tracer_amounts_match_eager_on_cuda) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CUDA is not available";
+  tracer_amounts_match_eager(torch::Device(torch::kCUDA, 0), "cuda-graph");
 }
