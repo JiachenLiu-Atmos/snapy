@@ -166,6 +166,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
     // before the split sources' step-start half, whose post_split must
     // survive into the step
     freg.begin_step();
+    pscalar->freg.begin_step();
     if (_wall_batch) _wall_batch->clear();  // a rejected attempt's bookings
     if (_scalar_wall_batch) _scalar_wall_batch->clear();
     auto splits = phydro->sources.splits();
@@ -216,6 +217,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
   }
 
   freg.begin_stage(stage, pintg->stages[stage]);
+  pscalar->freg.begin_stage(stage, pintg->stages[stage]);
 
   // -------- (2) set containers for future results --------
   // the stage tendencies are fixed block storage (A3b): the forcing and
@@ -416,6 +418,7 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   if (_scalar_wall_batch) _scalar_wall_batch->flush();
   // the stage total is final: S_d <- w1 S_d + w2 dt T_d
   freg.end_stage(dt);
+  pscalar->freg.end_stage(dt);
 
   // -------- (4) multi-stage averaging --------
   auto combine = [&](torch::Tensor const& initial, torch::Tensor& state,

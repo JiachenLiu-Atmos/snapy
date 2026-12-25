@@ -81,6 +81,7 @@ int MeshBlockImpl::apply_redo(Variables &vars, int causes) {
 
     // reset variables
     phydro->flux_register().rollback();  // the census keeps accepted steps
+    pscalar->freg.rollback();
     for (int s = EfStatus::kPosHits; s < EfStatus::kNumSlots; ++s)
       if (_meters0[s].defined() && pefs->slot(EfStatus::Slot(s)).defined())
         pefs->slot(EfStatus::Slot(s)).copy_(_meters0[s]);  // and its meters
