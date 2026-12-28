@@ -477,13 +477,16 @@ float64 time, comparing its float32 cast against the default NetCDF time.
 For fields missing an axis, use the blocks at index zero along that axis.
 Static coordinates take their values from the matching edge blocks. The root
 process writes the coordinates, `time` and all metadata, as ruled in
-[CANOE-115][chunk-ruling]. [Panel map][panel] ·
+[CANOE-115][chunk-ruling]. **Open, for Cheng:** whether the root computes the
+lon and lat of blocks on other processes or gathers them once when it creates
+the store. [Panel map][panel] ·
 [Range and axes][axes] · [NetCDF dimensions and metadata][netcdf-layout]
 
-Use one block-interior shard per time and face, with inner chunks that divide
-the block, `[1, 1, nc3, nc2]` by default ([CANOE-115][chunk-ruling]). The cubed
-sphere adds a singleton face axis. `shards: block` is the default.
-Smaller shards and overridden `chunks` must divide the block.
+Use one shard per block and step, holding the block's interior, with inner
+chunks that divide the block, `[1, 1, nc3, nc2]` by default
+([CANOE-115][chunk-ruling]). The cubed sphere adds a singleton face axis.
+`shards: block` is the default, and overridden `chunks` must divide the block.
+**Proposed:** a shard shape smaller than the block is refused by name at setup.
 Keep one writer for each chunk by assigning
 each whole shard to one block owner, with no root gather. Proposal for v1 is
 to refuse unsupported keys
@@ -614,13 +617,16 @@ pause, restart with a store ahead of or behind the saved counter, and
 existing output and schedule compatibility. Proposed distributed runs use
 `torchrun` with 2 and 4 processes (including two blocks per process) and 6 and 3
 for the six-panel runs. The proposed CI row enables `ZARR` and adds xarray and
-pinned versions of zarr-python, numcodecs and libzstd. Only that row pins
-them and requires byte identity with zarr-python. Elsewhere the test compares
+pinned versions of zarr-python, numcodecs and libzstd. Its gate is ruled in
+[CANOE-107][q1]: the shard files are byte-identical to those zarr-python 3
+writes for the same data. Only that row pins the versions and requires byte
+identity. Elsewhere the test compares
 the bytes outside the zstd payloads and the decoded frames.
 [CANOE-127](https://fridica.atlassian.net/browse/CANOE-127) **Proposed,
 open to objections until noon EST on 2026-12-31 and subject to anything
-CANOE-127 says:** the CI reference uses zarr-python 3.1.6, the prototype's
-version, and sets `zarr.config.set({"array.write_empty_chunks": True})`
+CANOE-127 says:** so that full shards can meet that gate, the CI reference is
+configured to store all-fill chunks too. It uses zarr-python 3.1.6, the
+prototype's version, and sets `zarr.config.set({"array.write_empty_chunks": True})`
 globally. The setting is not recorded in `zarr.json`, and in 3.1.6
 `open_array(config=...)` on an existing array silently ignores it. Zoey
 measured zarr-python 3.1.6 and 3.5.0. By default an all-fill shard gets no
@@ -639,13 +645,23 @@ steps after 10 warm-up steps, with buffered writes and
 `torch.cuda.synchronize()` around the timing. The numbers go in the PR body,
 and a miss goes to Cheng before review. The limit for queued writes, half of
 that NetCDF write at depth 2, is lane 4's.
+**Lane 3 plan:** NetCDF and Zarr are two output streams of one run, each timed
+separately. A deck can carry both, since main makes one writer per `outputs`
+entry, but one `make_outputs` call writes every stream that is due. The timing
+script therefore makes one stream due at a time through `next_time` and times
+one call for each. Lane 5's script times one format per run, so it needs a
+Zarr arm, both entries in one deck and this split. Not tried yet.
+[Writers](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/mesh/meshblock.cpp#L177-L184) ·
+[Due times](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/mesh/meshblock_output.cpp#L33-L46) ·
+[Python access](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/python/csrc/pyoutput.cpp#L36-L37) ·
+[Lane 5 script](https://github.com/cshsgy/snapy/blob/03651aae771359f12d2d8264535c56b68b1ac719/notes/output_timing/l5_timing.py#L30-L65)
 [Parallel test registration][parallel-tests]
 
 ### Line estimate
 
-Jiheng estimates 380–460 net sink and build lines for the proposed
-in-house v3 writer (about 250 common), and 350–500 test lines. The
-alternatives were estimated at 360–440 (zarrs FFI), 390–480 (TensorStore)
+Jiheng estimates 380–460 net sink and build lines for the
+in-house v3 writer ruled in [CANOE-107][q1] (about 250 common), and 350–500
+test lines. The alternatives, kept for the record, were estimated at 360–440 (zarrs FFI), 390–480 (TensorStore)
 and 330–410 (libzarr), including build changes. The in-house option keeps
 the library dependency to libzstd and uses an explicit shard encoder and
 rename protocol. The FFI estimate assumes per-step handle recreation
@@ -663,8 +679,10 @@ line-comment-only rows. [NetCDF][netcdf] · [PNetCDF][pnetcdf] · [Combine][comb
 
 ### Questions
 
-Q2 is ruled: an explicit face axis on the cubed sphere ([CANOE-108][q2]). For
-Q1, a small in-house writer using libzstd is proposed ([CANOE-107][q1]).
+Q1 is ruled: our own small writer, with no Zarr library linked
+([CANOE-107][q1]). zarrs through its C FFI is only the fallback, and the
+numbers go to Cheng before it is used. Q2 is ruled: an explicit face axis on
+the cubed sphere ([CANOE-108][q2]).
 Resolve Q6 with lane 6. Decide on the committed-length reader rule or
 consolidated metadata, float64 time, and truncation errors and reordered
 schedules. Verification of yaml-cpp
