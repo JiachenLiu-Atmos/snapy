@@ -58,7 +58,12 @@ Linfeng confirmed the split in `1796803629.233249`.
 
 ### Design rulings for Cheng
 
-- **Q1, native Zarr library.** Choose a small in-house writer using libzstd
+- **Q1, native Zarr library.** Ruled: a small writer of our own, with
+  `zarr.json`, the `sharding_indexed` shard and its index with crc32c, zstd
+  through libzstd, and atomic replace by rename. No Zarr library is linked.
+  The CI test's shard files must be byte-identical to those zarr-python 3
+  writes for the same data. If the writer cannot meet that, the numbers go to
+  Cheng before any fallback. The question was whether to use our own writer
   or a library. Lane 3's fallback is zarrs through its C FFI. [CANOE-107][q1]
 - **Q2, cubed-sphere layout.** Ruled: an explicit face axis,
   `[time, x1, face, x3, x2]`. [CANOE-108][q2]
@@ -81,14 +86,30 @@ Linfeng confirmed the split in `1796803629.233249`.
 - **Q6, packaging.** Decide whether release wheels enable native Zarr and
   ADIOS2, including whether libzstd ships with Zarr. Confirm CI coverage
   for those configurations. [CANOE-112][q6]
-- **Lane 1 writer lifecycle.** Should gridded formats share one stream per
-  process, with block-free writes, all local blocks counted at step end and
-  collective completion separate from optional file combining?
-- **Lane 1 keys and precision.** Which formats accept the `double_precision`
-  alias, how should conflicting explicit keys be diagnosed, and may time and coordinates
-  use different precisions from the fields? Should sink capabilities select
-  host or device preparation, and should `output_queue_depth` live on the
-  block or the output entry? The queue's use of the table remains open below.
+- **Lane 1 writer lifecycle.** Settled: merged in
+  [#433](https://github.com/chengcli/snapy/pull/433). Gridded formats share one
+  stream per output entry and process, and a step ends once all local blocks
+  have checked in. The step's collectives run in the merge right after
+  `end_step`, only when `combine` is true (CANOE-130).
+  [Shared stream](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L494-L512) ·
+  [Step end](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L468-L484).
+  **Still open:** block-free writes. The context on main still carries the
+  block pointer.
+  [Context](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.hpp#L68-L81)
+- **Lane 1 keys and precision.** Settled on main: only `netcdf` accepts
+  `double_precision`, and a conflict with `precision` is a setup error naming
+  both keys. ADIOS2 always writes `time` as float64 and its coordinates at the
+  stream's precision. NetCDF and NCZarr write both at the stream's precision.
+  The type table selects host or device preparation. `output_queue_depth` is a
+  block-level option, default zero, and nothing on main uses it yet.
+  [Key rules](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L342-L368) ·
+  [ADIOS2 time](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/adios2.cpp#L387-L395) ·
+  [ADIOS2 coordinates](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/adios2.cpp#L397-L417) ·
+  [NetCDF time and coordinates](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/netcdf.cpp#L170-L186) ·
+  [Host or device](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L562-L570) ·
+  [Queue depth](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/mesh/meshblock_options.cpp#L86-L93).
+  **Still open:** the coordinate precision for Zarr v3. The queue's use of the
+  table remains open below.
 - **Queue access to lane 1's device table.** Rule on whether the queue
   consults the per-sink dtype/device table to prepare the ADIOS2 host
   snapshot. Cheng recorded this open question on the lane 4 Epic.
@@ -200,8 +221,10 @@ Construct the context while the block and its coordinates are available.
 The current layout distinguishes a block rank from its owning process and
 maps cubed-sphere faces into a 3×2 panel grid. Supplying both face-local
 indices and panel placement lets each sink choose its layout. On main,
-NetCDF and PNetCDF keep the 3×2 panel mosaic, and the ADIOS2 sink writes the
-explicit face axis of CANOE-108
+NetCDF and PNetCDF keep the 3×2 panel mosaic, and the ADIOS2 sink writes an
+explicit face axis. [CANOE-108][q2] rules this for the new stores: the order is
+`(time, x1, x3, x2)`, and `[time, x1, face, x3, x2]` on the cubed sphere, with
+lon and lat as `[face, x3, x2]`. The 3×2 layout stays in NetCDF and PNetCDF only
 ([layouts](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/adios2.cpp#L6-L9)).
 For any synchronous device sink, the step thread synchronizes the
 producing stream before each put. The sink owns references to the exact
@@ -226,17 +249,16 @@ entry point for new keys and validate format-specific values at setup.
 
 | Proposed spelling in an output entry | Meaning and compatibility question |
 | --- | --- |
-| `precision: float32` or `float64` | Request the stored field type per stream. Preserve omitted-key behavior. NetCDF uses `double_precision` for fields, time, and cell and face coordinates. PNetCDF refuses double precision and slice lists at setup. I propose accepting equivalent old and new precision settings on NetCDF and rejecting conflicting explicit settings. Cheng decides the alias policy for new formats and whether time and coordinate precisions are format-specific. [NetCDF types][netcdf-layout] · [PNetCDF refusals][l1-pnetcdf] |
+| `precision: float32` or `float64` | Request the stored field type per stream. Preserve omitted-key behavior. NetCDF uses `double_precision` for fields, time, and cell and face coordinates. PNetCDF refuses double precision and slice lists at setup. On main, NetCDF accepts both keys when they agree and refuses a conflict, and every new format refuses `double_precision` ([key rules](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L342-L368)). **Still open:** the coordinate precision for Zarr v3. [NetCDF types][netcdf-layout] · [PNetCDF refusals][l1-pnetcdf] |
 | `chunks`, `shards`, `compression` | Reserve these for sinks that implement them. The sink validates rank, extents and allowed codecs. Zarr v3 uses one shard per block, with inner chunks that divide the block (default `[1, 1, nc3, nc2]`), as ruled in [CANOE-115][chunk-ruling], and proposes zstd. NCZarr merged with fixed chunks and no compression, and it refuses all three keys. No type on main implements them yet ([type table](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L225-L287)). **Still open:** the compression default for Zarr v3. |
 | `engine`, `engine_params` | Lane 5 proposes `type: adios2` with BP5, then SST. Pass the parameter map to that sink and diagnose these keys on unrelated formats. |
 | `type` | Keep `netcdf`, `pnetcdf`, `budget` and `restart`. Lanes 2, 3 and 5 would register `nczarr`, `zarr` and `adios2` respectively, each with its build check and allowed keys. An unavailable new format should fail at setup with its name and required build option. |
 
 For example, an existing `type: netcdf` entry with `double_precision: true`
-would keep its current field, time and coordinate types. Under the proposal,
-`precision: float32` in that same entry would be a setup error naming both
-keys. Tracking explicit key presence is necessary to distinguish a user
-request from the legacy default. Lane 4 proposes a separate block-level
-`output_queue_depth`, default zero. Its placement remains open.
+keeps its current field, time and coordinate types, and `precision: float32`
+in that same entry is a setup error naming both keys. Tracking explicit key
+presence distinguishes a user request from the legacy default. The block-level
+option `output_queue_depth`, default zero, is on main, but no queue uses it yet.
 
 Keep the legacy CPU-float64 transform for existing decks. It sums in index
 order before narrowing NetCDF fields for storage. For a new sink accepting
