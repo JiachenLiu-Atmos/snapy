@@ -461,19 +461,23 @@ and key validation. Lane 3 carries the direct host-float32 path:
 `Frame::to_host()` stops casting to float64 for a sink that does not want it,
 with a test on the float32 sink. Jiheng identified how the
 existing sink and combine hook could support the core mechanism. Xi's
-ordering still puts the lane 1 seam first. Proposed `ZARR=OFF` by default.
+ordering still puts the lane 1 seam first. `ZARR` is off by default, and it
+stays off in the release wheels for this round ([CANOE-112][q6]).
 Current PNetCDF defaults to on for Linux and off for Apple. [Sink][sink] ·
 [Writer][writer] · [Build options][build-options]
 
 ### Design and restart
 
+The single shared store is lane 3's, as ruled in
+[CANOE-118](https://fridica.atlassian.net/browse/CANOE-118).
 Use `<output_dir>/<basename>.<file_id>.zarr/` with arrays per field and
 coordinate, `dimension_names`, axis, units and long name metadata, and NaN
 fill for unwritten data. Use `[time, x1, x3, x2]` for slabs and
 `[time, x1, face, x3, x2]` for the cubed sphere, leaving panel coordinates
 unshifted and representing lon and lat as `[face, x3, x2]`.
-[CANOE-108][q2] Write
-float64 time, comparing its float32 cast against the default NetCDF time.
+[CANOE-108][q2] Time is
+float64, as ruled (part 4, ruling 2). Compare its float32 cast against the
+default NetCDF time.
 For fields missing an axis, use the blocks at index zero along that axis.
 Static coordinates take their values from the matching edge blocks. The root
 process writes the coordinates, `time` and all metadata, as ruled in
@@ -520,7 +524,7 @@ stream calls the merge once per step on each process, so with more than one
 block per process the step would never be published.
 [Merge call](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L472-L482) ·
 [Call count](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L668-L726)
-Also refuse by name a deck that lists a
+**Proposed:** also refuse by name a deck that lists a
 restart output before a `zarr` output or a lane 6 multiscale output. In that
 order the restart file counts the step before the store publishes it, so a
 crash in between leaves the store one step behind.
@@ -530,20 +534,22 @@ block of each process checks in, the ranks rendezvous and the root writes
 the time chunk, atomically replaces each array's metadata and publishes
 `time/zarr.json` last. **Proposed:** a failure on any rank is shared before
 the root publishes, as proposed below. A failure of the root's own work
-propagates through the existing status reduction. A reader using `len(time)` as its committed length can
-slice arrays to that extent. A plain xarray open during successive renames
-can encounter inconsistent lengths. A single consolidated metadata update
-is an alternative pending a ruling and has v3 compatibility limits.
+propagates through the existing status reduction. As ruled (part 4, ruling 2),
+`len(time)` is the committed length, the root publishes `time/zarr.json` last,
+and the first PR writes no consolidated metadata. A reader slices the arrays to
+`len(time)`. A plain xarray open during successive renames
+can encounter inconsistent lengths.
 [Root rendezvous][root-combine] · [Zarr v3 metadata][zarr-spec]
 
 A fresh run recreates the stream. After resume at restored `file_number=n`,
 the root requires a time array with at least `n` steps and
-`time[n-1] ≤` the resumed write time. **Proposed:** it truncates the store to
-`n` steps, shrinking `time` first, and only then replaces retried shards
-whole, the first step's through the staging step below. A store behind
-the restart counter would raise an error naming the stream and counts.
-The time check cannot catch every reorder of outputs because the counter
-is restored by position. **Proposed:** adding a `zarr` output before the
+`time[n-1] ≤` the resumed write time. As ruled (part 4, ruling 2), a store
+ahead of the restored counter is truncated to it, a store behind it is an
+error naming the stream and both counts, and the user documentation says that
+reordered output entries are not detected. The counter is restored by
+position, so the time check catches only some reorders. **Proposed order:**
+the truncation shrinks `time` first, and only then are retried shards replaced
+whole, the first step's through the staging step below. **Proposed:** adding a `zarr` output before the
 restart output in a resumed run stays an error when the counter it takes over
 is ahead of its store. The message names the position-based output counter as
 a possible cause. [Restart dump][restart-dump] ·
@@ -553,7 +559,9 @@ a possible cause. [Restart dump][restart-dump] ·
 keeps it until the combine call, which starts with an allreduce of a failure
 flag. If any rank failed, every rank throws and the root publishes nothing
 for that step. Publishing a step waits for that step's own writes on every
-rank and uses that step's own time, also when lane 4's queue is on.
+rank and uses that step's own time, also when lane 4's queue is on. The queue
+worker makes no inter-rank call: the barrier and the status exchange run on
+the step thread, as ruled in [CANOE-110][q4].
 
 **Proposed first step.** On a stream's first step in a run, each rank writes
 its shards to a staging directory beside the store, on the same filesystem.
@@ -585,7 +593,10 @@ is built or tested in SNAPy.
 **Proposed all-fill rule, open to objections until noon EST on 2026-12-31 and
 subject to anything CANOE-127 says.** SNAPy always writes full shards and also
 stores all-fill inner chunks, so that NaN bits are kept. The port must change
-the prototype encoder, which skips all-fill chunks today.
+the prototype encoder, which skips all-fill chunks today. zarr-python leaves
+such chunks out by default, so the byte comparison ruled in [CANOE-107][q1]
+would use a zarr-python reference configured to store them too (see the gates
+below).
 
 **Proposed.** No old shard may become visible again after a resume. Shrinking the metadata
 leaves old shards on disk, so each retried shard is replaced whole before
@@ -616,7 +627,10 @@ multi-block processes, deterministic publication ordering with an injected
 pause, restart with a store ahead of or behind the saved counter, and
 existing output and schedule compatibility. Proposed distributed runs use
 `torchrun` with 2 and 4 processes (including two blocks per process) and 6 and 3
-for the six-panel runs. The proposed CI row enables `ZARR` and adds xarray and
+for the six-panel runs. `ZARR` joins the one CI job shared by the new formats,
+as ruled in [CANOE-120](https://fridica.atlassian.net/browse/CANOE-120).
+Main has separate NCZarr and ADIOS2 jobs today. **Open, for Cheng:** whether
+that split stays. The row that enables `ZARR` adds xarray and
 pinned versions of zarr-python, numcodecs and libzstd. Its gate is ruled in
 [CANOE-107][q1]: the shard files are byte-identical to those zarr-python 3
 writes for the same data. Only that row pins the versions and requires byte
@@ -644,7 +658,8 @@ run. Measure it on Straka at 1024×4096 on a GPU, as medians over 50 output
 steps after 10 warm-up steps, with buffered writes and
 `torch.cuda.synchronize()` around the timing. The numbers go in the PR body,
 and a miss goes to Cheng before review. The limit for queued writes, half of
-that NetCDF write at depth 2, is lane 4's.
+that NetCDF write at depth 2, is lane 4's. The NetCDF time includes the
+combine, as in lane 5's measurement.
 **Lane 3 plan:** NetCDF and Zarr are two output streams of one run, each timed
 separately. A deck can carry both, since main makes one writer per `outputs`
 entry, but one `make_outputs` call writes every stream that is due. The timing
@@ -683,9 +698,9 @@ Q1 is ruled: our own small writer, with no Zarr library linked
 ([CANOE-107][q1]). zarrs through its C FFI is only the fallback, and the
 numbers go to Cheng before it is used. Q2 is ruled: an explicit face axis on
 the cubed sphere ([CANOE-108][q2]).
-Resolve Q6 with lane 6. Decide on the committed-length reader rule or
-consolidated metadata, float64 time, and truncation errors and reordered
-schedules. Verification of yaml-cpp
+The reader rule, float64 time, truncation and reordered outputs are ruled
+(part 4, ruling 2), and so are the release wheels ([CANOE-112][q6]).
+Verification of yaml-cpp
 parsing the emitted JSON and filesystem visibility on NFS and Lustre is
 pending.
 
