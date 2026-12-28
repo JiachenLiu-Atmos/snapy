@@ -112,8 +112,8 @@ Linfeng confirmed the split in `1796803629.233249`.
   `combine: true` is refused by name at setup.
   [Refusal](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L351-L357) ·
   [No merge](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/netcdf.cpp#L320-L329)
-- **NCZarr chunk shape and block alignment.** Settled for lane 2: merged in
-  [#459](https://github.com/chengcli/snapy/pull/459) under CANOE-115. Each
+- **NCZarr chunk shape and block alignment.** Settled for lane 2 by
+  the merge of [#459](https://github.com/chengcli/snapy/pull/459). Each
   field chunk holds one record, the block's whole x1 extent and a horizontal
   tile of at most 256×256. Each store holds one block, so no chunk crosses a
   block edge, and the block's owner writes every chunk. A chunk is smaller
