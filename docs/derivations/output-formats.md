@@ -883,7 +883,7 @@ The intended behavior is for the writer to continue if a reader exits and for `C
 | SST read-back | Run a ten-step Straka writer and reader as separate processes and compare the reader’s steps with BP5 output from the same run. |
 | SST reader absence, failure, and backpressure | Measure on the L40S. With no reader, expect completion within noise of BP5 wall time. Kill the reader after step 3 and check that the writer finishes. Have a reader sleep for ten times the step time and check for gaps through `time` and for unchanged writer step time. |
 | Existing output and restart | Compare NetCDF, PnetCDF, budget, and restart outputs for the test decks against main. Check that existing restart schedule keys stay unchanged. |
-| Write cost (Q3, 16× scale-up of the 64×256 Straka deck) | Measure per-step wall time for Straka at 1024×4096 with BP5 on and off and with SST on and off. Set the write-cost threshold for lanes 3–5 before timing and report the results against it before adopting it as a gate. |
+| Write cost (Q3, 16× scale-up of the 64×256 Straka deck) | Ruled for lane 5 in [CANOE-109][q3] (Cheng, 2026-12-13): a synchronous BP5 write at most 1.5× the float32 NetCDF write of the same fields; SST without a reader within +5 % of BP5 in step plus output; measured on Straka at 1024×4096 as medians of 50 output steps after 10 warm-up, each output call and model step bracketed by a device synchronize. Reported in #441 (BP5 1.432×, SST −15 %) and #452 (BP5 0.44×, SST −19 %), both inside the limits. The NetCDF time includes the per-block file and the combine on this process; the cubed sphere is not yet measured against NetCDF. Lanes 3 and 4 have no ruled limit. |
 
 With `double_precision: true`, the NetCDF reference selects `NC_DOUBLE` for fields, time, cell coordinates and face coordinates. Use that setting for the float64 BP5 gate. [NetCDF type and axis definitions][netcdf-layout]
 
@@ -916,7 +916,7 @@ All counts are Sihe’s estimates. The CANOE-94 source metric counts net lines u
 ### Questions
 
 1. **Q7 — BP5 ownership.** Should serial per-rank BP5 with `index.json` be the READY form? Decide whether and where to take up single-file MPI BP5.
-2. **Q3 — Write cost.** Set the acceptable per-step write cost for lanes 3–5 before timing and assess the proposed SST queue budget against it.
+2. **Q3 — Write cost: ruled for lane 5** ([CANOE-109][q3], 2026-12-13): BP5 at most 1.5× the float32 NetCDF write, SST without a reader within +5 % of BP5; see the write-cost gate above. Open for lanes 3 and 4.
 3. **SST example reader.** Choose Python bindings or C++ for the CI reader. [CANOE-114][sst-reader]
 4. **Q2 — Cubed-sphere layout: ruled.** Lane 3’s face-axis layout verbatim ([CANOE-108][q2]), merged in #441; see “PR 1 — BP5 file output” above.
 5. **Ghost zones.** Confirm whether to reject `include_ghost_zones` for ADIOS2 because of overlapping global selections.
