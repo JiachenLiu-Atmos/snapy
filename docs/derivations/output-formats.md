@@ -641,7 +641,7 @@ open. [CANOE-104 comment 10336][queue-agreement]
 
 ## Lane 5 — ADIOS2
 
-**Author:** Sihe. **ETA:** pending. The BP5 and SST proposals come from
+**Author:** Sihe. **ETA:** merged; BP5 in #441 (`d089d4bf`) and SST in #452 (`2354a51f`), both 2026-12-21. The BP5 and SST proposals come from
 Sihe’s two kickoff posts and the recovered standalone lane 5 section.
 
 ### Scope and dependencies
@@ -676,7 +676,7 @@ on the step thread. ADIOS2 2.10.0 exposes `SetMemorySpace` and the
 `ADIOS2_USE_CUDA` build option. [C++ variable][a2-variable] ·
 [GPU memory space][a2-memory] · [CUDA build option][a2-cuda]
 The stream's requested precision applies to both paths. Whether the queue
-reads the lane 1 per-sink dtype/device table is still open with Cheng.
+reads the lane 1 per-sink dtype/device table was ruled in part 1 ruling 2 (2026-12-13): each sink declares in the type table the dtypes and memory location it accepts, the writer prepares host or device data from that table, and lane 4's queue reads the same table.
 [CANOE-104 comment 10336][queue-agreement]
 
 #### PR 1 — BP5 file output
@@ -687,40 +687,40 @@ Follow the shared layout from lanes 2 and 3. Each field has one variable with lo
 
 Write x1, x2, x3 and face coordinates as global arrays once at step 0, store `time` as a per-step global scalar, and carry the axis and units text from `axis_text` as attributes. `include_ghost_zones` is refused by name for `adios2` (ruled, 2026-12-13, part 4 ruling 1; merged in #441), because ghost rows of neighbouring blocks would overlap in the global array.
 
-**Q7 — BP5 writer ownership is pending.** BP5 writes one `.bp` dataset per communicator. Sihe cites Jiheng’s finding that SNAPy ranks communicate through the Torch process group. An MPI-initialized SNAPy run for this design is unconfirmed. Sihe proposes shipping serial BP5 first, with each rank writing `<stream>.r<rank>.bp` and recording `start`, `count`, and `global_shape` attributes. An `index.json` would list the rank streams so the reader could assemble the logical global array directly from the stored selections, without a separate combine step. The serial per-rank form departs from the kickoff contract of one `.bp` per output stream. Only the shared MPI form meets the multi-block-under-MPI gate. Cheng must rule on Q7 before the serial form could qualify as READY. The contract calls for one BP5 dataset per stream with every rank writing at its global offset. That requires an MPI-enabled ADIOS2 build, an MPI-initialized run, and a communicator whose ranks are mapped to SNAPy’s process-group world ranks. The ruling would decide whether the MPI form belongs in a CI-only job or a follow-up if the serial form ships first.
+**Q7 — BP5 writer ownership: ruled** (part 4 ruling 1, 2026-12-13; merged in #441). Serial per-rank BP5 with an `index.json` is the READY form of the first lane 5 PR, as a stated departure from the kickoff contract, because SNAPy ranks are not MPI-initialized today. Each rank writes `<stream>.r<rank>.bp` with start, count and global_shape; `index.json` lists the rank streams. A step is committed when every rank stream has it: the reader takes the minimum step count over the streams, and on restart each stream is truncated to the restored counter and a short store is refused. The single shared MPI dataset is a follow-up issue, not a CI job now.
 
-`begin_step` calls `BeginStep`. For deferred `Put`, the sink retains references to the exact submitted buffers until `EndStep` returns. The unverified BP5 visibility assumption is that the step index is published last, so readers see complete steps. Confirm how readers detect a common complete step across the rank datasets. `close` calls `Close` to flush the index. The sink would rethrow ADIOS2 exceptions as `std::runtime_error` with the rank, stream, and step.
+`begin_step` calls `BeginStep`. For deferred `Put`, the sink retains references to the exact submitted buffers until `EndStep` returns. A step of the output is committed when every process stream has it, so a reader takes the minimum step count over the streams (ruled, part 4 ruling 1; `docs/user_guide/output.rst` at `5c9370f0`). `close` calls `Close` to flush the index. The sink would rethrow ADIOS2 exceptions as `std::runtime_error` with the rank, stream, and step.
 
-**BP5 restart proposal.**
+**BP5 restart (ruled and merged).**
 
-On BP5 restart the sink opens the dataset in `Mode::Append` with `AppendAfterSteps` set to the number of stored steps whose `time` is at or below the restart time (the restart counter), so steps written beyond the restart point before the crash are overwritten rather than kept; readers see one record per `time`. Keep the writer schedule (`file_number` and `next_time`) and the existing restart schedule keys; `adios2` is an additional `file_type`. SST always starts fresh.
+On a restart the sink opens the stream in `Mode::Append` and keeps exactly `file_number` stored steps, the restored output counter, through `AppendAfterSteps`; steps written beyond the restart point before the crash are overwritten rather than kept, and a store that holds fewer steps than the counter is refused with a message naming both counts (`src/output/adios2.cpp:326-353` at `5c9370f0`). The selection is by the restored counter, not by `time`; the last kept record is checked against the restart time as a consistency check (`:366-374`).
 
-**Unverified in SNAPy:** the count selected by `time` need not equal the restored `file_number`. SNAPy restores the counter by deck position and matches `next_time` by schedule key with a positional fallback. BP5 accepts a retained step count and clamps a count beyond the stored extent. The proposed sink would check the retained prefix against the restored counter before opening for append and refuse a short or inconsistent store. For serial BP5, how to establish a common committed prefix across ranks remains with Cheng. [SNAPy schedule restore][l1-resume] · [BP5 append parameter][a2-append] · [IO parameter API][a2-parameter]
+The earlier proposal selected the steps to keep by `time`; the ruling (part 4 ruling 1) and the merged sink use the restored counter, as lanes 2, 3 and 6 do.
 
-BP5 — truncate at the Append open to the restart counter via `AppendAfterSteps`; same outcome as lane 2's file-N overwrite and lanes 3/6's hide-and-overwrite.
+BP5 — truncate at the Append open to the restart counter via `AppendAfterSteps`, refuse a short store; same outcome as lane 2's file-N overwrite and lanes 3/6's hide-and-overwrite.
 
 The comparison describes the records after replay. Lane 2 overwrites each numbered store when that output is due. Sihe withdrew append-then-deduplicate-by-`time` because the old and replayed values can differ at the same time.
 
 #### PR 2 — SST streaming
 
-Select `SetEngine("SST")` in the same sink and use the proposed defaults below.
+Select `SetEngine("SST")` in the same sink and use the defaults below, merged in #452 (`src/output/adios2.cpp:314-318` at `5c9370f0`) except `DataTransport`, which is still a proposal for the next ADIOS2 carrier PR.
 
-| Engine parameter | Proposed default | Intended behavior |
+| Engine parameter | Default (merged, except `DataTransport`) | Intended behavior |
 | --- | --- | --- |
 | `RendezvousReaderCount` | `0` | Open succeeds without waiting for a reader. |
 | `QueueLimit` | `3` | Bound the queue to three steps. |
 | `QueueFullPolicy` | `Discard` | A slow reader sees gaps in `time` while the writer keeps advancing. |
 | `ReserveQueueLimit` | `1` | A late reader receives the latest available step. |
 | `MarshalMethod` | `BP5` | Use the same step payload as the BP5 file engine. |
-| `DataTransport` | `WAN` | Use the proposed WAN transport setting. |
+| `DataTransport` | `WAN` (proposed, not yet merged; main uses ADIOS2's default) | Sockets by default, because libfabric verbs can fail at `fi_enable` on RDMA hosts; a deck may set `RDMA`. |
 
-The intended behavior is for the writer to continue if a reader exits and for `Close` to return at finalization even when no reader is attached. The proposed queue payload budget is `QueueLimit` × per-step payload. The queue cost and size must be evaluated against Q3. The proposed example attaches to a running Straka deck with `OpenTimeoutSecs` and prints the time and per-field minima and maxima for each received step. `examples/adios2_sst_reader.py` is Sihe’s Python option. The reader language for CI, Python bindings or C++, remains pending.
+The intended behavior is for the writer to continue if a reader exits and for `Close` to return at finalization even when no reader is attached. The queue memory is `QueueLimit` × per-step payload. The queue memory is stated in the PR and not gated. The proposed example attaches to a running Straka deck with `OpenTimeoutSecs` and prints the time and per-field minima and maxima for each received step. `examples/adios2_sst_reader.py` is Sihe’s Python option. The reader language for CI, Python bindings or C++, remains pending. The CI test uses a C++ reader (#452).
 
 ### Evidence and gates
 
 **Source evidence.** At the cited commit, `Frame::to_host()` copies to CPU float64, `axis_text` provides axis metadata, and `output_block_location` maps cubed-sphere panels into a 3×2 layout. The source also shows the Torch process-group path and the existing restart schedule fields. This supports the proposed reuse of the layout and restart fields and the need for a direct float32 host path. `src/output/writer_core.cpp` [line 69](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L69), [line 258](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L258), and [line 274](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L274). `src/layout/process_group.cpp` [line 239](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/layout/process_group.cpp#L239). `src/output/restart.cpp` [line 114](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/restart.cpp#L114) and `src/mesh/meshblock_restart.cpp` [line 106](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock_restart.cpp#L106).
 
-**Planned gates.** The proposal supplies no executed ADIOS2 gate results. The comparisons and timing below describe the planned checks and their expected outcomes.
+**Gates.** The checks below were run and reported in #441 (BP5) and #452 (SST); their results are in the PR bodies.
 
 | Gate | Planned check |
 | --- | --- |
@@ -728,7 +728,7 @@ The intended behavior is for the writer to continue if a reader exits and for `C
 | BP5 restart | Store ahead of the restart counter: write 5 steps, restart from counter 3, assert the dataset holds exactly 3 + the new steps with no repeated `time` (`bpls` step count and the `time` scalar). |
 | CUDA | Run the [ADIOS2 equal-values gate](#adios2-cuda-equal-values-gate) with the queued host path and the synchronous device-direct path. |
 | SST read-back | Run a ten-step Straka writer and reader as separate processes and compare the reader’s steps with BP5 output from the same run. |
-| SST reader absence, failure, and backpressure | Measure on the L40S. With no reader, expect completion within noise of BP5 wall time. Kill the reader after step 3 and check that the writer finishes. Have a reader sleep for ten times the step time and check for gaps through `time` and for unchanged writer step time. |
+| SST reader absence, failure, and backpressure | Measure on the L40S. With no reader, expect completion within 5% of the BP5 step time. Kill the reader after step 3 and check that the writer finishes. Have a reader sleep for ten times the step time and check for gaps through `time` and for unchanged writer step time. |
 | Existing output and restart | Compare NetCDF, PnetCDF, budget, and restart outputs for the test decks against main. Check that existing restart schedule keys stay unchanged. |
 | Write cost (Q3, 16× scale-up of the 64×256 Straka deck) | Ruled for lane 5 in [CANOE-109][q3] (Cheng, 2026-12-13): a synchronous BP5 write at most 1.5× the float32 NetCDF write of the same fields; SST with no reader attached within 5 % of the BP5 step time, its queue memory stated in the PR and not gated; measured on the Straka deck scaled 16 times (1024×4096) on a GPU, as medians over 50 output steps after 10 warm-up steps, with buffered writes and `torch.cuda.synchronize()` around the timing (ruling text in the output thread, 1797123690.490649). Reported in #441 (BP5 1.432×) and #452 (BP5 0.44×; SST step time 149.6 ms against BP5 149.6 ms, within 5 %; the −15 % and −19 % reported there are step plus output), both inside the limits. The NetCDF time is one number that includes the per-block file and the combine on this process; the cubed sphere is not yet measured against NetCDF. The same ruling sets lane 3's limit (1.5×, synchronous) and lane 4's (half the NetCDF write on the step thread at queue depth 2, no blocked push). |
 
@@ -758,16 +758,16 @@ All counts are Sihe’s estimates. The CANOE-94 source metric counts net lines u
 | --- | --- | --- |
 | PR 1 — BP5 | `src/output/adios2.cpp` ≈220, registry and dispatch ≈10, deck keys ≈15, CMake option and discovery ≈25. Total ≈270 including CMake. | ≈180 |
 | PR 2 — SST | Engine selection and parameters ≈60. The reader under `examples/` is outside the count. | ≈120 |
-| Single-file MPI BP5, if ruled in | ≈40 additional source lines. | Pending scope |
+| Single-file MPI BP5 | ≈40 additional source lines. | Ruled a follow-up issue, not a CI job now (part 4 ruling 1) |
 
 ### Questions
 
-1. **Q7 — BP5 ownership.** Should serial per-rank BP5 with `index.json` be the READY form? Decide whether and where to take up single-file MPI BP5.
+1. **Q7 — BP5 ownership: ruled** (part 4 ruling 1). Serial per-rank BP5 with `index.json` is the READY form; single-file MPI BP5 is a follow-up issue, not a CI job now.
 2. **Q3 — Write cost: ruled** ([CANOE-109][q3], 2026-12-13): BP5 at most 1.5× the float32 NetCDF write, SST with no reader attached within 5 % of the BP5 step time; see the write-cost gate above. The ruling also sets lanes 3 and 4; lane 6's limit follows its first numbers.
-3. **SST example reader: ruled.** Python, `examples/adios2_sst_reader.py` with the adios2 bindings (Cheng, 2026-12-13, part 4 ruling 1); merged in #452. [CANOE-114][sst-reader]
+3. **SST reader.** The ruling asks for a Python example and CI reader. The example is Python, `examples/adios2_sst_reader.py` (#441). The CI test merged in #452 uses a C++ reader, `tests/test_adios2_sst.cpp`.
 4. **Q2 — Cubed-sphere layout: ruled.** Lane 3’s face-axis layout verbatim ([CANOE-108][q2]), merged in #441; see “PR 1 — BP5 file output” above.
 5. **Ghost zones: ruled.** `include_ghost_zones` is refused by name for `adios2` (Cheng, 2026-12-13, part 4 ruling 1); merged in #441.
-6. **Serial BP5 visibility.** How should a reader determine the common complete prefix across rank files, including after a restart?
+6. **Serial BP5 visibility: ruled** (part 4 ruling 1). A reader takes the minimum step count over the rank streams; after a restart each stream is truncated to the restored counter and a short store is refused.
 
 ## Lane 6 — Website output
 
