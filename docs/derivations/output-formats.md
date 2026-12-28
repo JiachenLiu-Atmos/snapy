@@ -53,8 +53,9 @@ Linfeng confirmed the split in `1796803629.233249`.
 - How should eligible output-formats lanes and their review slots be sequenced
   after lane 1 when authors or reviewers still hold higher-priority campaign
   work? Use the existing READY and ETA trigger above.
-- Should the unchecked netCDF return-code fix land first, as its own issue
-  and PR ahead of lane 2?
+- Settled: the netCDF return-code fix landed ahead of lane 2. The bug is
+  [#429](https://github.com/chengcli/snapy/issues/429), and its fix merged with
+  lane 1 in [#433](https://github.com/chengcli/snapy/pull/433).
 
 ### Design rulings for Cheng
 
@@ -159,7 +160,7 @@ Linfeng confirmed the split in `1796803629.233249`.
 
 | Lane | Sourced shape and owner | Reported evidence and gaps |
 | --- | --- | --- |
-| 2, NCZarr (Linfeng) | `(1, nx1, ≤256, ≤256)` and chunks aligned to block edges. The rank that owns the block writes its per-block store and metadata. | The kickoff read-back reports bitwise float32 equality for supported configurations on netCDF-C 4.10.1, including blosc on a 2×256×256 array stored in 128×128 chunks. Distributed writer, block stitching, and write-cost numbers for this proposal are unavailable. Kickoff messages `1796799863.238719` (read-back and tuple) and `1796801063.628449` (Cheng's attribution and block alignment). |
+| 2, NCZarr (Linfeng) | `(1, nx1, ≤256, ≤256)` in per-block stores ([CANOE-115][chunk-ruling]). Each store holds one block, and the process that owns the block writes the store and its metadata. | Merged in [#459](https://github.com/chengcli/snapy/pull/459). The [reader test](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/tests/test_nczarr_python.py#L1-L43) opens the stores of multi-process and six-panel runs with zarr-python and xarray. Every value equals the per-block NetCDF bit for bit at float32. It passed in CI on netCDF-C 4.9.3 ([job](https://github.com/chengcli/snapy/actions/runs/51406189494/job/158838359476)). The kickoff read-back (`1796799863.238719`) covered netCDF-C 4.10.1, including blosc on a 2×256×256 array stored in 128×128 chunks. Write-cost numbers are unavailable. |
 | 3, native Zarr v3 (Jiheng) | One writer per chunk, implemented by assigning each whole shard and all its inner chunks to one block owner. Shards are `[1, nc1, nc3, nc2]` for slabs or `[1, nc1, 1, nc3, nc2]` for the cubed sphere. Proposed slab inner chunks are `[1, 1, nc3, nc2]`, with a singleton face axis for the cubed sphere. Overrides divide the block. The root publishes shared metadata. | The Python model used 24 blocks on 6 processes, shards `[1,6,1,4,4]` and inner chunks `[1,6,1,2,2]`. It reported 48 distinct shard keys per step and 140,544 stored bytes versus 110,592 raw for `rho`. Production 256×256 performance numbers are unavailable. `lane3-zarr-v3-draft.md`, lines 84–89 and 166–183. |
 | 6, website output (Zoey) | **256×256** is the horizontal contract. In the proposed `.ms.zarr` store, the process owning a chunk’s first cell gathers tiles and writes it. Root publishes level metadata and `0/time/zarr.json` last. CANOE-115 keeps 256×256 tiles. | Zoey reports local-server reads. Jiheng reports full-column, single-level prototype writes on a different grid and machine. The RTT figures are calculated. SNAPy pyramid write cost is unmeasured. [Measurements](#reported-read-requests-and-write-costs-for-the-lane-6-chunk-decision) |
 
@@ -1230,8 +1231,9 @@ cannot be compared directly.
 ## Author inputs still needed
 
 - **Lane 1:** implementation diff and runtime evidence for the proposed gates.
-- **Lane 2:** exact read-back commands and raw receipts, CI and wheel netCDF-C
-  versions, SNAPy reader and restart test results, and ETA.
+- **Lane 2:** merged in [#459](https://github.com/chengcli/snapy/pull/459).
+  Still unchecked: the netCDF-C version in the Linux wheel image and its NCZarr
+  support, and a resume from a restart file with `nczarr` output.
 - **Lanes 3–5:** confirm the lane-specific questions and supply any missing
   measurement commands and ETAs when Xi's trigger is met.
 - **Lane 6:** test-line estimate, an ETA that follows lane 3's confirmed date,
