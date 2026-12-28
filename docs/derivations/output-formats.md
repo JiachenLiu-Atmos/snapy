@@ -475,11 +475,14 @@ unshifted and representing lon and lat as `[face, x3, x2]`.
 [CANOE-108][q2] Write
 float64 time, comparing its float32 cast against the default NetCDF time.
 For fields missing an axis, use the blocks at index zero along that axis.
-Static coordinates use the matching edge blocks. [Panel map][panel] ·
+Static coordinates take their values from the matching edge blocks. The root
+process writes the coordinates, `time` and all metadata, as ruled in
+[CANOE-115][chunk-ruling]. [Panel map][panel] ·
 [Range and axes][axes] · [NetCDF dimensions and metadata][netcdf-layout]
 
-Use one block-interior shard per time and face, with the proposed inner chunk
-in the chunk shape and writer ownership inputs. `shards: block` is the default.
+Use one block-interior shard per time and face, with inner chunks that divide
+the block, `[1, 1, nc3, nc2]` by default ([CANOE-115][chunk-ruling]). The cubed
+sphere adds a singleton face axis. `shards: block` is the default.
 Smaller shards and overridden `chunks` must divide the block.
 Keep one writer for each chunk by assigning
 each whole shard to one block owner, with no root gather. Proposal for v1 is
@@ -500,15 +503,18 @@ points along that axis in the shard, and refused by name when the axis is
 split. Horizontal face-grid fields on the cubed sphere stay refused.
 [CANOE-128](https://fridica.atlassian.net/browse/CANOE-128) Proposed `compression` values
 are `zstd` (the library default level), `zstd:<level>`, and `none`.
-Decide whether to alias `double_precision` to `precision: float64`. **Proposed:**
+`double_precision` is not an alias for `precision: float64` here: main refuses
+that key by name on the new formats.
+[Key refusal](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L342-L349) **Proposed:**
 publish in the combine call right after `end_step`, and refuse
 `combine: false` by name at setup. The refusal tests the value of `combine`,
 so options built in code are caught, and the sink repeats the check at every
 step in case options change after setup. It cannot leave this to the merge,
 because the stream skips the merge when `combine` is false. The merge uses
-`run_on_root`, not `combine_on_root`. `combine_on_root` waits for
-`blocks_per_process` calls, but the stream calls the merge once per step on
-each process, so with more than one block per process it would never complete.
+`run_on_root`, not `combine_on_root`. `combine_on_root` returns without
+merging until it has been called `blocks_per_process` times for a step, but the
+stream calls the merge once per step on each process, so with more than one
+block per process the step would never be published.
 [Merge call](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L472-L482) ·
 [Call count](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L668-L726)
 Also refuse by name a deck that lists a
@@ -578,7 +584,7 @@ subject to anything CANOE-127 says.** SNAPy always writes full shards and also
 stores all-fill inner chunks, so that NaN bits are kept. The port must change
 the prototype encoder, which skips all-fill chunks today.
 
-No old shard may become visible again after a resume. Shrinking the metadata
+**Proposed.** No old shard may become visible again after a resume. Shrinking the metadata
 leaves old shards on disk, so each retried shard is replaced whole before
 `time` grows over it. This works because a field shard holds exactly one step;
 a `shards` or `chunks` override that spans several steps is refused by name.
@@ -626,8 +632,13 @@ signaling NaN in an unsummed float32 field reaches the sink with its bits
 unchanged, which shows that the field skipped the float64 cast. Keep signaling
 NaNs out of the NetCDF comparison, because the cast on that path changes
 their bits.
-**Proposed:** measure write cost before review. Lane 3's limits are not set
-yet. [CANOE-109][q3] · [CANOE-124](https://fridica.atlassian.net/browse/CANOE-124)
+**Write cost, ruled in [CANOE-109][q3].** A synchronous write costs the step
+loop at most 1.5 times the float32 NetCDF write of the same fields in the same
+run. Measure it on Straka at 1024×4096 on a GPU, as medians over 50 output
+steps after 10 warm-up steps, with buffered writes and
+`torch.cuda.synchronize()` around the timing. The numbers go in the PR body,
+and a miss goes to Cheng before review. The limit for queued writes, half of
+that NetCDF write at depth 2, is lane 4's.
 [Parallel test registration][parallel-tests]
 
 ### Line estimate
@@ -652,12 +663,11 @@ line-comment-only rows. [NetCDF][netcdf] · [PNetCDF][pnetcdf] · [Combine][comb
 
 ### Questions
 
-Q1 and Q2 are ruled: a small in-house writer using libzstd
-([CANOE-107][q1]), and an explicit face axis on the cubed sphere
-([CANOE-108][q2]). Resolve Q6 and the default inner chunk with lane 6. Decide on the
-committed-length reader rule or consolidated metadata, float64 time,
-truncation errors and reordered schedules, and precision-key
-compatibility. Verification of yaml-cpp
+Q2 is ruled: an explicit face axis on the cubed sphere ([CANOE-108][q2]). For
+Q1, a small in-house writer using libzstd is proposed ([CANOE-107][q1]).
+Resolve Q6 with lane 6. Decide on the committed-length reader rule or
+consolidated metadata, float64 time, and truncation errors and reordered
+schedules. Verification of yaml-cpp
 parsing the emitted JSON and filesystem visibility on NFS and Lustre is
 pending.
 
