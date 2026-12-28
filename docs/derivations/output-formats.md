@@ -108,8 +108,12 @@ Linfeng confirmed the split in `1796803629.233249`.
   readers see between drains. Lane 6 asks about quantization ranges,
   cut-cell weights, model versus pressure levels and transform scales.
   Each lane’s Questions subsection carries the detailed alternatives.
-- **NCZarr stores.** May the first PR write only per-block stores and refuse
-  `combine: true`, or must it also write a root-combined store?
+- **NCZarr stores.** Settled: merged in
+  [#459](https://github.com/chengcli/snapy/pull/459) under CANOE-118. `type: nczarr`
+  writes one store per block and never combines them. An explicit
+  `combine: true` is refused by name at setup.
+  [Refusal](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L351-L357) ·
+  [No merge](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/netcdf.cpp#L320-L329)
 - **NCZarr chunk shape and block alignment.** Settled for lane 2: merged in
   [#459](https://github.com/chengcli/snapy/pull/459) under CANOE-115. Each
   field chunk holds one record, the block's whole x1 extent and a horizontal
@@ -120,10 +124,17 @@ Linfeng confirmed the split in `1796803629.233249`.
   [Merged chunking](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/netcdf.cpp#L254-L268) ·
   [Shape test](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/tests/test_nczarr_python.py#L162-L165) ·
   [CANOE-115][chunk-ruling]
-- **NCZarr compression.** Should the first PR ship uncompressed, or must it
-  support a filter and verify it in the configure probe?
-- **NCZarr version floor and CI.** Is netCDF-C 4.8.1 the minimum supported
-  version, and which CI job builds with `NCZARR=ON`?
+- **NCZarr compression.** Settled for the merged writer (#459): stores are
+  uncompressed, and the `compression` key is refused by name. The configure
+  probe tests no filter.
+  [Type row](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L249-L259) ·
+  [Key refusal](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L312-L324)
+- **NCZarr version floor and CI.** Settled: merged in #459 under CANOE-120.
+  Configure requires netCDF-C 4.8.1 or later built with NCZarr, and a store
+  probe that passes. The Ubuntu job `build-and-test-nczarr` builds with
+  `NCZARR=ON`.
+  [Version check and probe](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/cmake/parameters.cmake#L49-L63) ·
+  [CI job](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/.github/workflows/ci.yml#L214-L275)
 
 #### Chunk shape and writer ownership inputs
 
@@ -190,8 +201,11 @@ state dump and budget's observe/save/load hooks on their existing paths.
 Construct the context while the block and its coordinates are available.
 The current layout distinguishes a block rank from its owning process and
 maps cubed-sphere faces into a 3×2 panel grid. Supplying both face-local
-indices and panel placement lets a sink implement Cheng's eventual layout
-ruling. For any synchronous device sink, the step thread synchronizes the
+indices and panel placement lets each sink choose its layout. On main,
+NetCDF and PNetCDF keep the 3×2 panel mosaic, and the ADIOS2 sink writes the
+explicit face axis of CANOE-108
+([layouts](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/adios2.cpp#L6-L9)).
+For any synchronous device sink, the step thread synchronizes the
 producing stream before each put. The sink owns references to the exact
 buffers it passes, including cast and packed temporaries, until end-of-step
 completion. Borrowed storage must remain stable throughout. Lane 4’s queued path would receive
@@ -215,7 +229,7 @@ entry point for new keys and validate format-specific values at setup.
 | Proposed spelling in an output entry | Meaning and compatibility question |
 | --- | --- |
 | `precision: float32` or `float64` | Request the stored field type per stream. Preserve omitted-key behavior. NetCDF uses `double_precision` for fields, time, and cell and face coordinates. PNetCDF refuses double precision and slice lists at setup. I propose accepting equivalent old and new precision settings on NetCDF and rejecting conflicting explicit settings. Cheng decides the alias policy for new formats and whether time and coordinate precisions are format-specific. [NetCDF types][netcdf-layout] · [PNetCDF refusals][l1-pnetcdf] |
-| `chunks`, `shards`, `compression` | Reserve these for sinks that implement them. The sink validates rank, extents and allowed codecs. Zarr v3 proposes block shards and zstd. NCZarr proposes per-block stores without compression. Their shapes, alignment and defaults await the existing rulings. |
+| `chunks`, `shards`, `compression` | Reserve these for sinks that implement them. The sink validates rank, extents and allowed codecs. Zarr v3 proposes block shards and zstd. NCZarr merged with fixed chunks and no compression, and it refuses all three keys. No type on main implements them yet ([type table](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L225-L287)). **Still open:** the shapes, alignment and defaults for Zarr v3. |
 | `engine`, `engine_params` | Lane 5 proposes `type: adios2` with BP5, then SST. Pass the parameter map to that sink and diagnose these keys on unrelated formats. |
 | `type` | Keep `netcdf`, `pnetcdf`, `budget` and `restart`. Lanes 2, 3 and 5 would register `nczarr`, `zarr` and `adios2` respectively, each with its build check and allowed keys. An unavailable new format should fail at setup with its name and required build option. |
 
