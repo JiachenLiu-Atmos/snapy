@@ -794,7 +794,7 @@ open. [CANOE-104 comment 10336][queue-agreement]
 
 ## Lane 5 — ADIOS2
 
-**Author:** Sihe. **ETA:** merged; BP5 in #441 (`d089d4bf`) and SST in #452 (`2354a51f`), both 2026-12-21. The BP5 and SST proposals come from
+**Author:** Sihe. **ETA:** merged in #441 (`d089d4bf`, BP5 and SST) and tested in #452 (`2354a51f`, tests, CI and docs), both 2026-12-21. The BP5 and SST proposals come from
 Sihe’s two kickoff posts and the recovered standalone lane 5 section.
 
 ### Scope and dependencies
@@ -856,9 +856,9 @@ The comparison describes the records after replay. Lane 2 overwrites each number
 
 #### PR 2 — SST streaming
 
-Select `SetEngine("SST")` in the same sink and use the defaults below, merged in #452 (`src/output/adios2.cpp:314-318` at `5c9370f0`) except `DataTransport`, which is still a proposal for the next ADIOS2 carrier PR.
+Select `SetEngine("SST")` in the same sink and use the defaults below, merged in #441 and tested in #452 (`src/output/adios2.cpp:314-318` at `5c9370f0`) except `DataTransport`, which is still a proposal for the next ADIOS2 carrier PR.
 
-| Engine parameter | Default (merged, except `DataTransport`) | Intended behavior |
+| Engine parameter | Default (merged in #441, except `DataTransport`) | Intended behavior |
 | --- | --- | --- |
 | `RendezvousReaderCount` | `0` | Open succeeds without waiting for a reader. |
 | `QueueLimit` | `3` | Bound the queue to three steps. |
@@ -867,13 +867,13 @@ Select `SetEngine("SST")` in the same sink and use the defaults below, merged in
 | `MarshalMethod` | `BP5` | Use the same step payload as the BP5 file engine. |
 | `DataTransport` | `WAN` (proposed, not yet merged; main uses ADIOS2's default) | Sockets by default, because libfabric verbs can fail at `fi_enable` on RDMA hosts; a deck may set `RDMA`. |
 
-The intended behavior is for the writer to continue if a reader exits and for `Close` to return at finalization even when no reader is attached. The queue memory is `QueueLimit` × per-step payload. The queue memory is stated in the PR and not gated. The proposed example attaches to a running Straka deck with `OpenTimeoutSecs` and prints the time and per-field minima and maxima for each received step. `examples/adios2_sst_reader.py` is Sihe’s Python option. The reader language for CI, Python bindings or C++, remains pending. The CI test uses a C++ reader (#452).
+The intended behavior is for the writer to continue if a reader exits and for `Close` to return at finalization even when no reader is attached. The queue memory is `QueueLimit` × per-step payload. The queue memory is stated in the PR and not gated. The proposed example attaches to a running Straka deck with `OpenTimeoutSecs` and prints the time and per-field minima and maxima for each received step. `examples/adios2_sst_reader.py` is Sihe’s Python option. The ruling asks for a Python CI reader (part 4, ruling 1). The CI test merged in #452 uses a C++ reader, `tests/test_adios2_sst.cpp`.
 
 ### Evidence and gates
 
 **Source evidence.** At the cited commit, `Frame::to_host()` copies to CPU float64, `axis_text` provides axis metadata, and `output_block_location` maps cubed-sphere panels into a 3×2 layout. The source also shows the Torch process-group path and the existing restart schedule fields. This supports the proposed reuse of the layout and restart fields and the need for a direct float32 host path. `src/output/writer_core.cpp` [line 69](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L69), [line 258](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L258), and [line 274](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/writer_core.cpp#L274). `src/layout/process_group.cpp` [line 239](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/layout/process_group.cpp#L239). `src/output/restart.cpp` [line 114](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/output/restart.cpp#L114) and `src/mesh/meshblock_restart.cpp` [line 106](https://github.com/chengcli/snapy/blob/6a66fc02eadd131c31862e93c136a943a8b7df8d/src/mesh/meshblock_restart.cpp#L106).
 
-**Gates.** The checks below were run and reported in #441 (BP5) and #452 (SST); their results are in the PR bodies.
+**Gates.** #441 and #452 report BP5 and SST read-back, restart, absent, slow and killed readers, and write cost. The `bpls`, float64 and CUDA equal-values checks are still open.
 
 | Gate | Planned check |
 | --- | --- |
@@ -883,7 +883,7 @@ The intended behavior is for the writer to continue if a reader exits and for `C
 | SST read-back | Run a ten-step Straka writer and reader as separate processes and compare the reader’s steps with BP5 output from the same run. |
 | SST reader absence, failure, and backpressure | Measure on the L40S. With no reader, expect completion within 5% of the BP5 step time. Kill the reader after step 3 and check that the writer finishes. Have a reader sleep for ten times the step time and check for gaps through `time` and for unchanged writer step time. |
 | Existing output and restart | Compare NetCDF, PnetCDF, budget, and restart outputs for the test decks against main. Check that existing restart schedule keys stay unchanged. |
-| Write cost (Q3, 16× scale-up of the 64×256 Straka deck) | Ruled for lane 5 in [CANOE-109][q3] (Cheng, 2026-12-13): a synchronous BP5 write at most 1.5× the float32 NetCDF write of the same fields; SST with no reader attached within 5 % of the BP5 step time, its queue memory stated in the PR and not gated; measured on the Straka deck scaled 16 times (1024×4096) on a GPU, as medians over 50 output steps after 10 warm-up steps, with buffered writes and `torch.cuda.synchronize()` around the timing (ruling text in the output thread, 1797123690.490649). Reported in #441 (BP5 1.432×) and #452 (BP5 0.44×; SST step time 149.6 ms against BP5 149.6 ms, within 5 %; the −15 % and −19 % reported there are step plus output), both inside the limits. The NetCDF time is one number that includes the per-block file and the combine on this process; the cubed sphere is not yet measured against NetCDF. The same ruling sets lane 3's limit (1.5×, synchronous) and lane 4's (half the NetCDF write on the step thread at queue depth 2, no blocked push). |
+| Write cost (Q3, 16× scale-up of the 64×256 Straka deck) | Ruled for lane 5 in [CANOE-109][q3] (Cheng, 2026-12-13): a synchronous BP5 write at most 1.5× the float32 NetCDF write of the same fields; SST with no reader attached within 5 % of the BP5 step time, its queue memory stated in the PR and not gated; measured on the Straka deck scaled 16 times (1024×4096) on a GPU, as medians over 50 output steps after 10 warm-up steps, with buffered writes and `torch.cuda.synchronize()` around the timing (ruling text in the output thread, 1797123690.490649). Reported in #441 (BP5 1.432×) and #452 (BP5 0.44×; SST step time 149.7 ms against BP5 149.6 ms, within 5 %; the −15 % and −19 % reported there are step plus output), both inside the limits. The NetCDF time is one number that includes the per-block file and the combine on this process; the cubed sphere is not yet measured against NetCDF. The same ruling sets lane 3's limit (1.5×, synchronous) and lane 4's (half the NetCDF write on the step thread at queue depth 2, no blocked push). |
 
 With `double_precision: true`, the NetCDF reference selects `NC_DOUBLE` for fields, time, cell coordinates and face coordinates. Use that setting for the float64 BP5 gate. [NetCDF type and axis definitions][netcdf-layout]
 
