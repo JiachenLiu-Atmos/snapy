@@ -108,10 +108,15 @@ Linfeng confirmed the split in `1796803629.233249`.
   Each lane’s Questions subsection carries the detailed alternatives.
 - **NCZarr stores.** May the first PR write only per-block stores and refuse
   `combine: true`, or must it also write a root-combined store?
-- **NCZarr chunk shape and block alignment.** For the shared lanes 2, 3 and 6
-  ruling, should Linfeng use one full vertical column stack over tiles of
-  up to 256×256, with the block owner writing each chunk of its store?
-  Must the chunks align with block edges or match the block shape?
+- **NCZarr chunk shape and block alignment.** Settled for lane 2: merged in
+  [#459](https://github.com/chengcli/snapy/pull/459) under CANOE-115. Each
+  field chunk holds one record, the block's whole x1 extent and a horizontal
+  tile of at most 256×256. Each store holds one block, so no chunk crosses a
+  block edge, and the block's owner writes every chunk. A chunk is smaller
+  than the block when a horizontal extent exceeds 256. Lanes 3 and 6 give
+  their chunk shapes in their own sections.
+  [Merged chunking](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/netcdf.cpp#L254-L268) ·
+  [Shape test](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/tests/test_nczarr_python.py#L162-L165) ·
   [CANOE-115][chunk-ruling]
 - **NCZarr compression.** Should the first PR ship uncompressed, or must it
   support a filter and verify it in the configure probe?
@@ -177,8 +182,7 @@ state dump and budget's observe/save/load hooks on their existing paths.
 | `open(stream)` | Once per output entry per process, shared by that process's local blocks. Pass the file ID, directory, basename, resolved options and fresh/resume state. Open lazily on the first due step after the counters are known. A per-step file sink can still open and close its physical file within a write. |
 | `begin_step(time, file_number)` | Once per due stream per process. Use the pre-increment counter. Track arrivals by stream and counter, including blocks with an empty selection. |
 | `write(context, frame)` | Once per contributing local block. The step thread supplies an immutable context with block ID, process rank, local and global extents, offsets, face and panel location, slice offsets, coordinate values and field metadata. A sink can issue one put per field. Deferred puts retain owned buffers until completion. |
-| `end_step()` | Once per step on every process, after all of its local blocks have checked in, including blocks with an empty selection and whether or not `combine` is set. The step's collectives and failure sharing are not part of it. They run in the merge, which the stream calls right after `end_step`, in the same stream order on all processes, and only when `combine` is true. |
-| `end_step()` — CANOE-130 ruling | Supersedes the proposal in the row above: `end_step` runs on the process's real local block count, and the step's collectives and failure sharing run in the merge right after `end_step`. |
+| `end_step()` | Once per step on every process, after all of its local blocks have checked in, including blocks with an empty selection and whether or not `combine` is set. The step's collectives and failure sharing are not part of it. They run in the merge, which the stream calls right after `end_step`, in the same stream order on all processes, and only when `combine` is true. Ruled in CANOE-130 and merged in [#433](https://github.com/chengcli/snapy/pull/433). [Merged step end](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L469-L482) |
 | `close()` | Once for each opened stream, after outstanding work completes and before process-group shutdown. Propagate errors with the stream, step and, for a block write, block ID. Closing a stream must not create a final gridded record. |
 
 Construct the context while the block and its coordinates are available.
