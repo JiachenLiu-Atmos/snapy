@@ -128,7 +128,8 @@ Linfeng confirmed the split in `1796803629.233249`.
   [Queue depth](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/mesh/meshblock_options.cpp#L86-L93).
   Ruled for the new formats: `time` is float64 always, and coordinates follow
   the stream's precision (part 1, ruling 3, [text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L19)).
-  **For Cheng:** NCZarr on main writes `time` at the stream's precision.
+  NCZarr on main writes `time` at the stream's precision instead.
+  [#503](https://github.com/chengcli/snapy/issues/503) tracks the change.
 - **Queue access to lane 1's device table.** Ruled: each sink declares in the
   type table the dtypes and the memory location it accepts. The writer prepares
   host or device data from that table, and lane 4's queue reads the same table
