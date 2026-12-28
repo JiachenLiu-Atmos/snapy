@@ -608,7 +608,7 @@ stores all-fill inner chunks, so that NaN bits are kept. The port must change
 the prototype encoder, which skips all-fill chunks today. zarr-python leaves
 such chunks out by default, so the byte comparison ruled in [CANOE-107][q1]
 would use a zarr-python reference configured to store them too (see the gates
-below).
+below). The ruling does not name that setting, so it is part of this proposal.
 
 **Proposed.** No old shard may become visible again after a resume. Shrinking the metadata
 leaves old shards on disk, so each retried shard is replaced whole before
@@ -672,15 +672,15 @@ run. Measure it on Straka at 1024×4096 on a GPU, as medians over 50 output
 steps after 10 warm-up steps, with buffered writes and
 `torch.cuda.synchronize()` around the timing. The numbers go in the PR body,
 and a miss goes to Cheng before review. The limit for queued writes, half of
-that NetCDF write at depth 2, is lane 4's. The ruling does not say whether the
-NetCDF time includes the combine. **Proposed:** it does, as in lane 5's
-measurement.
+that NetCDF write at depth 2, is lane 4's.
 **Lane 3 plan:** NetCDF and Zarr are two output streams of one run, each timed
 separately. A deck can carry both, since main makes one writer per `outputs`
 entry, but one `make_outputs` call writes every stream that is due. The timing
 script therefore makes one stream due at a time through `next_time` and times
 one call for each. Lane 5's script times one format per run, so it needs a
 Zarr arm, both entries in one deck and this split. Not tried yet.
+**Proposed:** the NetCDF time includes the combine, as in lane 5's measurement.
+CANOE-109 does not say whether it should.
 [Writers](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/mesh/meshblock.cpp#L177-L184) ·
 [Due times](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/mesh/meshblock_output.cpp#L33-L46) ·
 [Python access](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/python/csrc/pyoutput.cpp#L36-L37) ·
