@@ -72,7 +72,15 @@ Linfeng confirmed the split in `1796803629.233249`.
 - **Q3, write cost.** Set a per-step budget for lanes 3–5 before timing and
   decide how to account for the async and SST queues. [CANOE-109][q3]
 - **Q4, async collectives.** Keep collectives on the step thread as lane 4
-  proposes, or allow a separate worker communicator with a defined failure
+  proposes: ruled. The queue worker makes no inter-rank call, and only
+  rank-local I/O runs on the queue. The barrier and the status exchange stay on
+  the step thread at the next output or drain point, and the root merges on its
+  own worker. PNetCDF, budget and restart stay synchronous in the first PR.
+  With the queue on, the combined NetCDF file may appear one output interval
+  later, and identical files with the queue on and off are checked after the
+  final drain. A worker that calls collectives is reopened only if the timing
+  against the Q3 number shows it is needed ([text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L41)). Until
+  then every inter-rank exchange stays on the step thread, under one failure
   protocol. This includes lane 6’s per-step tile exchange. [CANOE-110][q4]
 - **Q5, website layout on the cubed sphere.** Decide whether the site
   consumes a face axis or per-face products and who publishes its metadata.
@@ -87,17 +95,24 @@ Linfeng confirmed the split in `1796803629.233249`.
   reduced fields. The numbers and evidence limits are below.
   [CANOE-115][chunk-ruling]
 - **Q6, packaging.** Decide whether release wheels enable native Zarr and
-  ADIOS2, including whether libzstd ships with Zarr. Confirm CI coverage
-  for those configurations. [CANOE-112][q6]
-- **Lane 1 writer lifecycle.** Settled: merged in
+  ADIOS2: ruled, not in this round. The new options stay off in the release
+  wheels until their lanes have merged and the CI job with the options on has
+  been green on main. Then `ZARR` goes on first, as its own small PR, with
+  libzstd linked statically and its licence notice. `ADIOS2` and `NCZARR` stay
+  source-build options until someone needs them in a wheel
+  ([text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L94)). [CANOE-112][q6]
+- **Lane 1 writer lifecycle.** Ruled as proposed (part 1, ruling 2,
+  [text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L16)) and merged in
   [#433](https://github.com/chengcli/snapy/pull/433). Gridded formats share one
   stream per output entry and process, and a step ends once all local blocks
   have checked in. The step's collectives run in the merge right after
-  `end_step`, only when `combine` is true (CANOE-130).
+  `end_step`, only when `combine` is true.
   [Shared stream](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L494-L512) ·
   [Step end](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L468-L484).
-  **Still open:** block-free writes. The context on main still carries the
-  block pointer.
+  The ruled context carries the block, and main passes the block pointer.
+  **For Cheng:** the ruling runs collectives and failure sharing in `end_step`
+  and keeps a format's own step completion separate from `combine`. Main runs
+  the collectives in the merge, which it skips when `combine` is false.
   [Context](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.hpp#L68-L81)
 - **Lane 1 keys and precision.** Settled on main: only `netcdf` accepts
   `double_precision`, and a conflict with `precision` is a setup error naming
@@ -111,11 +126,13 @@ Linfeng confirmed the split in `1796803629.233249`.
   [NetCDF time and coordinates](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/netcdf.cpp#L170-L186) ·
   [Host or device](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L562-L570) ·
   [Queue depth](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/mesh/meshblock_options.cpp#L86-L93).
-  **Still open:** the coordinate precision for Zarr v3. The queue's use of the
-  table remains open below.
-- **Queue access to lane 1's device table.** Rule on whether the queue
-  consults the per-sink dtype/device table to prepare the ADIOS2 host
-  snapshot. Cheng recorded this open question on the lane 4 Epic.
+  Ruled for the new formats: `time` is float64 always, and coordinates follow
+  the stream's precision (part 1, ruling 3, [text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L19)).
+  **For Cheng:** NCZarr on main writes `time` at the stream's precision.
+- **Queue access to lane 1's device table.** Ruled: each sink declares in the
+  type table the dtypes and the memory location it accepts. The writer prepares
+  host or device data from that table, and lane 4's queue reads the same table
+  to prepare its snapshot (part 1, ruling 2, [text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L16)).
   [CANOE-104 comment 10336][queue-agreement]
 - **Q7, BP5 ownership.** Decide whether to ship serial per-rank BP5 with an
   index first or require a shared MPI dataset. If serial ships first, decide
@@ -124,11 +141,13 @@ Linfeng confirmed the split in `1796803629.233249`.
   last complete step common to all ranks? Should ADIOS2 reject ghost
   zones? Should SST CI use a Python or C++ reader? [CANOE-114][sst-reader]
 - **Other lane-specific decisions for Cheng.** Lane 3 asks about committed
-  length versus consolidated metadata, time precision and reorder/truncation
-  errors. Lane 4 asks where combine and root
-  error propagation run, which publication calls are collective and what
-  readers see between drains. Lane 6 asks about quantization ranges,
-  cut-cell weights and transform scales.
+  length versus consolidated metadata, time precision and reordered outputs:
+  ruled (part 4, ruling 2, [text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L91)). Lane 4 asked
+  where combine and root error propagation run: the merge runs on the root's own
+  worker, and the barrier and the status exchange on the step thread
+  (CANOE-110). Lane 4 still asks what drivers can rely on between drains.
+  Lane 6's quantization ranges, cut-cell weights and reading of
+  `transform.scale` are ruled (part 4, ruling 2).
   Each lane’s Questions subsection carries the detailed alternatives.
 - **NCZarr stores.** Settled: merged in
   [#459](https://github.com/chengcli/snapy/pull/459) under CANOE-118. `type: nczarr`
@@ -154,7 +173,9 @@ Linfeng confirmed the split in `1796803629.233249`.
 - **NCZarr version floor and CI.** Settled: merged in #459 under CANOE-120.
   Configure requires netCDF-C 4.8.1 or later built with NCZarr, and a store
   probe that passes. The Ubuntu job `build-and-test-nczarr` builds with
-  `NCZARR=ON`.
+  `NCZARR=ON`. **For Cheng:** the ruling has one Ubuntu job for all the new
+  options ([text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L50)), while main has separate NCZarr and
+  ADIOS2 jobs.
   [Version check and probe](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/cmake/parameters.cmake#L49-L63) ·
   [CI job](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/.github/workflows/ci.yml#L214-L275)
 
@@ -179,8 +200,9 @@ agreed test criteria.
 **Author:** Jiachen Liu. Lane 1 supplies the gridded writer interface and the
 shared output-deck vocabulary. Under Xi's ordering, lanes 2–6 stack on
 lane 1. Their storage formats, queue implementation and website
-layout belong to their respective lanes. The interfaces and key policies
-below are my proposals for Cheng.
+layout belong to their respective lanes. Cheng accepted the lifecycle, the
+device table and the key policies (part 1, rulings 2 and 3,
+[text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L15-L19)).
 
 ### What the writer does at the pinned revision
 
@@ -217,7 +239,7 @@ state dump and budget's observe/save/load hooks on their existing paths.
 | `open(stream)` | Once per output entry per process, shared by that process's local blocks. Pass the file ID, directory, basename, resolved options and fresh/resume state. Open lazily on the first due step after the counters are known. A per-step file sink can still open and close its physical file within a write. |
 | `begin_step(time, file_number)` | Once per due stream per process. Use the pre-increment counter. Track arrivals by stream and counter, including blocks with an empty selection. |
 | `write(context, frame)` | Once per contributing local block. The step thread supplies an immutable context with block ID, process rank, local and global extents, offsets, face and panel location, slice offsets, coordinate values and field metadata. A sink can issue one put per field. Deferred puts retain owned buffers until completion. |
-| `end_step()` | Once per step on every process, after all of its local blocks have checked in, including blocks with an empty selection and whether or not `combine` is set. The step's collectives and failure sharing are not part of it. They run in the merge, which the stream calls right after `end_step`, in the same stream order on all processes, and only when `combine` is true. Ruled in CANOE-130 and merged in [#433](https://github.com/chengcli/snapy/pull/433). [Merged step end](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L469-L482) |
+| `end_step()` | Once per step on every process, after all of its local blocks have checked in, including blocks with an empty selection and whether or not `combine` is set. The step's collectives and failure sharing are not part of it. They run in the merge, which the stream calls right after `end_step`, in the same stream order on all processes, and only when `combine` is true. Merged in [#433](https://github.com/chengcli/snapy/pull/433). **For Cheng:** the ruled text runs the collectives and failure sharing in `end_step` itself ([text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L16)). [Merged step end](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L469-L482) |
 | `close()` | Once for each opened stream, after outstanding work completes and before process-group shutdown. Propagate errors with the stream, step and, for a block write, block ID. Closing a stream must not create a final gridded record. |
 
 Construct the context while the block and its coordinates are available.
@@ -233,8 +255,8 @@ For any synchronous device sink, the step thread synchronizes the
 producing stream before each put. The sink owns references to the exact
 buffers it passes, including cast and packed temporaries, until end-of-step
 completion. Borrowed storage must remain stable throughout. Lane 4’s queued path would receive
-an owned host snapshot before statistics reset. Whether it consults this
-table to prepare that snapshot remains with Cheng.
+an owned host snapshot before statistics reset. The queue reads this table to
+prepare that snapshot, as ruled (part 1, ruling 2).
 [Owner mapping][l1-owner] · [Panel map][panel] · [Block finalization][block-finalize] ·
 [Lane 4 handoff](#snapshot-and-adios2-handoff)
 
@@ -252,7 +274,7 @@ entry point for new keys and validate format-specific values at setup.
 
 | Proposed spelling in an output entry | Meaning and compatibility question |
 | --- | --- |
-| `precision: float32` or `float64` | Request the stored field type per stream. Preserve omitted-key behavior. NetCDF uses `double_precision` for fields, time, and cell and face coordinates. PNetCDF refuses double precision and slice lists at setup. On main, NetCDF accepts both keys when they agree and refuses a conflict, and every new format refuses `double_precision` ([key rules](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L342-L368)). **Still open:** the coordinate precision for Zarr v3. [NetCDF types][netcdf-layout] · [PNetCDF refusals][l1-pnetcdf] |
+| `precision: float32` or `float64` | Request the stored field type per stream. Preserve omitted-key behavior. NetCDF uses `double_precision` for fields, time, and cell and face coordinates. PNetCDF refuses double precision and slice lists at setup. On main, NetCDF accepts both keys when they agree and refuses a conflict, and every new format refuses `double_precision` ([key rules](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L342-L368)). In the new formats `time` is float64 always, and coordinates follow the stream's precision, as ruled (part 1, ruling 3). [NetCDF types][netcdf-layout] · [PNetCDF refusals][l1-pnetcdf] |
 | `chunks`, `shards`, `compression` | Reserve these for sinks that implement them. The sink validates rank, extents and allowed codecs. Zarr v3 uses one shard per block, with inner chunks that divide the block (default `[1, 1, nc3, nc2]`), as ruled in [CANOE-115][chunk-ruling], and proposes zstd. NCZarr merged with fixed chunks and no compression, and it refuses all three keys. No type on main implements them yet ([type table](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L225-L287)). **Still open:** the compression default for Zarr v3. |
 | `engine`, `engine_params` | Lane 5 proposes `type: adios2` with BP5, then SST. Pass the parameter map to that sink and diagnose these keys on unrelated formats. |
 | `type` | Keep `netcdf`, `pnetcdf`, `budget` and `restart`. Lanes 2, 3 and 5 would register `nczarr`, `zarr` and `adios2` respectively, each with its build check and allowed keys. An unavailable new format should fail at setup with its name and required build option. |
@@ -309,8 +331,8 @@ context and format adapters, plus 40–70 for schema and key validation,
 and 120–200 test lines for the recording sink, deck errors and restart
 comparisons. I anticipate no new build dependency. Generated bindings and
 stub churn are outside the estimate. These are estimates pending an
-implementation diff. Cheng's list carries the lifecycle, key and precision
-decisions. Xi's list carries the downstream stacking milestone.
+implementation diff. Cheng has ruled on the lifecycle, the keys and the
+precision. Xi's list carries the downstream stacking milestone.
 
 ## Lane 2 — NCZarr output
 
