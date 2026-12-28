@@ -102,8 +102,8 @@ Linfeng confirmed the split in `1796803629.233249`.
   last complete step common to all ranks? Should ADIOS2 reject ghost
   zones? Should SST CI use a Python or C++ reader? [CANOE-114][sst-reader]
 - **Other lane-specific decisions for Cheng.** Lane 3 asks about committed
-  length versus consolidated metadata, time precision, reorder/truncation
-  errors and face-field boundaries. Lane 4 asks where combine and root
+  length versus consolidated metadata, time precision and reorder/truncation
+  errors. Lane 4 asks where combine and root
   error propagation run, which publication calls are collective and what
   readers see between drains. Lane 6 asks about quantization ranges,
   cut-cell weights, model versus pressure levels and transform scales.
@@ -379,8 +379,10 @@ CI YAML: about 6 lines. These are estimates, not measurements.
 
 **Author:** Jiheng. **ETA:** pending. Proposed `type: zarr` writes one v3 store
 per stream with float32 fields, zstd and sharding by default, with float64
-as an option. Lane 1 supplies the stream lifecycle, offsets, step counter,
-key validation and the direct host-float32 path. Jiheng identified how the
+as an option. Lane 1 supplies the stream lifecycle, offsets, step counter
+and key validation. Lane 3 carries the direct host-float32 path:
+`Frame::to_host()` stops casting to float64 for a sink that does not want it,
+with a test on the float32 sink. Jiheng identified how the
 existing sink and combine hook could support the core mechanism. Xi's
 ordering still puts the lane 1 seam first. Proposed `ZARR=OFF` by default.
 Current PNetCDF defaults to on for Linux and off for Apple. [Sink][sink] ·
@@ -405,8 +407,13 @@ Smaller shards and overridden `chunks` must divide the block.
 Keep one writer for each chunk by assigning
 each whole shard to one block owner, with no root gather. Proposal for v1 is
 to refuse unsupported keys
-by name, including oversized shards, ghosts, face-grid fields, slices and
-sums that break alignment, other codecs, and the ADIOS2 `engine` option. Proposed `compression` values
+by name, including oversized shards, ghosts, other codecs, and the ADIOS2
+`engine` option. A slice or sum along an axis split over blocks is refused by
+name at setup, and accepted along an unsplit axis. [CANOE-129](https://fridica.atlassian.net/browse/CANOE-129)
+A face-grid field is written when its face axis lies in one block, with nc+1
+points along that axis in the shard, and refused by name when the axis is
+split. Horizontal face-grid fields on the cubed sphere stay refused.
+[CANOE-128](https://fridica.atlassian.net/browse/CANOE-128) Proposed `compression` values
 are `zstd` (the library default level), `zstd:<level>`, and `none`.
 Decide whether to alias `double_precision` to `precision: float64`. Keep the
 sink's internal end-of-step publication independent of the user combine
@@ -453,8 +460,11 @@ multi-block processes, deterministic publication ordering with an injected
 pause, restart with a store ahead of or behind the saved counter, and
 existing output and schedule compatibility. Proposed distributed runs use
 `torchrun` with 2 and 4 processes (including two blocks per process) and 6 and 3
-for the six-panel runs. The proposed CI row enables `ZARR` and adds libzstd,
-zarr≥3 and xarray. Measure write cost against Q3 after its budget is set.
+for the six-panel runs. The proposed CI row enables `ZARR` and adds xarray and
+pinned versions of zarr-python, numcodecs and libzstd. Only that row pins
+them and requires byte identity with zarr-python. Elsewhere the test compares
+the bytes outside the zstd payloads and the decoded frames.
+[CANOE-127](https://fridica.atlassian.net/browse/CANOE-127) Measure write cost against Q3 after its budget is set.
 [Parallel test registration][parallel-tests]
 
 ### Line estimate
@@ -481,8 +491,8 @@ line-comment-only rows. [NetCDF][netcdf] · [PNetCDF][pnetcdf] · [Combine][comb
 
 Resolve Q1, Q2 and Q6 and the default inner chunk with lane 6. Decide on the
 committed-length reader rule or consolidated metadata, float64 time,
-truncation errors and reordered schedules, v1 face-grid refusal or a
-boundary shard, and precision-key compatibility. Verification of yaml-cpp
+truncation errors and reordered schedules, and precision-key
+compatibility. Verification of yaml-cpp
 parsing the emitted JSON and filesystem visibility on NFS and Lustre is
 pending.
 
