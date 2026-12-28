@@ -461,8 +461,10 @@ and key validation. Lane 3 carries the direct host-float32 path:
 `Frame::to_host()` stops casting to float64 for a sink that does not want it,
 with a test on the float32 sink. Jiheng identified how the
 existing sink and combine hook could support the core mechanism. Xi's
-ordering still puts the lane 1 seam first. `ZARR` is off by default, and it
-stays off in the release wheels for this round ([CANOE-112][q6]).
+ordering still puts the lane 1 seam first. `ZARR` is off by default. It stays
+off in the release wheels until its lane has merged and the CI job with the
+options on has been green on main. It then goes on first, as its own small PR,
+with libzstd linked statically and its licence notice ([CANOE-112][q6]).
 Current PNetCDF defaults to on for Linux and off for Apple. [Sink][sink] ·
 [Writer][writer] · [Build options][build-options]
 
@@ -476,8 +478,9 @@ fill for unwritten data. Use `[time, x1, x3, x2]` for slabs and
 `[time, x1, face, x3, x2]` for the cubed sphere, leaving panel coordinates
 unshifted and representing lon and lat as `[face, x3, x2]`.
 [CANOE-108][q2] Time is
-float64, as ruled (part 4, ruling 2). Compare its float32 cast against the
-default NetCDF time.
+float64 and the coordinates follow the stream's precision, as ruled (part 1,
+ruling 3, and part 4, ruling 2). [Text of the rulings](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md)
+Compare the float32 cast of `time` against the default NetCDF time.
 For fields missing an axis, use the blocks at index zero along that axis.
 Static coordinates take their values from the matching edge blocks. The root
 process writes the coordinates, `time` and all metadata, as ruled in
@@ -494,8 +497,8 @@ chunks that divide the block, `[1, 1, nc3, nc2]` by default
 Keep one writer for each chunk by assigning
 each whole shard to one block owner, with no root gather. Proposal for v1 is
 to refuse unsupported keys
-by name, including oversized shards, ghosts, other codecs, and the ADIOS2
-`engine` option. A slice or sum along an axis split over blocks is refused by
+by name, including oversized shards, ghosts and other codecs. `engine` and
+`engine_params` are refused by name, as ruled (part 1, ruling 3). A slice or sum along an axis split over blocks is refused by
 name at setup, and accepted along an unsplit axis. [CANOE-129](https://fridica.atlassian.net/browse/CANOE-129)
 **Proposed:** the `zarr` type row lists float32 and float64. Of the float32
 fields, only those being summed are widened to float64, so that accepted sums
@@ -507,17 +510,23 @@ every field to the host and casts it to float64. With or without the cast,
 with the model. [Host copy on main](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L71-L78)
 A face-grid field is written when its face axis lies in one block, with nc+1
 points along that axis in the shard, and refused by name when the axis is
-split. Horizontal face-grid fields on the cubed sphere stay refused.
+split. Horizontal face-grid fields on the cubed sphere are refused by name
+until a per-panel face axis is designed, as ruled (part 4, ruling 1).
 [CANOE-128](https://fridica.atlassian.net/browse/CANOE-128) Proposed `compression` values
 are `zstd` (the library default level), `zstd:<level>`, and `none`.
-`double_precision` is not an alias for `precision: float64` here: main refuses
-that key by name on the new formats.
+`double_precision` is not an alias for `precision: float64` here: the new types
+refuse it by name, as ruled (part 1, ruling 3) and as main does.
 [Key refusal](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L342-L349) **Proposed:**
 publish in the combine call right after `end_step`, and refuse
 `combine: false` by name at setup. The refusal tests the value of `combine`,
 so options built in code are caught, and the sink repeats the check at every
 step in case options change after setup. It cannot leave this to the merge,
-because the stream skips the merge when `combine` is false. The merge uses
+because the stream skips the merge when `combine` is false. **Open, for
+Cheng:** the lane 1 ruling (part 1, ruling 2) says that a format's own step
+completion is separate from `combine`, which keeps meaning NetCDF part merging.
+This proposal ties the two together. The alternative is that the stream calls
+the merge hook for `zarr` whatever `combine` says, which changes lane 1's code.
+The merge uses
 `run_on_root`, not `combine_on_root`. `combine_on_root` returns without
 merging until it has been called `blocks_per_process` times for a step, but the
 stream calls the merge once per step on each process, so with more than one
@@ -545,7 +554,7 @@ A fresh run recreates the stream. After resume at restored `file_number=n`,
 the root requires a time array with at least `n` steps and
 `time[n-1] ≤` the resumed write time. As ruled (part 4, ruling 2), a store
 ahead of the restored counter is truncated to it, a store behind it is an
-error naming the stream and both counts, and the user documentation says that
+error naming the stream and both counts, and the docs state that
 reordered output entries are not detected. The counter is restored by
 position, so the time check catches only some reorders. **Proposed order:**
 the truncation shrinks `time` first, and only then are retried shards replaced
@@ -555,13 +564,16 @@ is ahead of its store. The message names the position-based output counter as
 a possible cause. [Restart dump][restart-dump] ·
 [Counter restore][restart-restore]
 
-**Proposed failure sharing.** The sink catches a write error on any rank and
+**Proposed failure sharing.** That failures are shared on every process in the
+same stream order is ruled (part 1, ruling 2). The method is proposed. The sink catches a write error on any rank and
 keeps it until the combine call, which starts with an allreduce of a failure
 flag. If any rank failed, every rank throws and the root publishes nothing
 for that step. Publishing a step waits for that step's own writes on every
-rank and uses that step's own time, also when lane 4's queue is on. The queue
-worker makes no inter-rank call: the barrier and the status exchange run on
-the step thread, as ruled in [CANOE-110][q4].
+rank and uses that step's own time, also when lane 4's queue is on. As ruled in
+[CANOE-110][q4], the queue worker makes no inter-rank call and only rank-local
+I/O runs on the queue. The barrier and the status exchange stay on the step
+thread at the next output or drain point, and the root merges on its own
+worker. A queued Zarr step may therefore be published one output interval later.
 
 **Proposed first step.** On a stream's first step in a run, each rank writes
 its shards to a staging directory beside the store, on the same filesystem.
@@ -627,10 +639,12 @@ multi-block processes, deterministic publication ordering with an injected
 pause, restart with a store ahead of or behind the saved counter, and
 existing output and schedule compatibility. Proposed distributed runs use
 `torchrun` with 2 and 4 processes (including two blocks per process) and 6 and 3
-for the six-panel runs. `ZARR` joins the one CI job shared by the new formats,
-as ruled in [CANOE-120](https://fridica.atlassian.net/browse/CANOE-120).
-Main has separate NCZarr and ADIOS2 jobs today. **Open, for Cheng:** whether
-that split stays. The row that enables `ZARR` adds xarray and
+for the six-panel runs. As ruled in
+[CANOE-120](https://fridica.atlassian.net/browse/CANOE-120), one CI job on
+Ubuntu builds with the new options on, and `ZARR` and `ADIOS2` join `NCZARR`
+in it as their lanes land. Main has separate NCZarr and ADIOS2 jobs today,
+which differs from that text. **Open, for Cheng:** whether the split stays.
+The row that enables `ZARR` adds xarray and
 pinned versions of zarr-python, numcodecs and libzstd. Its gate is ruled in
 [CANOE-107][q1]: the shard files are byte-identical to those zarr-python 3
 writes for the same data. Only that row pins the versions and requires byte
@@ -658,8 +672,9 @@ run. Measure it on Straka at 1024×4096 on a GPU, as medians over 50 output
 steps after 10 warm-up steps, with buffered writes and
 `torch.cuda.synchronize()` around the timing. The numbers go in the PR body,
 and a miss goes to Cheng before review. The limit for queued writes, half of
-that NetCDF write at depth 2, is lane 4's. The NetCDF time includes the
-combine, as in lane 5's measurement.
+that NetCDF write at depth 2, is lane 4's. The ruling does not say whether the
+NetCDF time includes the combine. **Proposed:** it does, as in lane 5's
+measurement.
 **Lane 3 plan:** NetCDF and Zarr are two output streams of one run, each timed
 separately. A deck can carry both, since main makes one writer per `outputs`
 entry, but one `make_outputs` call writes every stream that is due. The timing
@@ -694,8 +709,9 @@ line-comment-only rows. [NetCDF][netcdf] · [PNetCDF][pnetcdf] · [Combine][comb
 
 ### Questions
 
-Q1 is ruled: our own small writer, with no Zarr library linked
-([CANOE-107][q1]). zarrs through its C FFI is only the fallback, and the
+Q1 is ruled: our own small writer for `zarr.json`, the `sharding_indexed` shard
+and its index with crc32c, zstd through libzstd, and atomic replace by rename,
+with no Zarr library linked ([CANOE-107][q1]). zarrs through its C FFI is only the fallback, and the
 numbers go to Cheng before it is used. Q2 is ruled: an explicit face axis on
 the cubed sphere ([CANOE-108][q2]).
 The reader rule, float64 time, truncation and reordered outputs are ruled
