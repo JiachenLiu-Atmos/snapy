@@ -72,7 +72,7 @@ Linfeng confirmed the split in `1796803629.233249`.
 - **Q3, write cost.** Set a per-step budget for lanes 3–5 before timing and
   decide how to account for the async and SST queues. [CANOE-109][q3]
 - **Q4, async collectives.** Keep collectives on the step thread as lane 4
-  proposes: ruled. The queue worker makes no inter-rank call, and only
+  describes: ruled. The queue worker makes no inter-rank call, and only
   rank-local I/O runs on the queue. The barrier and the status exchange stay on
   the step thread at the next output or drain point, and the root merges on its
   own worker. PNetCDF, budget and restart stay synchronous in the first PR.
