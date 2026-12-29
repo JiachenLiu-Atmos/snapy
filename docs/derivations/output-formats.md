@@ -765,8 +765,10 @@ with output disabled and with synchronous and queued writes, both every
 step and at deck cadence. Replace the deck’s synchronous PNetCDF entry
 with NetCDF, then native Zarr when lane 3 is available. Report per-step
 cost with and without the queue separately for both formats. Record medians
-over 50 steps after 10 warm-up steps with `torch.cuda.synchronize()` around
-timing, plus snapshot and blocked-push times. The draft proposes a one-GPU
+over 50 output steps after 10 warm-up steps, with buffered writes and
+`torch.cuda.synchronize()` around the timing, plus snapshot and blocked-push
+times. The NetCDF write used for comparison has the same fields and is timed
+in the same run, and the numbers go in the PR body. The draft proposes a one-GPU
 and a two-rank run. [Output barrier test][barrier-test] ·
 [Capture test][capture-test]
 
