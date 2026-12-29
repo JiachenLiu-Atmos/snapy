@@ -115,19 +115,20 @@ Linfeng confirmed the split in `1796803629.233249`.
 - **Lane 1 keys and precision.** Settled on main: only `netcdf` accepts
   `double_precision`, and a conflict with `precision` is a setup error naming
   both keys. ADIOS2 always writes `time` as float64 and its coordinates at the
-  stream's precision. NetCDF and NCZarr write both at the stream's precision.
+  stream's precision, and so does NCZarr. NetCDF writes both at the stream's
+  precision.
   The type table selects host or device preparation. `output_queue_depth` is a
   block-level option, default zero, and nothing on main uses it yet.
   [Key rules](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L342-L368) ·
   [ADIOS2 time](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/adios2.cpp#L387-L395) ·
   [ADIOS2 coordinates](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/adios2.cpp#L397-L417) ·
-  [NetCDF time and coordinates](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/netcdf.cpp#L170-L186) ·
+  [NetCDF and NCZarr time and coordinates](https://github.com/chengcli/snapy/blob/7ddb9ebdf75aac21648f09f9c62f1cfaa1d79880/src/output/netcdf.cpp#L171-L187) ·
   [Host or device](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/output/writer_core.cpp#L562-L570) ·
   [Queue depth](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/src/mesh/meshblock_options.cpp#L86-L93).
   Ruled for the new formats: `time` is float64 always, and coordinates follow
   the stream's precision (part 1, ruling 3, [text](https://github.com/cshsgy/snapy/blob/c5d7e9cc04d342ccb51405bb85525af2bb6bdd62/notes/output_rulings/cheng-rulings-2026-12-12.md#L19)).
-  NCZarr on main writes `time` at the stream's precision instead.
-  [#503](https://github.com/chengcli/snapy/issues/503) tracks the change.
+  NCZarr follows this since [#504](https://github.com/chengcli/snapy/pull/504),
+  which closed [#503](https://github.com/chengcli/snapy/issues/503).
 - **Queue access to lane 1's device table.** Ruled: each sink declares in the
   type table the dtypes and the memory location it accepts. The writer prepares
   host or device data from that table, and lane 4's queue reads the same table
@@ -182,7 +183,7 @@ Linfeng confirmed the split in `1796803629.233249`.
 
 | Lane | Sourced shape and owner | Reported evidence and gaps |
 | --- | --- | --- |
-| 2, NCZarr (Linfeng) | `(1, nx1, ≤256, ≤256)` in per-block stores ([CANOE-115][chunk-ruling]). Each store holds one block, and the process that owns the block writes the store and its metadata. | Merged in [#459](https://github.com/chengcli/snapy/pull/459). The [reader test](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/tests/test_nczarr_python.py#L1-L43) opens the stores of multi-process and six-panel runs with zarr-python and xarray. Every value equals the per-block NetCDF bit for bit at float32. It passed in CI on netCDF-C 4.9.3 ([job](https://github.com/chengcli/snapy/actions/runs/51406189494/job/158838359476)). The kickoff read-back (`1796799863.238719`) covered netCDF-C 4.10.1, including blosc on a 2×256×256 array stored in 128×128 chunks. Write-cost numbers are unavailable. |
+| 2, NCZarr (Linfeng) | `(1, nx1, ≤256, ≤256)` in per-block stores ([CANOE-115][chunk-ruling]). Each store holds one block, and the process that owns the block writes the store and its metadata. | Merged in [#459](https://github.com/chengcli/snapy/pull/459). The [reader test](https://github.com/chengcli/snapy/blob/5c9370f02d5034fec7521b1c0c0f11aec6ca56de/tests/test_nczarr_python.py#L1-L43) opens the stores of multi-process and six-panel runs with zarr-python and xarray. Every field and coordinate equals the per-block NetCDF bit for bit at float32. It passed in CI on netCDF-C 4.9.3 ([job](https://github.com/chengcli/snapy/actions/runs/51406189494/job/158838359476)). Since [#504](https://github.com/chengcli/snapy/pull/504), `time` is float64 and is compared with the model time. The kickoff read-back (`1796799863.238719`) covered netCDF-C 4.10.1, including blosc on a 2×256×256 array stored in 128×128 chunks. Write-cost numbers are unavailable. |
 | 3, native Zarr v3 (Jiheng) | One writer per chunk, implemented by assigning each whole shard and all its inner chunks to one block owner. Shards are `[1, nc1, nc3, nc2]` for slabs or `[1, nc1, 1, nc3, nc2]` for the cubed sphere. Proposed slab inner chunks are `[1, 1, nc3, nc2]`, with a singleton face axis for the cubed sphere. Overrides divide the block. The root publishes shared metadata. | The Python model used 24 blocks on 6 processes, shards `[1,6,1,4,4]` and inner chunks `[1,6,1,2,2]`. It reported 48 distinct shard keys per step and 140,544 stored bytes versus 110,592 raw for `rho`. Production 256×256 performance numbers are unavailable. `lane3-zarr-v3-draft.md`, lines 84–89 and 166–183. |
 | 6, website output (Zoey) | **256×256** is the horizontal contract. In the proposed `.ms.zarr` store, the process owning a chunk’s first cell gathers tiles and writes it. Root publishes level metadata and `0/time/zarr.json` last. CANOE-115 keeps 256×256 tiles. | Zoey reports local-server reads. Jiheng reports full-column, single-level prototype writes on a different grid and machine. The RTT figures are calculated. SNAPy pyramid write cost is unmeasured. [Measurements](#reported-read-requests-and-write-costs-for-the-lane-6-chunk-decision) |
 
